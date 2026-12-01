@@ -24,12 +24,15 @@ use crate::protocol::{
     preflight::ProtocolPreflightSummary,
     reporting::{
         PROTOCOL_FLAKE_HISTORY_FILE, PROTOCOL_JUNIT_FILE, ProtocolArtifactValidationReport,
-        ProtocolCaseOutcome, ProtocolCaseReport, ProtocolCaseStatus, ProtocolCleanupReport,
-        ProtocolFailureSummary, ProtocolFlakeHistory, ProtocolSuiteSummary, protocol_flake_signals,
-        protocol_flake_status, protocol_junit_xml,
+        ProtocolAssertion, ProtocolAssertionClass, ProtocolCaseOutcome, ProtocolCaseReport,
+        ProtocolCaseStatus, ProtocolCleanupReport, ProtocolFailureSummary, ProtocolFlakeHistory,
+        ProtocolSuiteSummary, protocol_flake_signals, protocol_flake_status, protocol_junit_xml,
     },
     runner::artifacts::ProtocolArtifactWriter,
-    suite_plan::{ProtocolSuitePlan, ProtocolSuitePlanCaseContract},
+    suite_plan::{
+        ProtocolSuitePlan, ProtocolSuitePlanCase, ProtocolSuitePlanCaseContract,
+        ProtocolSuitePlanExpectedOutcome,
+    },
 };
 
 pub const PROTOCOL_ARTIFACT_VALIDATION_REPORT: &str = "protocol-artifact-validation-report.json";
@@ -256,12 +259,12 @@ fn validate_contract(
         let cleanup_path = root.join(case_dir).join("cleanup-report.json");
         let case_registry_path = root.join(case_dir).join(RESOURCE_REGISTRY_FILE);
         let history_path = root.join(case_dir).join("operation-history.jsonl");
-        let history =
-            read_json_lines::<crate::protocol::reporting::ProtocolAssertion>(&history_path)?;
+        let history = read_json_lines::<ProtocolAssertion>(&history_path)?;
         ensure!(
             history == report.assertions,
             "case {case_id} operation history differs from its case report assertions"
         );
+        validate_case_assertions(case_id, planned_case, expected_variant, &report)?;
         let case_cleanup = read_json::<ProtocolCleanupReport>(&cleanup_path)?;
         ensure!(
             report.cleanup_succeeded == case_cleanup.succeeded,
@@ -506,6 +509,94 @@ fn validate_registry_contract(
     Ok(())
 }
 
+fn validate_case_assertions(
+    case_id: &str,
+    planned_case: &ProtocolSuitePlanCase,
+    expected_variant: &str,
+    report: &ProtocolCaseReport,
+) -> Result<()> {
+    for assertion in &report.assertions {
+        ensure!(
+            assertion.http_status == assertion.exchange.status,
+            "case {case_id} assertion {} httpStatus {:?} differs from exchange.status {:?}",
+            assertion.operation,
+            assertion.http_status,
+            assertion.exchange.status
+        );
+    }
+
+    if report.status != ProtocolCaseStatus::Passed || report.outcome != ProtocolCaseOutcome::Passed
+    {
+        return Ok(());
+    }
+
+    for assertion in &report.assertions {
+        ensure!(
+            assertion.actual == assertion.expected,
+            "passing case {case_id} assertion {} recorded unexpected outcome {:?} (expected {:?})",
+            assertion.operation,
+            assertion.actual,
+            assertion.expected
+        );
+        ensure!(
+            assertion.expected.allows_http_status(
+                &assertion.operation,
+                assertion.raw_error_code.as_deref(),
+                assertion.http_status,
+            ),
+            "passing case {case_id} assertion {} recorded HTTP status {} for {:?} (expected {})",
+            assertion.operation,
+            assertion
+                .http_status
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            assertion.expected,
+            assertion.expected.expected_http_status_description(
+                &assertion.operation,
+                assertion.raw_error_code.as_deref(),
+            )
+        );
+    }
+
+    if let Some(ProtocolSuitePlanExpectedOutcome::S3Error {
+        http_status,
+        error_code,
+    }) = planned_case
+        .contract
+        .as_ref()
+        .and_then(|contract| {
+            contract
+                .variants
+                .iter()
+                .find(|variant| variant.id == expected_variant)
+        })
+        .map(|variant| &variant.expected)
+    {
+        let expected_class = ProtocolAssertionClass::from_s3_error_code(error_code);
+        let matched = report.assertions.iter().any(|assertion| {
+            let code_matches = assertion.raw_error_code.as_deref().is_some_and(|raw| {
+                raw == error_code
+                    || (expected_class != ProtocolAssertionClass::HarnessError
+                        && ProtocolAssertionClass::from_s3_error_code(raw) == expected_class)
+            });
+            let status_matches = if expected_class == ProtocolAssertionClass::AccessDenied
+                && assertion.operation.starts_with("delete-objects")
+            {
+                matches!(assertion.http_status, Some(code) if code == 200 || code == *http_status)
+            } else {
+                assertion.http_status == Some(*http_status)
+            };
+            assertion.actual == assertion.expected && code_matches && status_matches
+        });
+        ensure!(
+            matched,
+            "passing case {case_id} variant {expected_variant} did not record expected S3 error {error_code} with HTTP status {http_status}"
+        );
+    }
+
+    Ok(())
+}
+
 fn validate_cleanup_registry(
     case_id: &str,
     cleanup: &ProtocolCleanupReport,
@@ -660,5 +751,135 @@ mod tests {
             fs::write(&path, invalid).expect("invalid legacy coverage artifact");
             assert!(validate_legacy_compatibility_coverage(&path).is_err());
         }
+    }
+
+    #[test]
+    fn rejects_passing_case_with_mismatched_assertion_http_status() {
+        use crate::protocol::{
+            authorization::{ProtocolActorSource, ProtocolGrantSource, ProtocolPolicyEffect},
+            catalog::{PUBLIC_ACCESS_BLOCK_ROUND_TRIP, protocol_case},
+            reporting::{ProtocolAssertionClass, ProtocolExchangeSummary},
+            scheduler::ProtocolLock,
+        };
+
+        let descriptor =
+            protocol_case(PUBLIC_ACCESS_BLOCK_ROUND_TRIP).expect("public access block descriptor");
+        let planned_case = ProtocolSuitePlanCase {
+            id: PUBLIC_ACCESS_BLOCK_ROUND_TRIP.to_string(),
+            domain: descriptor.domain,
+            group: descriptor.group.to_string(),
+            tags: descriptor
+                .tags
+                .iter()
+                .map(|tag| (*tag).to_string())
+                .collect(),
+            requires: descriptor
+                .capabilities
+                .iter()
+                .map(|cap| cap.as_str().to_string())
+                .collect(),
+            isolation: "case".to_string(),
+            serial: descriptor.serial,
+            worker_index: 0,
+            wave_index: 0,
+            locks: Vec::<ProtocolLock>::new(),
+            artifact_dir: "cases/public-access-block-round-trip".to_string(),
+            contract: Some(ProtocolSuitePlanCaseContract {
+                variant_id: "default".to_string(),
+                executor: descriptor.executor,
+                capabilities: descriptor.capabilities.to_vec(),
+                lock_requirements: descriptor.lock_requirements.to_vec(),
+                ownership: descriptor.ownership.to_vec(),
+                cleanup_scopes: descriptor.cleanup_scopes.to_vec(),
+                variants: vec![crate::protocol::suite_plan::ProtocolSuitePlanVariant {
+                    id: "default".to_string(),
+                    expected: ProtocolSuitePlanExpectedOutcome::S3Error {
+                        http_status: 404,
+                        error_code: "NoSuchPublicAccessBlockConfiguration".to_string(),
+                    },
+                }],
+            }),
+        };
+
+        let make_report = |case_status: ProtocolCaseStatus,
+                           outcome: ProtocolCaseOutcome,
+                           http_status: u16| ProtocolCaseReport {
+            api_version: "rustfs.com/s3chaos/v1alpha1".to_string(),
+            kind: "ProtocolCaseReport".to_string(),
+            case_id: PUBLIC_ACCESS_BLOCK_ROUND_TRIP.to_string(),
+            variant_id: "default".to_string(),
+            domain: descriptor.domain,
+            status: case_status,
+            outcome,
+            duration_millis: 10,
+            capabilities: Vec::new(),
+            actors: Vec::new(),
+            assertions: vec![ProtocolAssertion {
+                actor_id: "admin".to_string(),
+                actor_source: ProtocolActorSource::Admin,
+                grant_source: ProtocolGrantSource::AdminCredential,
+                policy_effect: ProtocolPolicyEffect::Allow,
+                operation: "get-public-access-block-after-delete".to_string(),
+                bucket: "s3c-test-0".to_string(),
+                object_key: None,
+                expected: ProtocolAssertionClass::NoSuchPublicAccessBlockConfiguration,
+                actual: ProtocolAssertionClass::NoSuchPublicAccessBlockConfiguration,
+                raw_error_code: Some("NoSuchPublicAccessBlockConfiguration".to_string()),
+                http_status: Some(http_status),
+                request_id: Some("req-1".to_string()),
+                retry_count: 0,
+                elapsed_millis: 5,
+                phase: "assertion".to_string(),
+                eventual_consistency: None,
+                exchange: ProtocolExchangeSummary {
+                    method: "GET".to_string(),
+                    resource: "/s3c-test-0".to_string(),
+                    allowed_response_headers: Default::default(),
+                    status: Some(http_status),
+                    s3_error_code: Some("NoSuchPublicAccessBlockConfiguration".to_string()),
+                    request_id: Some("req-1".to_string()),
+                    duration_millis: 5,
+                },
+            }],
+            failure_phase: (case_status == ProtocolCaseStatus::Failed)
+                .then(|| "assertion".to_string()),
+            failure: (case_status == ProtocolCaseStatus::Failed)
+                .then(|| "expected HTTP status 404".to_string()),
+            failure_classification: (case_status == ProtocolCaseStatus::Failed)
+                .then(|| "protocol-case-failure".to_string()),
+            cleanup_succeeded: true,
+            cleanup_failure: None,
+            evidence: Vec::new(),
+            reproduction: None,
+        };
+
+        let false_green = make_report(ProtocolCaseStatus::Passed, ProtocolCaseOutcome::Passed, 500);
+        let err = validate_case_assertions(
+            PUBLIC_ACCESS_BLOCK_ROUND_TRIP,
+            &planned_case,
+            "default",
+            &false_green,
+        )
+        .expect_err("passing case with HTTP 500 for expected 404 must fail artifact validation");
+        assert!(err.to_string().contains("recorded HTTP status 500"));
+
+        let failed_honestly =
+            make_report(ProtocolCaseStatus::Failed, ProtocolCaseOutcome::Failed, 500);
+        validate_case_assertions(
+            PUBLIC_ACCESS_BLOCK_ROUND_TRIP,
+            &planned_case,
+            "default",
+            &failed_honestly,
+        )
+        .expect("honestly failed case report recording HTTP 500 remains valid evidence");
+
+        let valid_pass = make_report(ProtocolCaseStatus::Passed, ProtocolCaseOutcome::Passed, 404);
+        validate_case_assertions(
+            PUBLIC_ACCESS_BLOCK_ROUND_TRIP,
+            &planned_case,
+            "default",
+            &valid_pass,
+        )
+        .expect("passing case with HTTP 404 satisfies contract");
     }
 }
