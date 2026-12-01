@@ -15,7 +15,10 @@
 use anyhow::{Context, Result, ensure};
 
 use crate::protocol::{
-    cases::{CaseContext, authz::expect_eventual_ok},
+    cases::{
+        CaseContext,
+        authz::{expect_error_class, expect_eventual_ok},
+    },
     fixture::{
         naming::ProtocolResourceNamer,
         registry::ResourceRegistry,
@@ -25,6 +28,7 @@ use crate::protocol::{
         },
     },
     ports::{ProtocolBucketPort, ProtocolObjectPort, ProtocolVersioningPort},
+    reporting::ProtocolAssertionClass,
 };
 
 pub(super) async fn run_head_removal(
@@ -79,6 +83,15 @@ pub(super) async fn run_head_removal(
         "deleting the latest version did not expose its predecessor"
     );
     s3.delete_object(&bucket, &key).await?;
+    expect_error_class(
+        context,
+        "admin",
+        "get-object-after-delete-marker",
+        &bucket,
+        ProtocolAssertionClass::NoSuchKey,
+        || async { s3.get_object(&bucket, &key).await.map(|_| ()) },
+    )
+    .await?;
     let after_delete = s3.list_object_versions(&bucket).await?;
     ensure!(
         after_delete

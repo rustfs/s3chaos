@@ -1397,7 +1397,7 @@ mod tests {
     fn s3_expired_token() -> ProtocolS3Error {
         ProtocolS3Error {
             code: "ExpiredToken".to_string(),
-            status: Some(403),
+            status: Some(400),
             request_id: Some("fake".to_string()),
         }
     }
