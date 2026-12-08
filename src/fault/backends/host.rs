@@ -32,10 +32,11 @@ use crate::{
         config::FaultTestConfig,
         host_storage::{
             DM_FILESYSTEM_CHECK_ARTIFACT, DM_FILESYSTEM_CHECK_SCHEMA_VERSION, DM_STALE_RETURN_KIND,
-            DmFilesystemCheck, HOST_STORAGE_PROOF_ARTIFACT, HostStorageAllowlist,
-            HostStorageMutationIntent, HostStorageMutationProof, HostStorageNodeSelector,
-            HostStoragePersistentVolumeClaimRef, HostStoragePostCleanupObservation,
-            HostStorageTargetObservation, normalized_dm_table_sha256,
+            DmDelayCommandPlan, DmDustCommandPlan, DmFilesystemCheck, HOST_STORAGE_PROOF_ARTIFACT,
+            HostStorageAllowlist, HostStorageMutationIntent, HostStorageMutationProof,
+            HostStorageNodeSelector, HostStoragePersistentVolumeClaimRef,
+            HostStoragePostCleanupObservation, HostStorageTargetObservation, LazyFsCommandPlan,
+            LazyFsHostTarget, normalized_dm_table_sha256,
         },
         plan::{FaultInjection, FaultKind},
         scenarios::FaultScenario,
@@ -112,6 +113,8 @@ printf '%s\n' 's3chaos-dm-activation-complete'
 enum DmFaultBehavior {
     ErrorInjection,
     DropWritesCrash,
+    BadSectorsDust,
+    SlowDiskDelay,
     StaleEio,
     QuorumEio,
 }
@@ -940,7 +943,7 @@ pub(crate) fn preflight_mutation(
         observer_namespace,
         observer_pod,
     )?;
-    HostStorageMutationProof::prove_device_mapper(
+    HostStorageMutationProof::prove_device_mapper_with_parameters(
         HostStorageMutationIntent {
             scenario: request.scenario.name.clone(),
             fault_name: request.fault_name.to_string(),
@@ -963,6 +966,51 @@ pub(crate) fn preflight_mutation(
             fault_table: spec.fault_table.map(str::to_string),
         },
         observation,
+        request.injection.parameters().clone(),
+    )
+}
+
+pub(crate) fn validate_lazyfs_config(
+    config: &FaultTestConfig,
+    injection: &FaultInjection,
+    run_id: &str,
+) -> Result<LazyFsCommandPlan> {
+    ensure!(
+        injection.kind() == FaultKind::RustfsLazyFsPowerloss,
+        "fault kind {} is not a LazyFS power-loss fault",
+        injection.kind().as_str()
+    );
+    ensure!(
+        config.lazyfs_destructive_enabled,
+        "LazyFS power-loss mutation requires RUSTFS_FAULT_TEST_LAZYFS_DESTRUCTIVE=1"
+    );
+    let node = config
+        .lazyfs_node
+        .as_deref()
+        .context("RUSTFS_FAULT_TEST_LAZYFS_NODE is required for lazyfs-powerloss")?;
+    let mount_path = config
+        .lazyfs_mount_path
+        .as_deref()
+        .context("RUSTFS_FAULT_TEST_LAZYFS_MOUNT_PATH is required for lazyfs-powerloss")?;
+    let root_dir = config
+        .lazyfs_root_dir
+        .as_deref()
+        .context("RUSTFS_FAULT_TEST_LAZYFS_ROOT_DIR is required for lazyfs-powerloss")?;
+    require_exact_config_allowlist(
+        "RUSTFS_FAULT_TEST_HOST_NODE_ALLOWLIST",
+        &config.host_mutation_allowed_nodes,
+        node,
+    )?;
+    HostMutationLease::from_config(config, run_id)?;
+    LazyFsCommandPlan::build(
+        &LazyFsHostTarget {
+            node: node.to_string(),
+            mount_path: mount_path.to_string(),
+            root_dir: root_dir.to_string(),
+            binary_path: config.lazyfs_binary.clone(),
+        },
+        injection.parameters(),
+        run_id,
     )
 }
 
@@ -970,6 +1018,8 @@ fn dm_behavior(kind: FaultKind) -> Option<DmFaultBehavior> {
     match kind {
         FaultKind::RustfsBlockDeviceFlakey => Some(DmFaultBehavior::ErrorInjection),
         FaultKind::RustfsBlockDeviceDropWritesCrash => Some(DmFaultBehavior::DropWritesCrash),
+        FaultKind::RustfsBlockDeviceDust => Some(DmFaultBehavior::BadSectorsDust),
+        FaultKind::RustfsBlockDeviceDelay => Some(DmFaultBehavior::SlowDiskDelay),
         _ => None,
     }
 }
@@ -1235,6 +1285,8 @@ fn dm_flakey_spec<'a>(
                 .context("RUSTFS_FAULT_TEST_DM_FAULT_TABLE is required for dm-flakey")?,
         ),
         DmFaultBehavior::DropWritesCrash
+        | DmFaultBehavior::BadSectorsDust
+        | DmFaultBehavior::SlowDiskDelay
         | DmFaultBehavior::StaleEio
         | DmFaultBehavior::QuorumEio => None,
     };
@@ -1503,7 +1555,10 @@ impl DmFlakeyGuard {
             let proven_recovery_table = self.recovery_table.clone();
             let suspend_mode = if matches!(
                 self.behavior,
-                DmFaultBehavior::StaleEio | DmFaultBehavior::QuorumEio
+                DmFaultBehavior::BadSectorsDust
+                    | DmFaultBehavior::SlowDiskDelay
+                    | DmFaultBehavior::StaleEio
+                    | DmFaultBehavior::QuorumEio
             ) {
                 DmSuspendMode::NoFlush
             } else {
@@ -1517,6 +1572,19 @@ impl DmFlakeyGuard {
                 },
                 initial_state,
             )?;
+            if self.behavior == DmFaultBehavior::BadSectorsDust {
+                let dust_plan = DmDustCommandPlan::from_proof(&self.preflight_proof)?;
+                for command in &dust_plan.message_commands {
+                    self.host_command(command.iter().map(String::as_str))?;
+                }
+            } else if self.behavior == DmFaultBehavior::SlowDiskDelay {
+                let delay_plan = DmDelayCommandPlan::from_proof(&self.preflight_proof)?;
+                ensure!(
+                    delay_plan.fault_table == self.fault_table
+                        && !delay_plan.cleanup_commands.is_empty(),
+                    "dm-delay command plan diverged from proven fault or cleanup contract"
+                );
+            }
             now_ms()
         };
         self.mutation_lease.set_phase(HostMutationPhase::Active)?;
@@ -1716,6 +1784,8 @@ impl DmFlakeyGuard {
         let recovery_table = self.recovery_table.clone();
         let suspend_mode = match self.behavior {
             DmFaultBehavior::ErrorInjection
+            | DmFaultBehavior::BadSectorsDust
+            | DmFaultBehavior::SlowDiskDelay
             | DmFaultBehavior::StaleEio
             | DmFaultBehavior::QuorumEio => DmSuspendMode::NoFlush,
             DmFaultBehavior::DropWritesCrash => DmSuspendMode::NoLockFs,
@@ -1724,6 +1794,10 @@ impl DmFlakeyGuard {
             eprintln!(
                 "warning: failed to mark device-mapper rollback in progress; retaining the active mutation marker: {error:#}"
             );
+        }
+        if self.behavior == DmFaultBehavior::BadSectorsDust {
+            let _ = self.dmsetup(["message", self.dm_name.as_str(), "0", "disable"]);
+            let _ = self.dmsetup(["message", self.dm_name.as_str(), "0", "clearbadblocks"]);
         }
         self.transition_to_table(&recovery_table, suspend_mode, DmTransitionPolicy::Rollback)?;
         self.ensure_recovery_table_active()?;
@@ -2723,10 +2797,16 @@ impl Drop for DmFlakeyGuard {
                 }
                 let mode = match self.behavior {
                     DmFaultBehavior::ErrorInjection
+                    | DmFaultBehavior::BadSectorsDust
+                    | DmFaultBehavior::SlowDiskDelay
                     | DmFaultBehavior::StaleEio
                     | DmFaultBehavior::QuorumEio => DmSuspendMode::NoFlush,
                     DmFaultBehavior::DropWritesCrash => DmSuspendMode::NoLockFs,
                 };
+                if self.behavior == DmFaultBehavior::BadSectorsDust {
+                    let _ = self.dmsetup(["message", self.dm_name.as_str(), "0", "disable"]);
+                    let _ = self.dmsetup(["message", self.dm_name.as_str(), "0", "clearbadblocks"]);
+                }
                 match self
                     .transition_to_table(&recovery_table, mode, DmTransitionPolicy::Rollback)
                     .and_then(|()| self.ensure_recovery_table_active())
@@ -4769,5 +4849,85 @@ mod tests {
             super::contain_unrecovered_mapper(&mut UnchangedMapper, "0 1024 linear /dev/loop0 0")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn dm_dust_and_dm_delay_config_validation_derives_tables_without_raw_fault_table() {
+        use crate::fault::plan::FaultKind;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = "host-token-1";
+        let state_file = dir.path().join(format!(".host-mutation-{token}.json"));
+        let mut config = FaultTestConfig::for_test("lab", "local-static");
+        config.cluster.artifacts_dir = dir.path().join("run");
+        config.device_mapper_destructive_enabled = true;
+        config.dm_name = Some("rustfs-dm-0".to_string());
+        config.dm_node = Some("worker-a".to_string());
+        config.dm_mount_path = Some("/data/rustfs-dm".to_string());
+        config.dm_fault_table = None;
+        config.dm_observer_pod = Some("observer-worker-a".to_string());
+        config.dm_observer_namespace = Some("rustfs-observers".to_string());
+        config.host_mutation_allowed_nodes = vec!["worker-a".to_string()];
+        config.host_mutation_allowed_devices = vec!["/dev/mapper/rustfs-dm-0".to_string()];
+        config.host_mutation_allowed_persistent_volumes = vec!["pv-0".to_string()];
+        config.host_mutation_state_file = Some(state_file);
+        config.host_mutation_state_token = Some(token.to_string());
+
+        super::validate_config(&config, FaultKind::RustfsBlockDeviceDust)
+            .expect("dm-dust config validates without raw fault table");
+        super::validate_config(&config, FaultKind::RustfsBlockDeviceDelay)
+            .expect("dm-delay config validates without raw fault table");
+        assert!(
+            super::validate_config(&config, FaultKind::RustfsBlockDeviceFlakey).is_err(),
+            "legacy dm-flakey still requires explicit fault table"
+        );
+
+        config.device_mapper_destructive_enabled = false;
+        assert!(super::validate_config(&config, FaultKind::RustfsBlockDeviceDust).is_err());
+        assert!(super::validate_config(&config, FaultKind::RustfsBlockDeviceDelay).is_err());
+    }
+
+    #[test]
+    fn lazyfs_config_validation_requires_destructive_opt_in_and_node_allowlist() {
+        use crate::fault::plan::FaultKind;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = "lazyfs-token-1";
+        let state_file = dir.path().join(format!(".host-mutation-{token}.json"));
+        let mut config = FaultTestConfig::for_test("lab", "local-static");
+        config.cluster.artifacts_dir = dir.path().join("run");
+        config.lazyfs_destructive_enabled = true;
+        config.lazyfs_node = Some("worker-a".to_string());
+        config.lazyfs_mount_path = Some("/data/rustfs-lazyfs/mnt".to_string());
+        config.lazyfs_root_dir = Some("/data/rustfs-lazyfs/backing".to_string());
+        config.host_mutation_allowed_nodes = vec!["worker-a".to_string()];
+        config.host_mutation_state_file = Some(state_file);
+        config.host_mutation_state_token = Some(token.to_string());
+
+        let injection = crate::fault::plan::FaultInjection::new_with_parameters(
+            FaultKind::RustfsLazyFsPowerloss,
+            crate::fault::scenarios::FaultBackend::LazyFs,
+            crate::fault::plan::FaultTarget::DedicatedLazyFsMount,
+            crate::fault::plan::FaultSelection::FixedTargets(1),
+            std::time::Duration::from_secs(300),
+            crate::fault::plan::FaultInjectionParameters::LazyFs {
+                cache_size_mb: 256,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 5_000,
+                crash_fifo_path: "/run/s3chaos/lazyfs-crash.fifo".to_string(),
+            },
+        )
+        .expect("lazyfs injection");
+
+        let plan = super::validate_lazyfs_config(&config, &injection, "run-1")
+            .expect("valid lazyfs host config");
+        assert_eq!(plan.node, "worker-a");
+        assert_eq!(plan.mount_path, "/data/rustfs-lazyfs/mnt");
+
+        let mut wrong_node = config.clone();
+        wrong_node.host_mutation_allowed_nodes = vec!["worker-b".to_string()];
+        assert!(super::validate_lazyfs_config(&wrong_node, &injection, "run-1").is_err());
+
+        let mut no_opt_in = config;
+        no_opt_in.lazyfs_destructive_enabled = false;
+        assert!(super::validate_lazyfs_config(&no_opt_in, &injection, "run-1").is_err());
     }
 }

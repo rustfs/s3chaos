@@ -30,6 +30,11 @@ use s3chaos::fault::{
     suite_plan::plan_fault_suite_from_yaml,
     suite_runner::run_fault_suite_from_yaml,
 };
+use s3chaos::framework::cert_verdict::{
+    CertCandidate, CertVerdictOptions, CertVerdictStatus, DEFAULT_FAULT_GATE_ID,
+    DEFAULT_PROTOCOL_GATE_ID, export_fault_cert_verdict, export_protocol_cert_verdict,
+    write_cert_verdict_atomic,
+};
 use s3chaos::protocol::{
     artifact_validation::validate_protocol_artifacts_and_write_report,
     catalog::protocol_catalog_json,
@@ -158,9 +163,11 @@ async fn main() -> Result<()> {
         "fault-suite-template" => print_fault_suite_template(),
         "fault-suite-validate" => validate_fault_suite(args),
         "fault-ack-calibration-analyze" => analyze_ack_calibration(args),
+        "fault-cert-verdict" => export_fault_cert_verdict_command(args),
         "fault-validate-artifacts" => validate_fault_artifacts_command(args),
         "fault-run-spec-equal" => validate_fault_run_spec_equivalence(args),
         "protocol-catalog-json" => print_protocol_catalog_json(),
+        "protocol-cert-verdict" => export_protocol_cert_verdict_command(args),
         "protocol-mint-evaluate" => evaluate_mint_artifacts(args),
         "protocol-mint-run" => run_mint_session_command(args).await,
         "protocol-mint-cleanup" => cleanup_mint_session_command(args).await,
@@ -196,9 +203,15 @@ fn print_help() -> Result<()> {
     println!("  fault-suite-template");
     println!("  fault-suite-validate <suite.yaml>");
     println!("  fault-ack-calibration-analyze <strict-suite-root> <relaxed-suite-root>");
+    println!(
+        "  fault-cert-verdict <artifact-root> [--scenario <name>] [--output <path>] [--gate-id <id>] [--candidate-version <v>] [--candidate-source-sha <sha>] [--candidate-package-sha256 <sha256>] [--strict-exit]"
+    );
     println!("  fault-validate-artifacts <scenario> <artifact-root> [--validation-summary-tsv]");
     println!("  fault-run-spec-equal <run-spec.json> <run-spec.yaml>");
     println!("  protocol-catalog-json");
+    println!(
+        "  protocol-cert-verdict <artifact-root> [--output <path>] [--gate-id <id>] [--candidate-version <v>] [--candidate-source-sha <sha>] [--candidate-package-sha256 <sha256>] [--strict-exit]"
+    );
     println!(
         "  protocol-mint-evaluate <inventory.yaml> <known-failures.yaml> <log.json> <stdout.log> <stderr.log> <container-exit-code> <verified-target-fingerprint> <evaluated-at> <artifact-root>"
     );
@@ -334,15 +347,8 @@ fn validate_protocol_ci_profile(mut args: impl Iterator<Item = String>) -> Resul
     Ok(())
 }
 
-fn validate_protocol_artifacts(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let artifact_root = args
-        .next()
-        .context("protocol-validate-artifacts requires artifact root")?;
-    ensure!(
-        args.next().is_none(),
-        "protocol-validate-artifacts accepts exactly one artifact root"
-    );
-    let forbidden = [
+fn protocol_forbidden_material() -> Vec<String> {
+    [
         "RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY",
         "RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY",
         "RUSTFS_PROTOCOL_TEST_ADMIN_SESSION_TOKEN",
@@ -352,10 +358,155 @@ fn validate_protocol_artifacts(mut args: impl Iterator<Item = String>) -> Result
     .into_iter()
     .filter_map(|name| std::env::var(name).ok())
     .filter(|value| !value.is_empty())
-    .collect::<Vec<_>>();
+    .collect()
+}
+
+fn validate_protocol_artifacts(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let artifact_root = args
+        .next()
+        .context("protocol-validate-artifacts requires artifact root")?;
+    ensure!(
+        args.next().is_none(),
+        "protocol-validate-artifacts accepts exactly one artifact root"
+    );
+    let forbidden = protocol_forbidden_material();
     let report = validate_protocol_artifacts_and_write_report(artifact_root, &forbidden)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CertVerdictCliArgs {
+    artifact_root: String,
+    scenario: Option<String>,
+    output: Option<String>,
+    strict_exit: bool,
+    options: CertVerdictOptions,
+}
+
+fn parse_cert_verdict_args(
+    command: &str,
+    default_gate_id: &str,
+    allow_scenario: bool,
+    mut args: impl Iterator<Item = String>,
+) -> Result<CertVerdictCliArgs> {
+    let mut artifact_root: Option<String> = None;
+    let mut scenario: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut gate_id = default_gate_id.to_string();
+    let mut candidate = CertCandidate::default();
+    let mut strict_exit = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--output" | "-o" => {
+                let value = args
+                    .next()
+                    .with_context(|| format!("{command} {arg} requires output path"))?;
+                output = Some(value);
+            }
+            "--gate-id" => {
+                gate_id = args
+                    .next()
+                    .with_context(|| format!("{command} --gate-id requires a gate identifier"))?;
+            }
+            "--candidate-version" => {
+                let value = args
+                    .next()
+                    .with_context(|| format!("{command} --candidate-version requires a value"))?;
+                candidate.version = Some(value);
+            }
+            "--candidate-source-sha" => {
+                let value = args.next().with_context(|| {
+                    format!("{command} --candidate-source-sha requires a value")
+                })?;
+                candidate.source_sha = Some(value);
+            }
+            "--candidate-package-sha256" => {
+                let value = args.next().with_context(|| {
+                    format!("{command} --candidate-package-sha256 requires a value")
+                })?;
+                candidate.package_sha256 = Some(value);
+            }
+            "--scenario" if allow_scenario => {
+                let value = args
+                    .next()
+                    .with_context(|| format!("{command} --scenario requires a scenario name"))?;
+                scenario = Some(value);
+            }
+            "--strict-exit" => {
+                strict_exit = true;
+            }
+            flag if flag.starts_with('-') => {
+                bail!("unknown {command} option: {flag}");
+            }
+            positional => {
+                ensure!(
+                    artifact_root.is_none(),
+                    "{command} accepts only one artifact root positional argument (unexpected {positional:?})"
+                );
+                artifact_root = Some(positional.to_string());
+            }
+        }
+    }
+
+    let artifact_root =
+        artifact_root.with_context(|| format!("{command} requires <artifact-root>"))?;
+    Ok(CertVerdictCliArgs {
+        artifact_root,
+        scenario,
+        output,
+        strict_exit,
+        options: CertVerdictOptions {
+            gate_id,
+            candidate,
+            generated_at_utc: None,
+        },
+    })
+}
+
+fn emit_cert_verdict(
+    parsed: &CertVerdictCliArgs,
+    verdict: &s3chaos::framework::cert_verdict::CertVerdict,
+) -> Result<()> {
+    match parsed.output.as_deref() {
+        Some(path) if !path.trim().is_empty() && path != "-" => {
+            write_cert_verdict_atomic(path, verdict)?;
+        }
+        _ => {
+            println!("{}", serde_json::to_string_pretty(verdict)?);
+        }
+    }
+    if parsed.strict_exit && verdict.status != CertVerdictStatus::Pass {
+        bail!(
+            "certification verdict status is {} for gate {}",
+            verdict.status.as_str(),
+            verdict.gate_id
+        );
+    }
+    Ok(())
+}
+
+fn export_fault_cert_verdict_command(args: impl Iterator<Item = String>) -> Result<()> {
+    let parsed = parse_cert_verdict_args("fault-cert-verdict", DEFAULT_FAULT_GATE_ID, true, args)?;
+    let verdict = export_fault_cert_verdict(
+        &parsed.artifact_root,
+        parsed.scenario.as_deref(),
+        &parsed.options,
+    )?;
+    emit_cert_verdict(&parsed, &verdict)
+}
+
+fn export_protocol_cert_verdict_command(args: impl Iterator<Item = String>) -> Result<()> {
+    let parsed = parse_cert_verdict_args(
+        "protocol-cert-verdict",
+        DEFAULT_PROTOCOL_GATE_ID,
+        false,
+        args,
+    )?;
+    let forbidden = protocol_forbidden_material();
+    let verdict = export_protocol_cert_verdict(&parsed.artifact_root, &parsed.options, &forbidden)?;
+    emit_cert_verdict(&parsed, &verdict)
 }
 
 async fn cleanup_protocol_artifacts(mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -909,6 +1060,89 @@ mod tests {
         assert_eq!(
             options.addr,
             "0.0.0.0:8080".parse::<SocketAddr>().expect("addr")
+        );
+    }
+
+    #[test]
+    fn cert_verdict_cli_parses_defaults_candidate_flags_and_rejects_unknown_options() {
+        let fault = super::parse_cert_verdict_args(
+            "fault-cert-verdict",
+            super::DEFAULT_FAULT_GATE_ID,
+            true,
+            args(&[
+                "artifacts/fault",
+                "--scenario",
+                "dm-dust",
+                "--output",
+                "out/verdict.json",
+                "--candidate-version",
+                "v1.2.3",
+                "--candidate-source-sha",
+                "abc1234",
+                "--candidate-package-sha256",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ]),
+        )
+        .expect("fault args");
+        assert_eq!(fault.artifact_root, "artifacts/fault");
+        assert_eq!(fault.scenario.as_deref(), Some("dm-dust"));
+        assert_eq!(fault.output.as_deref(), Some("out/verdict.json"));
+        assert_eq!(fault.options.gate_id, "gate_2_crash_fault");
+        assert_eq!(fault.options.candidate.version.as_deref(), Some("v1.2.3"));
+        assert_eq!(
+            fault.options.candidate.source_sha.as_deref(),
+            Some("abc1234")
+        );
+        assert_eq!(
+            fault.options.candidate.package_sha256.as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+
+        let protocol = super::parse_cert_verdict_args(
+            "protocol-cert-verdict",
+            super::DEFAULT_PROTOCOL_GATE_ID,
+            false,
+            args(&[
+                "artifacts/protocol",
+                "--gate-id",
+                "gate_4_protocol_ecosystem",
+                "--strict-exit",
+            ]),
+        )
+        .expect("protocol args");
+        assert_eq!(protocol.artifact_root, "artifacts/protocol");
+        assert_eq!(protocol.options.gate_id, "gate_4_protocol_ecosystem");
+        assert!(protocol.strict_exit);
+
+        // --scenario is rejected on protocol-cert-verdict.
+        assert!(
+            super::parse_cert_verdict_args(
+                "protocol-cert-verdict",
+                super::DEFAULT_PROTOCOL_GATE_ID,
+                false,
+                args(&["artifacts/protocol", "--scenario", "dm-dust"]),
+            )
+            .is_err()
+        );
+
+        // Missing artifact root or extra positional must fail.
+        assert!(
+            super::parse_cert_verdict_args(
+                "fault-cert-verdict",
+                super::DEFAULT_FAULT_GATE_ID,
+                true,
+                args(&["--gate-id", "gate_2_crash_fault"]),
+            )
+            .is_err()
+        );
+        assert!(
+            super::parse_cert_verdict_args(
+                "fault-cert-verdict",
+                super::DEFAULT_FAULT_GATE_ID,
+                true,
+                args(&["a", "b"]),
+            )
+            .is_err()
         );
     }
 }

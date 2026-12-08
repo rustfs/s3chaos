@@ -783,6 +783,10 @@ impl FaultRunTargetSpec {
                 kind: "dedicated-block-device".to_string(),
                 path: None,
             },
+            FaultTarget::DedicatedLazyFsMount => Self {
+                kind: "dedicated-lazyfs-mount".to_string(),
+                path: None,
+            },
             FaultTarget::RustfsServerStatefulSet => Self {
                 kind: "rustfs-server-statefulset".to_string(),
                 path: None,

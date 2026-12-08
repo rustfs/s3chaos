@@ -59,6 +59,13 @@ pub(in crate::fault) fn require_fault_backends(
     {
         host::validate_config(config, fault.kind())?;
     }
+    for fault in plan
+        .faults()
+        .iter()
+        .filter(|fault| fault.backend() == FaultBackend::LazyFs)
+    {
+        host::validate_lazyfs_config(config, fault, "preflight")?;
+    }
     // Runtime erasure geometry is read after the fixture and S3 access path are
     // ready; neither exists yet during this static backend preflight.
     Ok(())
@@ -109,7 +116,7 @@ fn require_fault_backend(
         FaultBackend::ChaosMeshNetworkChaos => chaos_mesh::require_networkchaos_crd(cluster),
         FaultBackend::ChaosMeshTimeChaos => chaos_mesh::require_timechaos_crd(cluster),
         FaultBackend::ChaosMeshStressChaos => chaos_mesh::require_stresschaos_crd(cluster),
-        FaultBackend::DeviceMapper => Ok(()),
+        FaultBackend::DeviceMapper | FaultBackend::LazyFs => Ok(()),
         FaultBackend::PlannedReliabilityWorkflow => {
             bail!("planned reliability workflow scenarios are catalog-only and cannot execute yet")
         }
@@ -155,7 +162,7 @@ fn cleanup_fault_backend(
             // be misattributed to (or mask) the fault under test.
             chaos_mesh::cleanup_managed_chaos(&config.cluster, &config.chaos_namespace)
         }
-        FaultBackend::DeviceMapper => Ok(()),
+        FaultBackend::DeviceMapper | FaultBackend::LazyFs => Ok(()),
         FaultBackend::PlannedReliabilityWorkflow => Ok(()),
         // A cold restart records its operator pause on the operator Deployment;
         // a previous run that died before restoring it is repaired here. Only
@@ -333,6 +340,13 @@ pub(in crate::fault) fn prepare_host_fault(
 fn apply_fault_backend(request: &FaultApplyRequest<'_>) -> Result<AppliedFault> {
     match request.injection.backend() {
         FaultBackend::DeviceMapper => apply_host_fault_backend(request),
+        FaultBackend::LazyFs => {
+            let _plan =
+                host::validate_lazyfs_config(request.config, request.injection, request.run_id)?;
+            bail!(
+                "lazyfs live host execution requires the dedicated host LazyFS supervisor; use fault-suite-plan to export the validated LazyFS plan"
+            )
+        }
         FaultBackend::ChaosMeshIoChaos
         | FaultBackend::ChaosMeshPodChaos
         | FaultBackend::ChaosMeshNetworkChaos

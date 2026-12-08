@@ -29,10 +29,12 @@ use crate::protocol::{
     },
     cases::{CaseContext, ProtocolCaseExecution},
     catalog::{
-        COMPAT_BUCKET_HEAD, COMPAT_BUCKET_LIST_CREATE_DELETE, COMPAT_LIST_OBJECTS_BASIC,
-        COMPAT_MULTI_OBJECT_DELETE, COMPAT_MULTIPART_UPLOAD_SMALL, COMPAT_OBJECT_COPY_SAME_BUCKET,
-        COMPAT_OBJECT_PUT_GET_DELETE, COMPAT_VERSIONING_HEAD_REMOVAL,
-        PUBLIC_ACCESS_BLOCK_ROUND_TRIP,
+        COMPAT_BUCKET_HEAD, COMPAT_BUCKET_LIST_CREATE_DELETE,
+        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE, COMPAT_LIST_OBJECTS_BASIC,
+        COMPAT_MULTI_OBJECT_DELETE, COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT,
+        COMPAT_MULTIPART_UPLOAD_SMALL, COMPAT_OBJECT_CONDITIONAL_WRITES,
+        COMPAT_OBJECT_COPY_SAME_BUCKET, COMPAT_OBJECT_PUT_GET_DELETE,
+        COMPAT_VERSIONING_HEAD_REMOVAL, PUBLIC_ACCESS_BLOCK_ROUND_TRIP,
     },
     fixture::{naming::ProtocolResourceNamer, registry::ResourceRegistry},
     ports::ProtocolS3CompatibilityPorts,
@@ -57,14 +59,24 @@ pub(crate) async fn run_compatibility_case(
         COMPAT_BUCKET_LIST_CREATE_DELETE => {
             bucket::run_list_create_delete(case_id, namer, registry, s3, &mut context).await
         }
+        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE => {
+            bucket::run_unsupported_subresource_delete(case_id, namer, registry, s3, &mut context)
+                .await
+        }
         COMPAT_LIST_OBJECTS_BASIC => {
             listing::run_objects_v2(case_id, namer, registry, s3, &mut context).await
         }
         COMPAT_MULTI_OBJECT_DELETE => {
             object::run_multi_object_delete(case_id, namer, registry, s3, &mut context).await
         }
+        COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT => {
+            multipart::run_checksum_enforcement(case_id, namer, registry, s3, &mut context).await
+        }
         COMPAT_MULTIPART_UPLOAD_SMALL => {
             multipart::run_upload(case_id, namer, registry, s3, &mut context).await
+        }
+        COMPAT_OBJECT_CONDITIONAL_WRITES => {
+            object::run_conditional_writes(case_id, namer, registry, s3, &mut context).await
         }
         COMPAT_OBJECT_COPY_SAME_BUCKET => {
             copy::run_copy_object(case_id, namer, registry, s3, &mut context).await

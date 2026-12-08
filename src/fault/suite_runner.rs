@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -60,7 +60,7 @@ struct FaultSuiteExecutionPlan {
     attempts: Vec<PlannedFaultSuiteAttempt>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SuiteRunStatus {
     Running,
@@ -68,7 +68,7 @@ pub enum SuiteRunStatus {
     Failed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SuiteAttemptStatus {
     Running,
@@ -77,7 +77,7 @@ pub enum SuiteAttemptStatus {
     Failed,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FaultSuiteRunSummary {
     #[serde(rename = "apiVersion")]
@@ -104,7 +104,7 @@ pub struct FaultSuiteRunSummary {
     pub attempts: Vec<FaultSuiteRunAttempt>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FaultSuiteRunFailure {
     pub index: usize,
@@ -139,14 +139,14 @@ pub struct FaultSuiteRunFailure {
     pub failure_summary: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FaultSuiteRunFailureKind {
     AttemptFailure,
     SuiteBudget,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum FaultSuiteStopReason {
     Failure {
@@ -155,7 +155,7 @@ pub enum FaultSuiteStopReason {
     },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FaultSuiteRunAttempt {
     pub index: usize,

@@ -11232,6 +11232,11 @@ fn validate_quorum_dm_artifacts(
 }
 
 #[cfg(test)]
+pub(crate) fn write_success_artifacts_for_test(root: &Path, scenario: &str) {
+    tests::write_success_artifacts(root, scenario);
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         ArtifactIdentityPolicy, POD_LIFECYCLE_EVIDENCE_ARTIFACT, RunMetadataArtifact,
@@ -21932,7 +21937,7 @@ mod tests {
         }
     }
 
-    fn write_success_artifacts(root: &std::path::Path, scenario: &str) {
+    pub(super) fn write_success_artifacts(root: &std::path::Path, scenario: &str) {
         let run_id = "run-00000000-0000-4000-8000-000000000001";
         let case_dir = root.join("fault_io_eio_preserves_committed_objects");
         fs::create_dir_all(&case_dir).expect("case dir");

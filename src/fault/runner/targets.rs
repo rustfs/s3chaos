@@ -40,6 +40,7 @@ pub(super) fn plan_requires_volume_bindings(plan: &FaultPlan) -> bool {
             fault.target(),
             crate::fault::plan::FaultTarget::RustfsVolume { .. }
                 | crate::fault::plan::FaultTarget::DedicatedBlockDevice
+                | crate::fault::plan::FaultTarget::DedicatedLazyFsMount
         )
     })
 }

@@ -24,22 +24,22 @@ use crate::fault::{
     scenarios::{
         ADMIN_DECOMMISSION_SCENARIO, ADMIN_REBALANCE_SCENARIO, CLOCK_SKEW_SCENARIO,
         CLUSTER_COLD_RESTART_SCENARIO, CREDENTIAL_ROTATION_MID_LOAD_SCENARIO, DISK_FULL_SCENARIO,
-        DM_DROP_WRITES_AFTER_ACK_DELETE_MARKER_SCENARIO,
+        DM_DELAY_SCENARIO, DM_DROP_WRITES_AFTER_ACK_DELETE_MARKER_SCENARIO,
         DM_DROP_WRITES_AFTER_ACK_MULTIPART_COMPLETE_SCENARIO,
         DM_DROP_WRITES_AFTER_ACK_OVERWRITE_SCENARIO, DM_DROP_WRITES_AFTER_ACK_PUT_SCENARIO,
-        DM_DROP_WRITES_AFTER_ACK_ZERO_BYTE_PUT_SCENARIO, DM_FLAKEY_SCENARIO,
+        DM_DROP_WRITES_AFTER_ACK_ZERO_BYTE_PUT_SCENARIO, DM_DUST_SCENARIO, DM_FLAKEY_SCENARIO,
         DM_FLAKEY_VERSIONED_HOT_SCENARIO, FRESH_VOLUME_REPLACEMENT_SCENARIO, FaultBackend,
         FaultParameterSchema, FaultScenario, FaultScenarioSpec, IO_EIO_DURING_MULTIPART_SCENARIO,
         IO_EIO_SAME_POD_TWO_VOLUMES_SCENARIO, IO_EIO_SCENARIO, IO_LATENCY_SCENARIO,
-        IO_READ_MISTAKE_SCENARIO, IO_READ_ONLY_SCENARIO, METADATA_SHARD_CORRUPTION_SCENARIO,
-        NETWORK_ASYMMETRIC_PARTITION_SCENARIO, NETWORK_CORRUPT_SCENARIO, NETWORK_DELAY_SCENARIO,
-        NETWORK_DUPLICATE_SCENARIO, NETWORK_FLAKY_SCENARIO, NETWORK_LOSS_SCENARIO,
-        NETWORK_PARTITION_DURING_HEAL_SCENARIO, NETWORK_PARTITION_ONE_SCENARIO,
-        NETWORK_PARTITION_WRITE_QUORUM_LOSS_SCENARIO, NETWORK_SPLIT_BRAIN_SCENARIO,
-        NODE_CRASH_PROXY_SCENARIO, ON_DISK_BITROT_SCENARIO, POD_CRASH_VERSIONED_HOT_SCENARIO,
-        POD_FAILURE_QUORUM_EDGE_SCENARIO, POD_FAILURE_SCENARIO, POD_GRACEFUL_RESTART_ONE_SCENARIO,
-        POD_KILL_ONE_SCENARIO, POD_RESTART_STORM_SCENARIO, QUORUM_P_DM_EIO_SCENARIO,
-        QUORUM_P_IO_FAULT_SCENARIO, QUORUM_P_PLUS_ONE_IO_FAULT_SCENARIO,
+        IO_READ_MISTAKE_SCENARIO, IO_READ_ONLY_SCENARIO, LAZYFS_POWERLOSS_SCENARIO,
+        METADATA_SHARD_CORRUPTION_SCENARIO, NETWORK_ASYMMETRIC_PARTITION_SCENARIO,
+        NETWORK_CORRUPT_SCENARIO, NETWORK_DELAY_SCENARIO, NETWORK_DUPLICATE_SCENARIO,
+        NETWORK_FLAKY_SCENARIO, NETWORK_LOSS_SCENARIO, NETWORK_PARTITION_DURING_HEAL_SCENARIO,
+        NETWORK_PARTITION_ONE_SCENARIO, NETWORK_PARTITION_WRITE_QUORUM_LOSS_SCENARIO,
+        NETWORK_SPLIT_BRAIN_SCENARIO, NODE_CRASH_PROXY_SCENARIO, ON_DISK_BITROT_SCENARIO,
+        POD_CRASH_VERSIONED_HOT_SCENARIO, POD_FAILURE_QUORUM_EDGE_SCENARIO, POD_FAILURE_SCENARIO,
+        POD_GRACEFUL_RESTART_ONE_SCENARIO, POD_KILL_ONE_SCENARIO, POD_RESTART_STORM_SCENARIO,
+        QUORUM_P_DM_EIO_SCENARIO, QUORUM_P_IO_FAULT_SCENARIO, QUORUM_P_PLUS_ONE_IO_FAULT_SCENARIO,
         ROLLING_RESTART_ALL_SCENARIO, STALE_DISK_RETURN_DETECT_SCENARIO, STRESS_CPU_SCENARIO,
         STRESS_MEMORY_SCENARIO, WARP_UNDER_CHAOS_SCENARIO, scenario_spec,
     },
@@ -345,6 +345,9 @@ pub enum FaultKind {
     RustfsServerMemoryStress,
     RustfsBlockDeviceFlakey,
     RustfsBlockDeviceDropWritesCrash,
+    RustfsBlockDeviceDust,
+    RustfsBlockDeviceDelay,
+    RustfsLazyFsPowerloss,
     RustfsServerPodGracefulRestart,
     RustfsServerRollingRestart,
     RustfsServerColdRestart,
@@ -376,6 +379,9 @@ impl FaultKind {
             Self::RustfsServerMemoryStress => "rustfs_server_memory_stress",
             Self::RustfsBlockDeviceFlakey => "rustfs_block_device_flakey",
             Self::RustfsBlockDeviceDropWritesCrash => "rustfs_block_device_drop_writes_crash",
+            Self::RustfsBlockDeviceDust => "rustfs_block_device_dust",
+            Self::RustfsBlockDeviceDelay => "rustfs_block_device_delay",
+            Self::RustfsLazyFsPowerloss => "rustfs_lazyfs_powerloss",
             Self::RustfsServerPodGracefulRestart => "rustfs_server_pod_graceful_restart",
             Self::RustfsServerRollingRestart => "rustfs_server_rolling_restart",
             Self::RustfsServerColdRestart => "rustfs_server_cold_restart",
@@ -392,6 +398,8 @@ pub enum FaultTarget {
     RustfsServerPeerNetwork,
     RustfsServerResource,
     DedicatedBlockDevice,
+    /// Dedicated host LazyFS FUSE mount over an explicitly assigned backing directory.
+    DedicatedLazyFsMount,
     /// The whole Tenant StatefulSet: every RustFS server Pod in turn or at
     /// once. Plans select it as `FixedTargets(1)`, meaning one StatefulSet;
     /// the Pod set is proven live from that StatefulSet at apply time.
@@ -410,6 +418,7 @@ impl FaultTarget {
                 "one RustFS server Pod under resource pressure".to_string()
             }
             Self::DedicatedBlockDevice => "one dedicated block-device-backed PV".to_string(),
+            Self::DedicatedLazyFsMount => "one dedicated LazyFS FUSE-backed PV mount".to_string(),
             Self::RustfsServerStatefulSet => {
                 "every RustFS server Pod of the Tenant StatefulSet".to_string()
             }
@@ -565,7 +574,42 @@ pub enum FaultInjectionParameters {
         workers: u32,
         size: String,
     },
+    DmDust {
+        #[serde(rename = "badBlocks")]
+        bad_blocks: Vec<u64>,
+        #[serde(rename = "blockSizeBytes")]
+        block_size_bytes: u32,
+        #[serde(rename = "clearOnWrite")]
+        clear_on_write: bool,
+        #[serde(rename = "failReadOnBadBlock")]
+        fail_read_on_bad_block: bool,
+    },
+    DmDelay {
+        #[serde(rename = "readDelayMs")]
+        read_delay_ms: u32,
+        #[serde(rename = "writeDelayMs")]
+        write_delay_ms: u32,
+    },
+    LazyFs {
+        #[serde(rename = "cacheSizeMb")]
+        cache_size_mb: u32,
+        #[serde(rename = "dropUnsyncedOnCrash")]
+        drop_unsynced_on_crash: bool,
+        #[serde(rename = "triggerAfterMs")]
+        trigger_after_ms: u64,
+        #[serde(rename = "crashFifoPath")]
+        crash_fifo_path: String,
+    },
 }
+
+pub const MAX_DM_DUST_BAD_BLOCKS: usize = 64;
+pub const MAX_DM_DUST_BLOCK_OFFSET: u64 = u64::MAX / 8;
+pub const MAX_DM_DELAY_MS: u32 = 10_000;
+pub const MIN_LAZYFS_CACHE_SIZE_MB: u32 = 16;
+pub const MAX_LAZYFS_CACHE_SIZE_MB: u32 = 4_096;
+pub const MIN_LAZYFS_TRIGGER_AFTER_MS: u64 = 100;
+pub const MAX_LAZYFS_TRIGGER_AFTER_MS: u64 = 300_000;
+pub const DEFAULT_LAZYFS_CRASH_FIFO_PATH: &str = "/run/s3chaos/lazyfs-crash.fifo";
 
 impl FaultInjectionParameters {
     pub fn resolve_for_kind(&self, kind: FaultKind) -> Result<Self> {
@@ -617,6 +661,9 @@ impl FaultInjectionParameters {
             FaultParameterSchema::ClockSkew => FaultKind::RustfsServerClockSkew,
             FaultParameterSchema::StressCpu => FaultKind::RustfsServerCpuStress,
             FaultParameterSchema::StressMemory => FaultKind::RustfsServerMemoryStress,
+            FaultParameterSchema::DmDust => FaultKind::RustfsBlockDeviceDust,
+            FaultParameterSchema::DmDelay => FaultKind::RustfsBlockDeviceDelay,
+            FaultParameterSchema::LazyFs => FaultKind::RustfsLazyFsPowerloss,
             FaultParameterSchema::None => bail!("scenario does not support typed params yet"),
         };
         self.validate_for_kind(kind)
@@ -714,6 +761,50 @@ impl FaultInjectionParameters {
         }
     }
 
+    pub fn dm_dust(&self) -> Result<(&[u64], u32, bool, bool)> {
+        match self {
+            Self::DmDust {
+                bad_blocks,
+                block_size_bytes,
+                clear_on_write,
+                fail_read_on_bad_block,
+            } => Ok((
+                bad_blocks.as_slice(),
+                *block_size_bytes,
+                *clear_on_write,
+                *fail_read_on_bad_block,
+            )),
+            other => bail!("expected dmDust parameters, got {:?}", other),
+        }
+    }
+
+    pub fn dm_delay(&self) -> Result<(u32, u32)> {
+        match self {
+            Self::DmDelay {
+                read_delay_ms,
+                write_delay_ms,
+            } => Ok((*read_delay_ms, *write_delay_ms)),
+            other => bail!("expected dmDelay parameters, got {:?}", other),
+        }
+    }
+
+    pub fn lazyfs(&self) -> Result<(u32, bool, u64, &str)> {
+        match self {
+            Self::LazyFs {
+                cache_size_mb,
+                drop_unsynced_on_crash,
+                trigger_after_ms,
+                crash_fifo_path,
+            } => Ok((
+                *cache_size_mb,
+                *drop_unsynced_on_crash,
+                *trigger_after_ms,
+                crash_fifo_path.as_str(),
+            )),
+            other => bail!("expected lazyFs parameters, got {:?}", other),
+        }
+    }
+
     fn default_for_kind(kind: FaultKind) -> Self {
         match kind {
             FaultKind::RustfsVolumeLatency => Self::IoLatency {
@@ -751,6 +842,22 @@ impl FaultInjectionParameters {
             FaultKind::RustfsServerMemoryStress => Self::StressMemory {
                 workers: 1,
                 size: "512MiB".to_string(),
+            },
+            FaultKind::RustfsBlockDeviceDust => Self::DmDust {
+                bad_blocks: vec![16, 32, 64, 128],
+                block_size_bytes: 4096,
+                clear_on_write: true,
+                fail_read_on_bad_block: true,
+            },
+            FaultKind::RustfsBlockDeviceDelay => Self::DmDelay {
+                read_delay_ms: 150,
+                write_delay_ms: 250,
+            },
+            FaultKind::RustfsLazyFsPowerloss => Self::LazyFs {
+                cache_size_mb: 256,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 5_000,
+                crash_fifo_path: DEFAULT_LAZYFS_CRASH_FIFO_PATH.to_string(),
             },
             _ => Self::Default,
         }
@@ -851,6 +958,36 @@ impl FaultInjectionParameters {
                 validate_memory_size(size)?;
                 Ok(())
             }
+            (
+                FaultKind::RustfsBlockDeviceDust,
+                Self::DmDust {
+                    bad_blocks,
+                    block_size_bytes,
+                    clear_on_write: _,
+                    fail_read_on_bad_block,
+                },
+            ) => validate_dm_dust_params(bad_blocks, *block_size_bytes, *fail_read_on_bad_block),
+            (
+                FaultKind::RustfsBlockDeviceDelay,
+                Self::DmDelay {
+                    read_delay_ms,
+                    write_delay_ms,
+                },
+            ) => validate_dm_delay_params(*read_delay_ms, *write_delay_ms),
+            (
+                FaultKind::RustfsLazyFsPowerloss,
+                Self::LazyFs {
+                    cache_size_mb,
+                    drop_unsynced_on_crash,
+                    trigger_after_ms,
+                    crash_fifo_path,
+                },
+            ) => validate_lazyfs_params(
+                *cache_size_mb,
+                *drop_unsynced_on_crash,
+                *trigger_after_ms,
+                crash_fifo_path,
+            ),
             _ => bail!(
                 "parameters kind {:?} is not supported by fault kind {}",
                 self,
@@ -936,6 +1073,109 @@ fn validate_memory_size(value: &str) -> Result<()> {
     ensure!(
         (64..=8192).contains(&mib),
         "params.size must be between 64MiB and 8192MiB"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_dm_dust_params(
+    bad_blocks: &[u64],
+    block_size_bytes: u32,
+    fail_read_on_bad_block: bool,
+) -> Result<()> {
+    ensure!(
+        matches!(block_size_bytes, 512 | 4096),
+        "params.blockSizeBytes for dm-dust must be 512 or 4096, got {block_size_bytes}"
+    );
+    ensure!(
+        !bad_blocks.is_empty(),
+        "params.badBlocks for dm-dust must contain at least one non-zero block offset"
+    );
+    ensure!(
+        bad_blocks.len() <= MAX_DM_DUST_BAD_BLOCKS,
+        "params.badBlocks for dm-dust must contain at most {MAX_DM_DUST_BAD_BLOCKS} offsets, got {}",
+        bad_blocks.len()
+    );
+    let mut unique = BTreeSet::new();
+    for &block in bad_blocks {
+        ensure!(
+            block > 0,
+            "params.badBlocks for dm-dust must not target block 0 (protects superblock/partition header)"
+        );
+        ensure!(
+            block <= MAX_DM_DUST_BLOCK_OFFSET,
+            "params.badBlocks offset {block} exceeds maximum safe dm-dust offset {MAX_DM_DUST_BLOCK_OFFSET}"
+        );
+        ensure!(
+            unique.insert(block),
+            "params.badBlocks for dm-dust must not contain duplicate offset {block}"
+        );
+    }
+    ensure!(
+        fail_read_on_bad_block,
+        "params.failReadOnBadBlock must be true so dm-dust activates bad-block read failures"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_dm_delay_params(read_delay_ms: u32, write_delay_ms: u32) -> Result<()> {
+    ensure!(
+        read_delay_ms <= MAX_DM_DELAY_MS,
+        "params.readDelayMs must be <= {MAX_DM_DELAY_MS}, got {read_delay_ms}"
+    );
+    ensure!(
+        write_delay_ms <= MAX_DM_DELAY_MS,
+        "params.writeDelayMs must be <= {MAX_DM_DELAY_MS}, got {write_delay_ms}"
+    );
+    ensure!(
+        read_delay_ms > 0 || write_delay_ms > 0,
+        "at least one of params.readDelayMs or params.writeDelayMs must be greater than zero"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_lazyfs_params(
+    cache_size_mb: u32,
+    drop_unsynced_on_crash: bool,
+    trigger_after_ms: u64,
+    crash_fifo_path: &str,
+) -> Result<()> {
+    ensure!(
+        (MIN_LAZYFS_CACHE_SIZE_MB..=MAX_LAZYFS_CACHE_SIZE_MB).contains(&cache_size_mb),
+        "params.cacheSizeMb for lazyfs must be between {MIN_LAZYFS_CACHE_SIZE_MB} and {MAX_LAZYFS_CACHE_SIZE_MB}, got {cache_size_mb}"
+    );
+    ensure!(
+        drop_unsynced_on_crash,
+        "params.dropUnsyncedOnCrash must be true for lazyfs power-loss amnesia verification"
+    );
+    ensure!(
+        (MIN_LAZYFS_TRIGGER_AFTER_MS..=MAX_LAZYFS_TRIGGER_AFTER_MS).contains(&trigger_after_ms),
+        "params.triggerAfterMs for lazyfs must be between {MIN_LAZYFS_TRIGGER_AFTER_MS} and {MAX_LAZYFS_TRIGGER_AFTER_MS}, got {trigger_after_ms}"
+    );
+    validate_lazyfs_crash_fifo_path(crash_fifo_path)
+}
+
+pub(crate) fn validate_lazyfs_crash_fifo_path(path: &str) -> Result<()> {
+    const ALLOWED_PREFIXES: &[&str] = &["/run/s3chaos/", "/var/run/s3chaos/", "/tmp/s3chaos/"];
+    ensure!(
+        ALLOWED_PREFIXES
+            .iter()
+            .any(|prefix| path.starts_with(prefix)),
+        "params.crashFifoPath must live under /run/s3chaos/, /var/run/s3chaos/, or /tmp/s3chaos/, got {path:?}"
+    );
+    ensure!(
+        !path.ends_with('/'),
+        "params.crashFifoPath must name a FIFO file, not a directory"
+    );
+    ensure!(
+        path.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')),
+        "params.crashFifoPath contains unsupported characters: {path:?}"
+    );
+    ensure!(
+        path.split('/')
+            .skip(1)
+            .all(|component| !component.is_empty() && component != "." && component != ".."),
+        "params.crashFifoPath must be a normalized path without empty, '.', or '..' components"
     );
     Ok(())
 }
@@ -1184,14 +1424,18 @@ fn fault_kind_accepts_backend(kind: FaultKind, backend: FaultBackend) -> bool {
             FaultKind::RustfsServerCpuStress | FaultKind::RustfsServerMemoryStress,
             FaultBackend::ChaosMeshStressChaos
         ) | (
-            FaultKind::RustfsBlockDeviceFlakey | FaultKind::RustfsBlockDeviceDropWritesCrash,
+            FaultKind::RustfsBlockDeviceFlakey
+                | FaultKind::RustfsBlockDeviceDropWritesCrash
+                | FaultKind::RustfsBlockDeviceDust
+                | FaultKind::RustfsBlockDeviceDelay,
             FaultBackend::DeviceMapper
-        ) | (
-            FaultKind::RustfsServerPodGracefulRestart
-                | FaultKind::RustfsServerRollingRestart
-                | FaultKind::RustfsServerColdRestart,
-            FaultBackend::KubernetesLifecycle
-        )
+        ) | (FaultKind::RustfsLazyFsPowerloss, FaultBackend::LazyFs)
+            | (
+                FaultKind::RustfsServerPodGracefulRestart
+                    | FaultKind::RustfsServerRollingRestart
+                    | FaultKind::RustfsServerColdRestart,
+                FaultBackend::KubernetesLifecycle
+            )
     )
 }
 
@@ -1244,7 +1488,10 @@ fn fault_kind_accepts_selection(kind: FaultKind, selection: FaultSelection) -> b
         | FaultKind::RustfsServerCpuStress
         | FaultKind::RustfsServerMemoryStress
         | FaultKind::RustfsBlockDeviceFlakey
-        | FaultKind::RustfsBlockDeviceDropWritesCrash => match selection {
+        | FaultKind::RustfsBlockDeviceDropWritesCrash
+        | FaultKind::RustfsBlockDeviceDust
+        | FaultKind::RustfsBlockDeviceDelay
+        | FaultKind::RustfsLazyFsPowerloss => match selection {
             FaultSelection::FixedTargets(count) => count == 1,
             FaultSelection::Percent(_) => false,
             FaultSelection::RuntimeQuorum(_) => false,
@@ -1287,8 +1534,14 @@ fn fault_kind_accepts_target(kind: FaultKind, target: &FaultTarget) -> bool {
         FaultKind::RustfsServerCpuStress | FaultKind::RustfsServerMemoryStress => {
             matches!(target, FaultTarget::RustfsServerResource)
         }
-        FaultKind::RustfsBlockDeviceFlakey | FaultKind::RustfsBlockDeviceDropWritesCrash => {
+        FaultKind::RustfsBlockDeviceFlakey
+        | FaultKind::RustfsBlockDeviceDropWritesCrash
+        | FaultKind::RustfsBlockDeviceDust
+        | FaultKind::RustfsBlockDeviceDelay => {
             matches!(target, FaultTarget::DedicatedBlockDevice)
+        }
+        FaultKind::RustfsLazyFsPowerloss => {
+            matches!(target, FaultTarget::DedicatedLazyFsMount)
         }
         FaultKind::RustfsServerPodGracefulRestart => {
             matches!(target, FaultTarget::RustfsServerPod)
@@ -1563,6 +1816,30 @@ impl FaultPlan {
                 FaultSelection::FixedTargets(1),
                 scenario.duration,
             )?,
+            DM_DUST_SCENARIO => FaultInjection::new_with_parameters(
+                FaultKind::RustfsBlockDeviceDust,
+                spec.backend,
+                FaultTarget::DedicatedBlockDevice,
+                FaultSelection::FixedTargets(1),
+                scenario.duration,
+                options.scenario_parameters.clone(),
+            )?,
+            DM_DELAY_SCENARIO => FaultInjection::new_with_parameters(
+                FaultKind::RustfsBlockDeviceDelay,
+                spec.backend,
+                FaultTarget::DedicatedBlockDevice,
+                FaultSelection::FixedTargets(1),
+                scenario.duration,
+                options.scenario_parameters.clone(),
+            )?,
+            LAZYFS_POWERLOSS_SCENARIO => FaultInjection::new_with_parameters(
+                FaultKind::RustfsLazyFsPowerloss,
+                spec.backend,
+                FaultTarget::DedicatedLazyFsMount,
+                FaultSelection::FixedTargets(1),
+                scenario.duration,
+                options.scenario_parameters.clone(),
+            )?,
             DM_FLAKEY_VERSIONED_HOT_SCENARIO
             | NODE_CRASH_PROXY_SCENARIO
             | DM_DROP_WRITES_AFTER_ACK_PUT_SCENARIO
@@ -1656,7 +1933,10 @@ impl FaultPlan {
     }
 
     pub fn requires_static_storage(&self) -> bool {
-        self.fault.backend() == FaultBackend::DeviceMapper
+        matches!(
+            self.fault.backend(),
+            FaultBackend::DeviceMapper | FaultBackend::LazyFs
+        )
     }
 
     pub fn backend_summary(&self) -> String {
@@ -1730,7 +2010,10 @@ mod tests {
         FaultInjectionParameters, FaultKind, FaultPlan, FaultPlanOptions, FaultSelection,
         FaultTarget, FaultWorkloadMode,
     };
-    use crate::fault::scenarios::{CLOCK_SKEW_SCENARIO, NETWORK_SPLIT_BRAIN_SCENARIO};
+    use crate::fault::scenarios::{
+        CLOCK_SKEW_SCENARIO, DM_DELAY_SCENARIO, DM_DUST_SCENARIO, LAZYFS_POWERLOSS_SCENARIO,
+        NETWORK_SPLIT_BRAIN_SCENARIO,
+    };
     use crate::fault::{
         config::FaultTestConfig,
         quorum::{ErasureSetShape, QuorumCaseClass, QuorumVolumeBoundary},
@@ -2410,5 +2693,230 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn dm_dust_parameters_enforce_bounds_and_reject_unsafe_offsets() {
+        let valid = FaultInjectionParameters::DmDust {
+            bad_blocks: vec![8, 64, 512],
+            block_size_bytes: 4096,
+            clear_on_write: true,
+            fail_read_on_bad_block: true,
+        };
+        valid
+            .validate_for_scenario(DM_DUST_SCENARIO)
+            .expect("valid dm-dust params");
+        assert!(valid.validate_for_scenario(DM_DELAY_SCENARIO).is_err());
+
+        // Block size 512 is also valid.
+        FaultInjectionParameters::DmDust {
+            bad_blocks: vec![1],
+            block_size_bytes: 512,
+            clear_on_write: false,
+            fail_read_on_bad_block: true,
+        }
+        .validate_for_scenario(DM_DUST_SCENARIO)
+        .expect("512-byte dm-dust block size");
+
+        // Reject invalid block sizes, block 0, empty list, duplicates, over-bound list, and no-op read flag.
+        let invalid_cases = [
+            FaultInjectionParameters::DmDust {
+                bad_blocks: vec![16],
+                block_size_bytes: 1024,
+                clear_on_write: true,
+                fail_read_on_bad_block: true,
+            },
+            FaultInjectionParameters::DmDust {
+                bad_blocks: vec![],
+                block_size_bytes: 4096,
+                clear_on_write: true,
+                fail_read_on_bad_block: true,
+            },
+            FaultInjectionParameters::DmDust {
+                bad_blocks: vec![0, 16],
+                block_size_bytes: 4096,
+                clear_on_write: true,
+                fail_read_on_bad_block: true,
+            },
+            FaultInjectionParameters::DmDust {
+                bad_blocks: vec![16, 16],
+                block_size_bytes: 4096,
+                clear_on_write: true,
+                fail_read_on_bad_block: true,
+            },
+            FaultInjectionParameters::DmDust {
+                bad_blocks: (1..=(super::MAX_DM_DUST_BAD_BLOCKS as u64 + 1)).collect(),
+                block_size_bytes: 4096,
+                clear_on_write: true,
+                fail_read_on_bad_block: true,
+            },
+            FaultInjectionParameters::DmDust {
+                bad_blocks: vec![16],
+                block_size_bytes: 4096,
+                clear_on_write: true,
+                fail_read_on_bad_block: false,
+            },
+            FaultInjectionParameters::DmDust {
+                bad_blocks: vec![u64::MAX],
+                block_size_bytes: 4096,
+                clear_on_write: true,
+                fail_read_on_bad_block: true,
+            },
+        ];
+        for invalid in invalid_cases {
+            assert!(
+                invalid.validate_for_scenario(DM_DUST_SCENARIO).is_err(),
+                "expected dm-dust rejection for {invalid:?}"
+            );
+        }
+
+        // Default resolution produces safe non-empty defaults.
+        let injection = FaultInjection::new(
+            FaultKind::RustfsBlockDeviceDust,
+            FaultBackend::DeviceMapper,
+            FaultTarget::DedicatedBlockDevice,
+            FaultSelection::FixedTargets(1),
+            Duration::from_secs(60),
+        )
+        .expect("default dm-dust injection");
+        let (blocks, block_size, clear_on_write, fail_read) =
+            injection.parameters().dm_dust().expect("dmDust params");
+        assert!(!blocks.is_empty());
+        assert_eq!(block_size, 4096);
+        assert!(clear_on_write);
+        assert!(fail_read);
+    }
+
+    #[test]
+    fn dm_delay_parameters_require_bounded_positive_latency() {
+        for (read_ms, write_ms) in [(1, 0), (0, 1), (250, 500), (10_000, 10_000)] {
+            FaultInjectionParameters::DmDelay {
+                read_delay_ms: read_ms,
+                write_delay_ms: write_ms,
+            }
+            .validate_for_scenario(DM_DELAY_SCENARIO)
+            .expect("valid dm-delay params");
+        }
+        for (read_ms, write_ms) in [(0, 0), (10_001, 0), (0, 10_001), (10_001, 10_001)] {
+            assert!(
+                FaultInjectionParameters::DmDelay {
+                    read_delay_ms: read_ms,
+                    write_delay_ms: write_ms,
+                }
+                .validate_for_scenario(DM_DELAY_SCENARIO)
+                .is_err(),
+                "expected dm-delay rejection for ({read_ms}, {write_ms})"
+            );
+        }
+        assert!(
+            FaultInjectionParameters::DmDelay {
+                read_delay_ms: 100,
+                write_delay_ms: 100,
+            }
+            .validate_for_scenario(DM_DUST_SCENARIO)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn lazyfs_parameters_enforce_amnesia_and_safe_fifo_paths() {
+        let valid = FaultInjectionParameters::LazyFs {
+            cache_size_mb: 256,
+            drop_unsynced_on_crash: true,
+            trigger_after_ms: 5_000,
+            crash_fifo_path: "/run/s3chaos/lazyfs-crash.fifo".to_string(),
+        };
+        valid
+            .validate_for_scenario(LAZYFS_POWERLOSS_SCENARIO)
+            .expect("valid lazyfs params");
+
+        let invalid_cases = [
+            // drop_unsynced_on_crash must be true
+            FaultInjectionParameters::LazyFs {
+                cache_size_mb: 256,
+                drop_unsynced_on_crash: false,
+                trigger_after_ms: 5_000,
+                crash_fifo_path: "/run/s3chaos/lazyfs-crash.fifo".to_string(),
+            },
+            // cache_size_mb out of bounds
+            FaultInjectionParameters::LazyFs {
+                cache_size_mb: 8,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 5_000,
+                crash_fifo_path: "/run/s3chaos/lazyfs-crash.fifo".to_string(),
+            },
+            FaultInjectionParameters::LazyFs {
+                cache_size_mb: 8192,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 5_000,
+                crash_fifo_path: "/run/s3chaos/lazyfs-crash.fifo".to_string(),
+            },
+            // trigger_after_ms out of bounds
+            FaultInjectionParameters::LazyFs {
+                cache_size_mb: 256,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 50,
+                crash_fifo_path: "/run/s3chaos/lazyfs-crash.fifo".to_string(),
+            },
+            FaultInjectionParameters::LazyFs {
+                cache_size_mb: 256,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 300_001,
+                crash_fifo_path: "/run/s3chaos/lazyfs-crash.fifo".to_string(),
+            },
+            // unsafe FIFO paths (outside s3chaos dir, traversal, shell injection, directory)
+            FaultInjectionParameters::LazyFs {
+                cache_size_mb: 256,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 5_000,
+                crash_fifo_path: "/etc/passwd".to_string(),
+            },
+            FaultInjectionParameters::LazyFs {
+                cache_size_mb: 256,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 5_000,
+                crash_fifo_path: "/run/s3chaos/../etc/shadow".to_string(),
+            },
+            FaultInjectionParameters::LazyFs {
+                cache_size_mb: 256,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 5_000,
+                crash_fifo_path: "/run/s3chaos/crash;rm -rf /".to_string(),
+            },
+            FaultInjectionParameters::LazyFs {
+                cache_size_mb: 256,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 5_000,
+                crash_fifo_path: "/run/s3chaos/".to_string(),
+            },
+        ];
+        for invalid in invalid_cases {
+            assert!(
+                invalid
+                    .validate_for_scenario(LAZYFS_POWERLOSS_SCENARIO)
+                    .is_err(),
+                "expected lazyfs rejection for {invalid:?}"
+            );
+        }
+
+        let plan = FaultPlan::from_scenario_with_options(
+            &FaultScenario {
+                name: LAZYFS_POWERLOSS_SCENARIO.to_string(),
+                case_name: "fault_lazyfs_powerloss_amnesia_preserves_fsynced_commits",
+                duration: Duration::from_secs(300),
+                percent: 20,
+                object_count: 64,
+            },
+            scenario_spec(LAZYFS_POWERLOSS_SCENARIO).expect("lazyfs spec"),
+            FaultPlanOptions {
+                scenario_parameters: valid,
+                ..FaultPlanOptions::default()
+            },
+        )
+        .expect("lazyfs plan");
+        assert!(plan.requires_static_storage());
+        assert_eq!(plan.required_backends(), vec![FaultBackend::LazyFs]);
+        assert_eq!(plan.fault().kind(), FaultKind::RustfsLazyFsPowerloss);
+        assert_eq!(plan.fault().target(), &FaultTarget::DedicatedLazyFsMount);
     }
 }

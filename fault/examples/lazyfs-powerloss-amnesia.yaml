@@ -1,0 +1,23 @@
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: FaultSuite
+metadata:
+  name: lazyfs-powerloss-amnesia
+budgets:
+  maxDuration: 1h
+  stopOnFirstFailure: true
+  continueOnSeverities: []
+  recoveryStableWindowSeconds: 60
+artifacts:
+  required: strict
+scenarios:
+  - name: lazyfs-powerloss
+    faultDuration: 10m
+    workload:
+      objects: 120
+      concurrency: 8
+    params:
+      kind: lazyFs
+      cacheSizeMb: 256
+      dropUnsyncedOnCrash: true
+      triggerAfterMs: 5000
+      crashFifoPath: /run/s3chaos/lazyfs-crash.fifo

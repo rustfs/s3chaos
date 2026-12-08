@@ -739,6 +739,11 @@ impl FaultSuitePlanTarget {
                 summary: target.summary(),
                 path: None,
             },
+            FaultTarget::DedicatedLazyFsMount => Self {
+                kind: "dedicated-lazyfs-mount".to_string(),
+                summary: target.summary(),
+                path: None,
+            },
             FaultTarget::RustfsServerStatefulSet => Self {
                 kind: "rustfs-server-statefulset".to_string(),
                 summary: target.summary(),
@@ -2038,5 +2043,46 @@ scenarios:
                 .to_string()
                 .contains("recoveryStableWindowSeconds must be less")
         );
+    }
+
+    #[test]
+    fn host_storage_dust_delay_and_lazyfs_examples_resolve_and_plan() {
+        for (name, yaml, expected_scenario, expected_backend) in [
+            (
+                "dm-dust-bad-sectors.yaml",
+                include_str!("../../fault/examples/dm-dust-bad-sectors.yaml"),
+                "dm-dust",
+                "device-mapper",
+            ),
+            (
+                "dm-delay-gray-failure.yaml",
+                include_str!("../../fault/examples/dm-delay-gray-failure.yaml"),
+                "dm-delay",
+                "device-mapper",
+            ),
+            (
+                "lazyfs-powerloss-amnesia.yaml",
+                include_str!("../../fault/examples/lazyfs-powerloss-amnesia.yaml"),
+                "lazyfs-powerloss",
+                "lazyfs",
+            ),
+        ] {
+            let suite = serde_yaml_ng::from_str::<FaultSuite>(yaml)
+                .unwrap_or_else(|err| panic!("parse {name}: {err}"))
+                .resolve()
+                .unwrap_or_else(|err| panic!("resolve {name}: {err}"));
+            let base = FaultTestConfig::for_test("real-cluster", "fast-csi");
+            let expanded =
+                build_fault_suite_plan_expansion(suite, base, format!("plan-{expected_scenario}"))
+                    .unwrap_or_else(|err| panic!("plan {name}: {err}"));
+            assert!(expanded.plan.requires_static_storage, "{name}");
+            assert!(!expanded.plan.requires_chaos_mesh, "{name}");
+            assert_eq!(expanded.plan.attempts.len(), 1, "{name}");
+            let attempt = &expanded.plan.attempts[0];
+            assert_eq!(attempt.scenario, expected_scenario, "{name}");
+            assert_eq!(attempt.expected_backend, expected_backend, "{name}");
+            assert_eq!(attempt.faults.len(), 1, "{name}");
+            assert_eq!(attempt.faults[0].backend, expected_backend, "{name}");
+        }
     }
 }
