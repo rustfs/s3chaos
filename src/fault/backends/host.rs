@@ -23,7 +23,8 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    thread::sleep,
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, JoinHandle, sleep},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -35,8 +36,10 @@ use crate::{
             DmDelayCommandPlan, DmDustCommandPlan, DmFilesystemCheck, HOST_STORAGE_PROOF_ARTIFACT,
             HostStorageAllowlist, HostStorageMutationIntent, HostStorageMutationProof,
             HostStorageNodeSelector, HostStoragePersistentVolumeClaimRef,
-            HostStoragePostCleanupObservation, HostStorageTargetObservation, LazyFsCommandPlan,
-            LazyFsHostTarget, normalized_dm_table_sha256,
+            HostStoragePostCleanupObservation, HostStorageTargetObservation,
+            LAZYFS_ACTIVE_ARTIFACT, LAZYFS_CLEANUP_ARTIFACT, LAZYFS_PLAN_ARTIFACT,
+            LazyFsActiveArtifact, LazyFsCommandPlan, LazyFsHostTarget, LazyFsPlanArtifact,
+            LazyFsPostCleanupArtifact, LazyFsTargetBinding, normalized_dm_table_sha256,
         },
         plan::{FaultInjection, FaultKind},
         scenarios::FaultScenario,
@@ -1007,10 +1010,20 @@ if [ -n "$config_path" ] && [ -e "$config_path" ]; then
 fi"#;
 
 pub(crate) trait LazyFsHostExecutor: Send + Sync {
+    fn verify_target_volume_binding(
+        &self,
+        node: &str,
+        container_mount_path: &str,
+        expected_host_mount_path: &str,
+    ) -> Result<LazyFsTargetBinding>;
     fn ensure_helper_ready(&self) -> Result<()>;
-    fn run_host(&self, args: &[String]) -> Result<CommandOutput>;
-    fn run_host_checked(&self, args: &[String]) -> Result<CommandOutput>;
-    fn delete_helper(&self) -> Result<()>;
+    fn run_host_with_timeout(&self, args: &[String], timeout: Duration) -> Result<CommandOutput>;
+    fn run_host_checked_with_timeout(
+        &self,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<CommandOutput>;
+    fn delete_helper_with_timeout(&self, timeout: Duration) -> Result<()>;
 }
 
 struct KubectlLazyFsHostExecutor {
@@ -1032,6 +1045,45 @@ impl KubectlLazyFsHostExecutor {
 }
 
 impl LazyFsHostExecutor for KubectlLazyFsHostExecutor {
+    fn verify_target_volume_binding(
+        &self,
+        node: &str,
+        container_mount_path: &str,
+        expected_host_mount_path: &str,
+    ) -> Result<LazyFsTargetBinding> {
+        let mapping = verify_dm_volume_mapping(
+            &self.config,
+            node,
+            container_mount_path,
+            expected_host_mount_path,
+            DmPodReadiness::Required,
+        )
+        .with_context(|| {
+            format!(
+                "verify target RustFS Pod/PVC/PV binding for LazyFS mount {:?} on node {:?}",
+                expected_host_mount_path, node
+            )
+        })?;
+        ensure!(
+            mapping.node == node && mapping.mount_path == expected_host_mount_path,
+            "resolved RustFS target volume ({:?} on {:?}) does not match configured LazyFS mount ({:?} on {:?})",
+            mapping.mount_path,
+            mapping.node,
+            expected_host_mount_path,
+            node
+        );
+        Ok(LazyFsTargetBinding {
+            node: mapping.node,
+            pod: mapping.pod,
+            pod_uid: mapping.pod_uid,
+            volume_name: mapping.volume_name,
+            persistent_volume_claim: mapping.pvc,
+            persistent_volume: mapping.pv,
+            container_mount_path: mapping.container_mount_path,
+            host_mount_path: mapping.mount_path,
+        })
+    }
+
     fn ensure_helper_ready(&self) -> Result<()> {
         let manifest = dm_helper_manifest(
             &self.config,
@@ -1051,7 +1103,7 @@ impl LazyFsHostExecutor for KubectlLazyFsHostExecutor {
             ])
             .run_checked()?;
         kubectl.create_yaml_command(manifest).run_checked()?;
-        kubectl
+        if let Err(error) = kubectl
             .command([
                 "wait",
                 "--for=condition=Ready",
@@ -1059,29 +1111,39 @@ impl LazyFsHostExecutor for KubectlLazyFsHostExecutor {
                 &self.helper_pod,
                 "--timeout=60s",
             ])
-            .run_checked()?;
+            .run_checked()
+        {
+            let _ = self.delete_helper_with_timeout(Duration::from_secs(15));
+            return Err(error);
+        }
         Ok(())
     }
 
-    fn run_host(&self, args: &[String]) -> Result<CommandOutput> {
-        host_command::run(
+    fn run_host_with_timeout(&self, args: &[String], timeout: Duration) -> Result<CommandOutput> {
+        host_command::run_with_timeout(
             &self.config,
             &self.config.test_namespace,
             &self.helper_pod,
             args.iter().map(String::as_str),
+            timeout,
         )
     }
 
-    fn run_host_checked(&self, args: &[String]) -> Result<CommandOutput> {
-        host_command::run_checked(
+    fn run_host_checked_with_timeout(
+        &self,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<CommandOutput> {
+        host_command::run_checked_with_timeout(
             &self.config,
             &self.config.test_namespace,
             &self.helper_pod,
             args.iter().map(String::as_str),
+            timeout,
         )
     }
 
-    fn delete_helper(&self) -> Result<()> {
+    fn delete_helper_with_timeout(&self, timeout: Duration) -> Result<()> {
         Kubectl::new(&self.config)
             .namespaced(&self.config.test_namespace)
             .command([
@@ -1091,19 +1153,53 @@ impl LazyFsHostExecutor for KubectlLazyFsHostExecutor {
                 "--ignore-not-found",
                 "--wait=false",
             ])
+            .timeout(timeout)
             .run_checked()?;
         Ok(())
     }
 }
 
+#[derive(Default)]
+struct LazyFsTriggerState {
+    cancelled: bool,
+    finished: bool,
+    crash_triggered: bool,
+    triggered_at_ms: Option<u64>,
+    trigger_delay_elapsed_ms: Option<u64>,
+    trigger_error: Option<String>,
+}
+
+struct LazyFsTriggerShared {
+    state: Mutex<LazyFsTriggerState>,
+    condvar: Condvar,
+}
+
+impl LazyFsTriggerShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LazyFsTriggerState::default()),
+            condvar: Condvar::new(),
+        }
+    }
+}
+
 pub(crate) struct LazyFsGuard {
     plan: LazyFsCommandPlan,
+    target_binding: LazyFsTargetBinding,
     collector: ArtifactCollector,
     case_name: String,
     scenario: String,
     mutation_lease: HostMutationLease,
-    executor: Box<dyn LazyFsHostExecutor>,
-    crash_triggered: bool,
+    executor: Arc<dyn LazyFsHostExecutor>,
+    command_timeout: Duration,
+    helper_created: bool,
+    helper_ready: bool,
+    mounted_by_guard: bool,
+    files_created: bool,
+    armed_at_ms: u64,
+    armed_instant: Option<Instant>,
+    trigger_shared: Arc<LazyFsTriggerShared>,
+    trigger_worker: Option<JoinHandle<()>>,
     cleaned_up: bool,
 }
 
@@ -1117,7 +1213,7 @@ impl LazyFsGuard {
     ) -> Result<Self> {
         let plan = validate_lazyfs_config(config, injection, run_id)?;
         let helper_pod = helper_pod_name(run_id);
-        let executor = Box::new(KubectlLazyFsHostExecutor::new(
+        let executor: Arc<dyn LazyFsHostExecutor> = Arc::new(KubectlLazyFsHostExecutor::new(
             config,
             helper_pod,
             plan.node.clone(),
@@ -1131,25 +1227,45 @@ impl LazyFsGuard {
         scenario: &FaultScenario,
         injection: &FaultInjection,
         run_id: &str,
-        executor: Box<dyn LazyFsHostExecutor>,
+        executor: Arc<dyn LazyFsHostExecutor>,
     ) -> Result<Self> {
         let plan = validate_lazyfs_config(config, injection, run_id)?;
+        let target_binding = executor.verify_target_volume_binding(
+            &plan.node,
+            &config.rustfs_volume_path,
+            &plan.mount_path,
+        )?;
         let mutation_lease = HostMutationLease::from_config(config, run_id)?;
+        let plan_artifact = LazyFsPlanArtifact {
+            scenario: scenario.name.clone(),
+            plan: plan.clone(),
+            target_binding: target_binding.clone(),
+        };
         collector.write_text(
             scenario.case_name,
-            "lazyfs-plan.json",
-            &serde_json::to_string_pretty(&plan)?,
+            LAZYFS_PLAN_ARTIFACT,
+            &serde_json::to_string_pretty(&plan_artifact)?,
         )?;
 
-        executor.ensure_helper_ready()?;
+        // Construct the guard BEFORE creating/waiting on the helper pod so any error
+        // during helper creation or readiness always cleans up the helper pod.
         let mut guard = Self {
             plan,
+            target_binding,
             collector: collector.clone(),
             case_name: scenario.case_name.to_string(),
             scenario: scenario.name.clone(),
             mutation_lease,
             executor,
-            crash_triggered: false,
+            command_timeout: config.cluster.timeout,
+            helper_created: false,
+            helper_ready: false,
+            mounted_by_guard: false,
+            files_created: false,
+            armed_at_ms: 0,
+            armed_instant: None,
+            trigger_shared: Arc::new(LazyFsTriggerShared::new()),
+            trigger_worker: None,
             cleaned_up: false,
         };
 
@@ -1165,6 +1281,10 @@ impl LazyFsGuard {
     }
 
     fn activate_internal(&mut self) -> Result<()> {
+        self.helper_created = true;
+        self.executor.ensure_helper_ready()?;
+        self.helper_ready = true;
+
         for executable in [
             self.plan.binary_path.as_str(),
             "/usr/bin/fusermount3",
@@ -1174,78 +1294,267 @@ impl LazyFsGuard {
         ] {
             self.require_executable(executable)?;
         }
+
+        // Fail closed on any pre-existing FUSE mount instead of silently reusing it.
+        if let Some(existing_fstype) = self.observe_mount_fstype(self.command_timeout)?
+            && existing_fstype.to_ascii_lowercase().starts_with("fuse")
+        {
+            bail!(
+                "refusing to apply LazyFS on {:?}: a pre-existing FUSE mount ({existing_fstype:?}) is already active; clean up stale mounts before applying",
+                self.plan.mount_path
+            );
+        }
+
         self.mutation_lease.set_phase(HostMutationPhase::Prepared)?;
 
-        self.executor.run_host_checked(&[
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            LAZYFS_WRITE_CONFIG_SCRIPT.to_string(),
-            "s3chaos-lazyfs-write-config".to_string(),
-            self.plan.config_path.clone(),
-            self.plan.config_toml.clone(),
-        ])?;
-
-        self.executor.run_host_checked(&[
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            LAZYFS_ENSURE_FIFO_SCRIPT.to_string(),
-            "s3chaos-lazyfs-ensure-fifo".to_string(),
-            self.plan.crash_fifo_path.clone(),
-        ])?;
-
-        if !self.is_fuse_mounted()? {
-            let mut launch = vec![
+        self.files_created = true;
+        self.executor.run_host_checked_with_timeout(
+            &[
                 "/bin/sh".to_string(),
                 "-c".to_string(),
-                LAZYFS_LAUNCH_MOUNT_SCRIPT.to_string(),
-                "s3chaos-lazyfs-mount".to_string(),
-            ];
-            launch.extend(self.plan.mount_command.iter().cloned());
-            self.executor.run_host_checked(&launch)?;
-            self.wait_fuse_mounted(Duration::from_secs(15))?;
-        }
+                LAZYFS_WRITE_CONFIG_SCRIPT.to_string(),
+                "s3chaos-lazyfs-write-config".to_string(),
+                self.plan.config_path.clone(),
+                self.plan.config_toml.clone(),
+            ],
+            self.command_timeout,
+        )?;
+
+        self.executor.run_host_checked_with_timeout(
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                LAZYFS_ENSURE_FIFO_SCRIPT.to_string(),
+                "s3chaos-lazyfs-ensure-fifo".to_string(),
+                self.plan.crash_fifo_path.clone(),
+            ],
+            self.command_timeout,
+        )?;
 
         self.mutation_lease
             .set_phase(HostMutationPhase::Activating)?;
+        let mut launch = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            LAZYFS_LAUNCH_MOUNT_SCRIPT.to_string(),
+            "s3chaos-lazyfs-mount".to_string(),
+        ];
+        launch.extend(self.plan.mount_command.iter().cloned());
+        self.mounted_by_guard = true;
         self.executor
-            .run_host_checked(&self.plan.crash_trigger_command)?;
-        self.crash_triggered = true;
+            .run_host_checked_with_timeout(&launch, self.command_timeout)?;
+        self.wait_fuse_mounted(Duration::from_secs(15))?;
+
+        let armed_at_ms = now_ms();
+        let armed_instant = Instant::now();
+        self.armed_at_ms = armed_at_ms;
+        self.armed_instant = Some(armed_instant);
         self.mutation_lease.set_phase(HostMutationPhase::Active)?;
+
+        // Arm the delayed crash trigger so `lazyfs::clear-cache` fires AFTER `trigger_after_ms`
+        // elapses during the workload window rather than prematurely at apply() time.
+        self.arm_delayed_crash_trigger(armed_instant)?;
 
         let active_snapshot = self.ensure_active("active")?;
         self.collector.write_text(
             &self.case_name,
-            "lazyfs-active.json",
+            LAZYFS_ACTIVE_ARTIFACT,
             &serde_json::to_string_pretty(&active_snapshot)?,
         )?;
         Ok(())
     }
 
+    fn arm_delayed_crash_trigger(&mut self, armed_instant: Instant) -> Result<()> {
+        let shared = Arc::clone(&self.trigger_shared);
+        let executor = Arc::clone(&self.executor);
+        let trigger_command = self.plan.crash_trigger_command.clone();
+        let delay = Duration::from_millis(self.plan.trigger_after_ms);
+        let command_timeout = self.command_timeout.min(Duration::from_secs(30));
+        let collector = self.collector.clone();
+        let case_name = self.case_name.clone();
+        let scenario = self.scenario.clone();
+        let plan = self.plan.clone();
+        let target_binding = self.target_binding.clone();
+        let armed_at_ms = self.armed_at_ms;
+
+        let handle = thread::Builder::new()
+            .name(format!("s3chaos-lazyfs-trigger-{}", plan.run_id))
+            .spawn(move || {
+                let mut guard = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    if guard.cancelled {
+                        guard.finished = true;
+                        shared.condvar.notify_all();
+                        return;
+                    }
+                    let elapsed = armed_instant.elapsed();
+                    if elapsed >= delay {
+                        break;
+                    }
+                    let remaining = delay.saturating_sub(elapsed);
+                    let (next_guard, _) = shared
+                        .condvar
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard = next_guard;
+                }
+                drop(guard);
+
+                let trigger_result =
+                    executor.run_host_checked_with_timeout(&trigger_command, command_timeout);
+                let elapsed_ms =
+                    u64::try_from(armed_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let triggered_at_ms = now_ms();
+
+                let mut guard = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match trigger_result {
+                    Ok(_) => {
+                        guard.crash_triggered = true;
+                        guard.triggered_at_ms = Some(triggered_at_ms);
+                        guard.trigger_delay_elapsed_ms = Some(elapsed_ms);
+                        let artifact = LazyFsActiveArtifact {
+                            stage: "crash-triggered".to_string(),
+                            scenario,
+                            run_id: plan.run_id.clone(),
+                            node: plan.node.clone(),
+                            mount_path: plan.mount_path.clone(),
+                            root_dir: plan.root_dir.clone(),
+                            crash_fifo_path: plan.crash_fifo_path.clone(),
+                            config_path: plan.config_path.clone(),
+                            fstype: "fuse.lazyfs".to_string(),
+                            cache_size_mb: plan.cache_size_mb,
+                            drop_unsynced_on_crash: plan.drop_unsynced_on_crash,
+                            armed_at_ms,
+                            trigger_after_ms: plan.trigger_after_ms,
+                            crash_triggered: true,
+                            triggered_at_ms: Some(triggered_at_ms),
+                            trigger_delay_elapsed_ms: Some(elapsed_ms),
+                            target_binding,
+                        };
+                        if let Ok(text) = serde_json::to_string_pretty(&artifact) {
+                            let _ = collector.write_text(&case_name, LAZYFS_ACTIVE_ARTIFACT, &text);
+                        }
+                    }
+                    Err(error) => {
+                        guard.trigger_error = Some(format!("{error:#}"));
+                    }
+                }
+                guard.finished = true;
+                shared.condvar.notify_all();
+            })
+            .context("spawn delayed LazyFS crash trigger thread")?;
+
+        self.trigger_worker = Some(handle);
+        Ok(())
+    }
+
+    fn wait_for_delayed_trigger(&self, max_wait: Duration) -> Result<()> {
+        let deadline = Instant::now() + max_wait;
+        let mut guard = self
+            .trigger_shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !guard.finished {
+            let now = Instant::now();
+            if now >= deadline {
+                bail!(
+                    "timed out waiting for delayed LazyFS crash trigger after {}ms",
+                    self.plan.trigger_after_ms
+                );
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_guard, _) = self
+                .trigger_shared
+                .condvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+        }
+        Ok(())
+    }
+
+    fn cancel_trigger_and_join(
+        &mut self,
+        deadline: Instant,
+        total_timeout: Duration,
+    ) -> Result<()> {
+        {
+            let mut guard = self
+                .trigger_shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.cancelled = true;
+            self.trigger_shared.condvar.notify_all();
+        }
+        let Some(handle) = self.trigger_worker.take() else {
+            return Ok(());
+        };
+        let mut guard = self
+            .trigger_shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !guard.finished {
+            let now = Instant::now();
+            if now >= deadline {
+                bail!(
+                    "LazyFS cleanup timed out after {total_timeout:?} waiting for delayed crash trigger thread to exit"
+                );
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_guard, _) = self
+                .trigger_shared
+                .condvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+        }
+        drop(guard);
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("delayed LazyFS crash trigger thread panicked"))?;
+        Ok(())
+    }
+
     fn require_executable(&self, executable: &str) -> Result<()> {
         self.executor
-            .run_host_checked(&[
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                "[ -x \"$1\" ]".to_string(),
-                "s3chaos-lazyfs-require-exec".to_string(),
-                executable.to_string(),
-            ])
+            .run_host_checked_with_timeout(
+                &[
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "[ -x \"$1\" ]".to_string(),
+                    "s3chaos-lazyfs-require-exec".to_string(),
+                    executable.to_string(),
+                ],
+                self.command_timeout,
+            )
             .with_context(|| {
                 format!("required LazyFS host executable {executable:?} is unavailable")
             })?;
         Ok(())
     }
 
-    fn observe_mount_fstype(&self) -> Result<Option<String>> {
-        let output = self.executor.run_host(&[
-            "/usr/bin/findmnt".to_string(),
-            "-n".to_string(),
-            "--raw".to_string(),
-            "-o".to_string(),
-            "FSTYPE".to_string(),
-            "--mountpoint".to_string(),
-            self.plan.mount_path.clone(),
-        ])?;
+    fn observe_mount_fstype(&self, timeout: Duration) -> Result<Option<String>> {
+        let output = self.executor.run_host_with_timeout(
+            &[
+                "/usr/bin/findmnt".to_string(),
+                "-n".to_string(),
+                "--raw".to_string(),
+                "-o".to_string(),
+                "FSTYPE".to_string(),
+                "--mountpoint".to_string(),
+                self.plan.mount_path.clone(),
+            ],
+            timeout,
+        )?;
         if output.code == Some(0) {
             let fstype = output.stdout.trim().to_string();
             Ok((!fstype.is_empty()).then_some(fstype))
@@ -1254,16 +1563,17 @@ impl LazyFsGuard {
         }
     }
 
-    fn is_fuse_mounted(&self) -> Result<bool> {
+    fn is_fuse_mounted(&self, timeout: Duration) -> Result<bool> {
         Ok(self
-            .observe_mount_fstype()?
+            .observe_mount_fstype(timeout)?
             .is_some_and(|fstype| fstype.to_ascii_lowercase().starts_with("fuse")))
     }
 
     fn wait_fuse_mounted(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.is_fuse_mounted()? {
+            let remaining = remaining_timeout(deadline, "wait for LazyFS FUSE mount", timeout)?;
+            if self.is_fuse_mounted(remaining)? {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -1277,8 +1587,18 @@ impl LazyFsGuard {
     }
 
     pub(crate) fn ensure_active(&self, stage: &str) -> Result<Value> {
+        if stage == "after-workload" {
+            let remaining_delay = self
+                .armed_instant
+                .map(|armed| {
+                    Duration::from_millis(self.plan.trigger_after_ms)
+                        .saturating_sub(armed.elapsed())
+                })
+                .unwrap_or_else(|| Duration::from_millis(self.plan.trigger_after_ms));
+            self.wait_for_delayed_trigger(remaining_delay + Duration::from_secs(30))?;
+        }
         let fstype = self
-            .observe_mount_fstype()?
+            .observe_mount_fstype(self.command_timeout)?
             .filter(|value| value.to_ascii_lowercase().starts_with("fuse"))
             .with_context(|| {
                 format!(
@@ -1287,38 +1607,90 @@ impl LazyFsGuard {
                 )
             })?;
         self.executor
-            .run_host_checked(&[
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                "[ -p \"$1\" ] && [ ! -L \"$1\" ]".to_string(),
-                "s3chaos-lazyfs-check-fifo".to_string(),
-                self.plan.crash_fifo_path.clone(),
-            ])
+            .run_host_checked_with_timeout(
+                &[
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "[ -p \"$1\" ] && [ ! -L \"$1\" ]".to_string(),
+                    "s3chaos-lazyfs-check-fifo".to_string(),
+                    self.plan.crash_fifo_path.clone(),
+                ],
+                self.command_timeout,
+            )
             .with_context(|| {
                 format!(
                     "LazyFS crash FIFO {:?} is missing at stage {stage}",
                     self.plan.crash_fifo_path
                 )
             })?;
-        Ok(serde_json::json!({
-            "stage": stage,
-            "scenario": self.scenario,
-            "runId": self.plan.run_id,
-            "node": self.plan.node,
-            "mountPath": self.plan.mount_path,
-            "rootDir": self.plan.root_dir,
-            "crashFifoPath": self.plan.crash_fifo_path,
-            "configPath": self.plan.config_path,
-            "fstype": fstype,
-            "cacheSizeMb": self.plan.cache_size_mb,
-            "dropUnsyncedOnCrash": self.plan.drop_unsynced_on_crash,
-            "triggerAfterMs": self.plan.trigger_after_ms,
-            "crashTriggered": self.crash_triggered,
-        }))
+
+        let (crash_triggered, triggered_at_ms, trigger_delay_elapsed_ms, trigger_error) = {
+            let guard = self
+                .trigger_shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.crash_triggered,
+                guard.triggered_at_ms,
+                guard.trigger_delay_elapsed_ms,
+                guard.trigger_error.clone(),
+            )
+        };
+        if let Some(error) = trigger_error {
+            bail!("delayed LazyFS crash trigger failed at stage {stage}: {error}");
+        }
+        if stage == "after-workload" {
+            ensure!(
+                crash_triggered,
+                "LazyFS crash trigger did not fire after {}ms before stage {stage}",
+                self.plan.trigger_after_ms
+            );
+        }
+
+        let artifact = LazyFsActiveArtifact {
+            stage: stage.to_string(),
+            scenario: self.scenario.clone(),
+            run_id: self.plan.run_id.clone(),
+            node: self.plan.node.clone(),
+            mount_path: self.plan.mount_path.clone(),
+            root_dir: self.plan.root_dir.clone(),
+            crash_fifo_path: self.plan.crash_fifo_path.clone(),
+            config_path: self.plan.config_path.clone(),
+            fstype,
+            cache_size_mb: self.plan.cache_size_mb,
+            drop_unsynced_on_crash: self.plan.drop_unsynced_on_crash,
+            armed_at_ms: self.armed_at_ms,
+            trigger_after_ms: self.plan.trigger_after_ms,
+            crash_triggered,
+            triggered_at_ms,
+            trigger_delay_elapsed_ms,
+            target_binding: self.target_binding.clone(),
+        };
+        if stage == "after-workload" {
+            self.collector.write_text(
+                &self.case_name,
+                LAZYFS_ACTIVE_ARTIFACT,
+                &serde_json::to_string_pretty(&artifact)?,
+            )?;
+        }
+        Ok(serde_json::to_value(&artifact)?)
     }
 
     pub(crate) fn snapshot(&self, stage: &str) -> Result<Value> {
-        let fstype = self.observe_mount_fstype()?;
+        let fstype = self.observe_mount_fstype(self.command_timeout)?;
+        let (crash_triggered, triggered_at_ms, trigger_delay_elapsed_ms) = {
+            let guard = self
+                .trigger_shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.crash_triggered,
+                guard.triggered_at_ms,
+                guard.trigger_delay_elapsed_ms,
+            )
+        };
         Ok(serde_json::json!({
             "stage": stage,
             "scenario": self.scenario,
@@ -1328,78 +1700,172 @@ impl LazyFsGuard {
             "rootDir": self.plan.root_dir,
             "crashFifoPath": self.plan.crash_fifo_path,
             "fstype": fstype,
-            "crashTriggered": self.crash_triggered,
+            "armedAtMs": self.armed_at_ms,
+            "triggerAfterMs": self.plan.trigger_after_ms,
+            "crashTriggered": crash_triggered,
+            "triggeredAtMs": triggered_at_ms,
+            "triggerDelayElapsedMs": trigger_delay_elapsed_ms,
             "cleanedUp": self.cleaned_up,
+            "targetBinding": self.target_binding,
         }))
     }
 
-    pub(crate) fn cleanup_with_timeout(&mut self, _timeout: Duration) -> Result<()> {
+    pub(crate) fn cleanup_with_timeout(&mut self, timeout: Duration) -> Result<()> {
         if self.cleaned_up {
             return Ok(());
         }
-        self.mutation_lease.set_phase(HostMutationPhase::Rollback)?;
-        let result = self.cleanup_host_resources();
-        let helper_delete = self.executor.delete_helper();
-        match result {
+        let deadline = Instant::now() + timeout;
+        let mut errors = Vec::new();
+
+        // Record rollback phase best-effort without aborting unmount or helper pod deletion.
+        if let Err(error) = self.mutation_lease.set_phase(HostMutationPhase::Rollback) {
+            errors.push(format!("mark host mutation lease rollback: {error:#}"));
+        }
+
+        if let Err(error) = self.cancel_trigger_and_join(deadline, timeout) {
+            errors.push(format!("{error:#}"));
+        }
+
+        let cleanup_result = if self.helper_ready {
+            self.cleanup_host_resources_before(deadline, timeout)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = &cleanup_result {
+            errors.push(format!("{error:#}"));
+        }
+
+        let helper_delete = if self.helper_created {
+            let helper_timeout = remaining_timeout(deadline, "delete helper pod", timeout)
+                .unwrap_or(Duration::from_millis(250));
+            self.executor.delete_helper_with_timeout(helper_timeout)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = &helper_delete {
+            errors.push(format!("delete LazyFS helper pod: {error:#}"));
+        }
+
+        let (crash_triggered, triggered_at_ms, trigger_cancelled) = {
+            let guard = self
+                .trigger_shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.crash_triggered,
+                guard.triggered_at_ms,
+                guard.cancelled && !guard.crash_triggered,
+            )
+        };
+
+        match cleanup_result {
             Ok(()) => {
-                let post_cleanup = serde_json::json!({
-                    "scenario": self.scenario,
-                    "runId": self.plan.run_id,
-                    "node": self.plan.node,
-                    "mountPath": self.plan.mount_path,
-                    "crashFifoPath": self.plan.crash_fifo_path,
-                    "configPath": self.plan.config_path,
-                    "unmounted": true,
-                    "artifactsRemoved": true,
-                });
-                let _ = self.collector.write_text(
-                    &self.case_name,
-                    "lazyfs-post-cleanup.json",
-                    &serde_json::to_string_pretty(&post_cleanup)?,
-                );
-                self.mutation_lease.clear()?;
+                let post_cleanup = LazyFsPostCleanupArtifact {
+                    scenario: self.scenario.clone(),
+                    run_id: self.plan.run_id.clone(),
+                    node: self.plan.node.clone(),
+                    mount_path: self.plan.mount_path.clone(),
+                    crash_fifo_path: self.plan.crash_fifo_path.clone(),
+                    config_path: self.plan.config_path.clone(),
+                    armed_at_ms: self.armed_at_ms,
+                    trigger_after_ms: self.plan.trigger_after_ms,
+                    crash_triggered,
+                    triggered_at_ms,
+                    trigger_cancelled,
+                    unmounted: true,
+                    artifacts_removed: true,
+                    target_binding: self.target_binding.clone(),
+                };
+                if let Ok(text) = serde_json::to_string_pretty(&post_cleanup) {
+                    let _ =
+                        self.collector
+                            .write_text(&self.case_name, LAZYFS_CLEANUP_ARTIFACT, &text);
+                }
+                if let Err(error) = self.mutation_lease.clear() {
+                    errors.push(format!("clear host mutation lease: {error:#}"));
+                }
                 self.cleaned_up = true;
-                helper_delete?;
-                Ok(())
             }
-            Err(error) => {
+            Err(_) => {
                 let _ = self
                     .mutation_lease
                     .set_phase(HostMutationPhase::RecoveryRequired);
-                let _ = helper_delete;
-                Err(error)
             }
         }
+
+        ensure!(
+            errors.is_empty(),
+            "LazyFS cleanup failed: {}",
+            errors.join("; ")
+        );
+        Ok(())
     }
 
-    fn cleanup_host_resources(&self) -> Result<()> {
-        if self.is_fuse_mounted()?
-            && let Some(unmount_cmd) = self.plan.cleanup_commands.first()
-        {
-            self.executor.run_host_checked(unmount_cmd)?;
+    fn cleanup_host_resources_before(
+        &self,
+        deadline: Instant,
+        total_timeout: Duration,
+    ) -> Result<()> {
+        if self.mounted_by_guard {
+            let remaining = remaining_timeout(deadline, "check LazyFS mount state", total_timeout)?;
+            if self.is_fuse_mounted(remaining)?
+                && let Some(unmount_cmd) = self.plan.cleanup_commands.first()
+            {
+                let remaining = remaining_timeout(deadline, "unmount LazyFS FUSE", total_timeout)?;
+                self.executor
+                    .run_host_checked_with_timeout(unmount_cmd, remaining)?;
+            }
         }
-        for cmd in self.plan.cleanup_commands.iter().skip(1) {
-            self.executor.run_host_checked(cmd)?;
+        if self.files_created {
+            for cmd in self.plan.cleanup_commands.iter().skip(1) {
+                let remaining =
+                    remaining_timeout(deadline, "remove LazyFS FIFO/config", total_timeout)?;
+                self.executor
+                    .run_host_checked_with_timeout(cmd, remaining)?;
+            }
         }
-        ensure!(
-            !self.is_fuse_mounted()?,
-            "LazyFS FUSE mount at {:?} remained mounted after fusermount3 -u",
-            self.plan.mount_path
-        );
-        self.executor.run_host_checked(&[
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            LAZYFS_VERIFY_CLEAN_SCRIPT.to_string(),
-            "s3chaos-lazyfs-verify-clean".to_string(),
-            self.plan.crash_fifo_path.clone(),
-            self.plan.config_path.clone(),
-        ])?;
+        if self.mounted_by_guard {
+            let remaining =
+                remaining_timeout(deadline, "verify LazyFS FUSE unmounted", total_timeout)?;
+            ensure!(
+                !self.is_fuse_mounted(remaining)?,
+                "LazyFS FUSE mount at {:?} remained mounted after fusermount3 -u",
+                self.plan.mount_path
+            );
+        }
+        if self.files_created {
+            let remaining =
+                remaining_timeout(deadline, "verify LazyFS files removed", total_timeout)?;
+            self.executor.run_host_checked_with_timeout(
+                &[
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    LAZYFS_VERIFY_CLEAN_SCRIPT.to_string(),
+                    "s3chaos-lazyfs-verify-clean".to_string(),
+                    self.plan.crash_fifo_path.clone(),
+                    self.plan.config_path.clone(),
+                ],
+                remaining,
+            )?;
+        }
         Ok(())
     }
 
     fn rollback_best_effort(&mut self) -> Result<()> {
-        let cleanup_result = self.cleanup_host_resources();
-        let _ = self.executor.delete_helper();
+        let timeout = Duration::from_secs(30);
+        let deadline = Instant::now() + timeout;
+        let _ = self.cancel_trigger_and_join(deadline, timeout);
+        let cleanup_result = if self.helper_ready && (self.mounted_by_guard || self.files_created) {
+            self.cleanup_host_resources_before(deadline, timeout)
+        } else {
+            Ok(())
+        };
+        if self.helper_created {
+            let helper_timeout = remaining_timeout(deadline, "delete helper pod", timeout)
+                .unwrap_or(Duration::from_secs(5));
+            let _ = self.executor.delete_helper_with_timeout(helper_timeout);
+        }
         match cleanup_result {
             Ok(()) => {
                 let _ = self.mutation_lease.clear();
@@ -1423,6 +1889,14 @@ impl Drop for LazyFsGuard {
     }
 }
 
+fn remaining_timeout(deadline: Instant, op: &str, total: Duration) -> Result<Duration> {
+    let now = Instant::now();
+    if now >= deadline {
+        bail!("LazyFS cleanup timed out after {total:?} before {op}");
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
 pub(crate) fn cleanup_lazyfs_host(
     config: &FaultTestConfig,
     injection: &FaultInjection,
@@ -1441,17 +1915,21 @@ pub(crate) fn cleanup_lazyfs_host_with_executor(
     executor: &dyn LazyFsHostExecutor,
 ) -> Result<()> {
     let plan = validate_lazyfs_config(config, injection, run_id)?;
-    executor.ensure_helper_ready()?;
+    let timeout = config.cluster.timeout;
     let cleanup_result = (|| -> Result<()> {
-        let mount_check = executor.run_host(&[
-            "/usr/bin/findmnt".to_string(),
-            "-n".to_string(),
-            "--raw".to_string(),
-            "-o".to_string(),
-            "FSTYPE".to_string(),
-            "--mountpoint".to_string(),
-            plan.mount_path.clone(),
-        ])?;
+        executor.ensure_helper_ready()?;
+        let mount_check = executor.run_host_with_timeout(
+            &[
+                "/usr/bin/findmnt".to_string(),
+                "-n".to_string(),
+                "--raw".to_string(),
+                "-o".to_string(),
+                "FSTYPE".to_string(),
+                "--mountpoint".to_string(),
+                plan.mount_path.clone(),
+            ],
+            timeout,
+        )?;
         let is_fuse_mounted = mount_check.code == Some(0)
             && mount_check
                 .stdout
@@ -1459,24 +1937,30 @@ pub(crate) fn cleanup_lazyfs_host_with_executor(
                 .to_ascii_lowercase()
                 .starts_with("fuse");
         if is_fuse_mounted && let Some(unmount_cmd) = plan.cleanup_commands.first() {
-            executor.run_host_checked(unmount_cmd)?;
+            executor.run_host_checked_with_timeout(unmount_cmd, timeout)?;
         }
-        executor.run_host_checked(&[
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            LAZYFS_CLEAN_STALE_CONFIGS_SCRIPT.to_string(),
-            "s3chaos-lazyfs-clean-stale".to_string(),
-            plan.crash_fifo_path.clone(),
-        ])?;
-        let post_mount = executor.run_host(&[
-            "/usr/bin/findmnt".to_string(),
-            "-n".to_string(),
-            "--raw".to_string(),
-            "-o".to_string(),
-            "FSTYPE".to_string(),
-            "--mountpoint".to_string(),
-            plan.mount_path.clone(),
-        ])?;
+        executor.run_host_checked_with_timeout(
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                LAZYFS_CLEAN_STALE_CONFIGS_SCRIPT.to_string(),
+                "s3chaos-lazyfs-clean-stale".to_string(),
+                plan.crash_fifo_path.clone(),
+            ],
+            timeout,
+        )?;
+        let post_mount = executor.run_host_with_timeout(
+            &[
+                "/usr/bin/findmnt".to_string(),
+                "-n".to_string(),
+                "--raw".to_string(),
+                "-o".to_string(),
+                "FSTYPE".to_string(),
+                "--mountpoint".to_string(),
+                plan.mount_path.clone(),
+            ],
+            timeout,
+        )?;
         ensure!(
             !(post_mount.code == Some(0)
                 && post_mount
@@ -1487,17 +1971,20 @@ pub(crate) fn cleanup_lazyfs_host_with_executor(
             "LazyFS FUSE mount at {:?} remained mounted after cleanup",
             plan.mount_path
         );
-        executor.run_host_checked(&[
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            LAZYFS_VERIFY_CLEAN_SCRIPT.to_string(),
-            "s3chaos-lazyfs-verify-clean".to_string(),
-            plan.crash_fifo_path.clone(),
-            String::new(),
-        ])?;
+        executor.run_host_checked_with_timeout(
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                LAZYFS_VERIFY_CLEAN_SCRIPT.to_string(),
+                "s3chaos-lazyfs-verify-clean".to_string(),
+                plan.crash_fifo_path.clone(),
+                String::new(),
+            ],
+            timeout,
+        )?;
         Ok(())
     })();
-    let helper_delete = executor.delete_helper();
+    let helper_delete = executor.delete_helper_with_timeout(timeout);
     cleanup_result?;
     helper_delete?;
     Ok(())
@@ -5468,11 +5955,16 @@ mod tests {
     struct MockLazyFsState {
         helper_created: usize,
         helper_deleted: usize,
+        binding_checks: usize,
         fuse_mounted: bool,
         fifo_exists: bool,
         config_written: bool,
         crash_triggered: bool,
+        fail_binding: bool,
+        fail_helper_ready: bool,
         fail_trigger: bool,
+        unmount_delay: Option<std::time::Duration>,
+        observed_cleanup_timeouts: Vec<std::time::Duration>,
         commands: Vec<Vec<String>>,
     }
 
@@ -5481,14 +5973,46 @@ mod tests {
     }
 
     impl super::LazyFsHostExecutor for MockLazyFsExecutor {
+        fn verify_target_volume_binding(
+            &self,
+            node: &str,
+            container_mount_path: &str,
+            expected_host_mount_path: &str,
+        ) -> Result<crate::fault::host_storage::LazyFsTargetBinding> {
+            let mut state = self.state.lock().expect("state");
+            state.binding_checks += 1;
+            if state.fail_binding {
+                bail!("target RustFS Pod/PVC does not bind {expected_host_mount_path}");
+            }
+            Ok(crate::fault::host_storage::LazyFsTargetBinding {
+                node: node.to_string(),
+                pod: "fault-test-tenant-pool-0-0".to_string(),
+                pod_uid: "pod-uid-lazyfs-0".to_string(),
+                volume_name: "data0".to_string(),
+                persistent_volume_claim: "data0-fault-test-tenant-pool-0-0".to_string(),
+                persistent_volume: "pv-lazyfs-0".to_string(),
+                container_mount_path: container_mount_path.to_string(),
+                host_mount_path: expected_host_mount_path.to_string(),
+            })
+        }
+
         fn ensure_helper_ready(&self) -> Result<()> {
-            self.state.lock().expect("state").helper_created += 1;
+            let mut state = self.state.lock().expect("state");
+            state.helper_created += 1;
+            if state.fail_helper_ready {
+                bail!("timed out waiting for helper pod condition=Ready");
+            }
             Ok(())
         }
 
-        fn run_host(&self, args: &[String]) -> Result<CommandOutput> {
+        fn run_host_with_timeout(
+            &self,
+            args: &[String],
+            timeout: std::time::Duration,
+        ) -> Result<CommandOutput> {
             let mut state = self.state.lock().expect("state");
             state.commands.push(args.to_vec());
+            state.observed_cleanup_timeouts.push(timeout);
             if args.first().map(String::as_str) == Some("/usr/bin/findmnt") {
                 if state.fuse_mounted {
                     return Ok(CommandOutput {
@@ -5510,44 +6034,70 @@ mod tests {
             })
         }
 
-        fn run_host_checked(&self, args: &[String]) -> Result<CommandOutput> {
-            let mut state = self.state.lock().expect("state");
-            state.commands.push(args.to_vec());
-            let tag = args.get(3).map(String::as_str).unwrap_or("");
-            match (args.first().map(String::as_str), tag) {
-                (Some("/bin/sh"), "s3chaos-lazyfs-write-config") => {
-                    state.config_written = true;
-                }
-                (Some("/bin/sh"), "s3chaos-lazyfs-ensure-fifo") => {
-                    state.fifo_exists = true;
-                }
-                (Some("/bin/sh"), "s3chaos-lazyfs-mount") => {
-                    state.fuse_mounted = true;
-                }
-                (Some("/bin/sh"), "s3chaos-lazyfs-clear-cache") => {
-                    if state.fail_trigger {
-                        bail!("injected FIFO write failure");
+        fn run_host_checked_with_timeout(
+            &self,
+            args: &[String],
+            timeout: std::time::Duration,
+        ) -> Result<CommandOutput> {
+            let unmount_delay = {
+                let mut state = self.state.lock().expect("state");
+                state.commands.push(args.to_vec());
+                state.observed_cleanup_timeouts.push(timeout);
+                let tag = args.get(3).map(String::as_str).unwrap_or("");
+                match (args.first().map(String::as_str), tag) {
+                    (Some("/bin/sh"), "s3chaos-lazyfs-write-config") => {
+                        state.config_written = true;
+                        None
                     }
-                    anyhow::ensure!(state.fifo_exists, "FIFO missing on trigger");
-                    state.crash_triggered = true;
+                    (Some("/bin/sh"), "s3chaos-lazyfs-ensure-fifo") => {
+                        state.fifo_exists = true;
+                        None
+                    }
+                    (Some("/bin/sh"), "s3chaos-lazyfs-mount") => {
+                        state.fuse_mounted = true;
+                        None
+                    }
+                    (Some("/bin/sh"), "s3chaos-lazyfs-clear-cache") => {
+                        if state.fail_trigger {
+                            bail!("injected FIFO write failure");
+                        }
+                        anyhow::ensure!(state.fifo_exists, "FIFO missing on trigger");
+                        state.crash_triggered = true;
+                        None
+                    }
+                    (Some("/bin/sh"), "s3chaos-lazyfs-check-fifo") => {
+                        anyhow::ensure!(state.fifo_exists, "FIFO missing on active check");
+                        None
+                    }
+                    (Some("/usr/bin/fusermount3"), _) => {
+                        if let Some(delay) = state.unmount_delay {
+                            Some(delay)
+                        } else {
+                            state.fuse_mounted = false;
+                            None
+                        }
+                    }
+                    (Some("/usr/bin/rm"), _) | (Some("/bin/sh"), "s3chaos-lazyfs-clean-stale") => {
+                        state.fifo_exists = false;
+                        state.config_written = false;
+                        None
+                    }
+                    (Some("/bin/sh"), "s3chaos-lazyfs-verify-clean") => {
+                        anyhow::ensure!(
+                            !state.fifo_exists && !state.config_written,
+                            "leftover files"
+                        );
+                        None
+                    }
+                    _ => None,
                 }
-                (Some("/bin/sh"), "s3chaos-lazyfs-check-fifo") => {
-                    anyhow::ensure!(state.fifo_exists, "FIFO missing on active check");
+            };
+            if let Some(delay) = unmount_delay {
+                std::thread::sleep(delay);
+                if delay > timeout {
+                    bail!("fusermount3 timed out after {timeout:?}");
                 }
-                (Some("/usr/bin/fusermount3"), _) => {
-                    state.fuse_mounted = false;
-                }
-                (Some("/usr/bin/rm"), _) | (Some("/bin/sh"), "s3chaos-lazyfs-clean-stale") => {
-                    state.fifo_exists = false;
-                    state.config_written = false;
-                }
-                (Some("/bin/sh"), "s3chaos-lazyfs-verify-clean") => {
-                    anyhow::ensure!(
-                        !state.fifo_exists && !state.config_written,
-                        "leftover files"
-                    );
-                }
-                _ => {}
+                self.state.lock().expect("state").fuse_mounted = false;
             }
             Ok(CommandOutput {
                 code: Some(0),
@@ -5556,24 +6106,30 @@ mod tests {
             })
         }
 
-        fn delete_helper(&self) -> Result<()> {
+        fn delete_helper_with_timeout(&self, _timeout: std::time::Duration) -> Result<()> {
             self.state.lock().expect("state").helper_deleted += 1;
             Ok(())
         }
     }
 
-    #[test]
-    fn lazyfs_guard_executes_mount_crash_trigger_and_guaranteed_cleanup() {
+    fn test_lazyfs_fixture(
+        dir: &std::path::Path,
+        token: &str,
+        trigger_after_ms: u64,
+    ) -> (
+        FaultTestConfig,
+        crate::fault::plan::FaultInjection,
+        crate::fault::scenarios::FaultScenario,
+        crate::framework::artifacts::ArtifactCollector,
+        std::path::PathBuf,
+    ) {
         use crate::fault::plan::FaultKind;
         use crate::framework::artifacts::ArtifactCollector;
-        use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let token = "lazyfs-exec-token-1";
-        let state_file = dir.path().join(format!(".host-mutation-{token}.json"));
+        let state_file = dir.join(format!(".host-mutation-{token}.json"));
         let mut config = FaultTestConfig::for_test("lab", "local-static");
-        config.cluster.artifacts_dir = dir.path().join("run");
+        config.cluster.artifacts_dir = dir.join("run");
         std::fs::create_dir_all(&config.cluster.artifacts_dir).expect("artifacts dir");
         config.lazyfs_destructive_enabled = true;
         config.lazyfs_node = Some("worker-a".to_string());
@@ -5592,7 +6148,7 @@ mod tests {
             crate::fault::plan::FaultInjectionParameters::LazyFs {
                 cache_size_mb: 256,
                 drop_unsynced_on_crash: true,
-                trigger_after_ms: 5_000,
+                trigger_after_ms,
                 crash_fifo_path: "/run/s3chaos/lazyfs-crash.fifo".to_string(),
             },
         )
@@ -5605,8 +6161,79 @@ mod tests {
             object_count: 16,
         };
         let collector = ArtifactCollector::new(config.cluster.artifacts_dir.clone());
+        (config, injection, scenario, collector, state_file)
+    }
 
-        // 1. Full apply -> ensure_active -> cleanup lifecycle.
+    #[test]
+    fn lazyfs_guard_executes_mount_crash_trigger_and_guaranteed_cleanup() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        // 1. Target RustFS Pod/PVC binding mismatch fails closed BEFORE creating any helper pod.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (config, injection, scenario, collector, state_file) =
+            test_lazyfs_fixture(dir.path(), "lazyfs-exec-token-1", 150);
+        let bad_binding_state = Arc::new(Mutex::new(MockLazyFsState {
+            fail_binding: true,
+            ..MockLazyFsState::default()
+        }));
+        let err = super::LazyFsGuard::apply_with_executor(
+            &config,
+            &collector,
+            &scenario,
+            &injection,
+            "run-lazyfs-bad-binding",
+            Arc::new(MockLazyFsExecutor {
+                state: bad_binding_state.clone(),
+            }),
+        )
+        .err()
+        .expect("unbound Pod/PVC must fail closed");
+        assert!(
+            err.to_string().contains("does not bind"),
+            "unexpected binding error: {err:#}"
+        );
+        {
+            let st = bad_binding_state.lock().expect("state");
+            assert_eq!(st.binding_checks, 1);
+            assert_eq!(st.helper_created, 0, "must fail before creating helper pod");
+            assert!(!st.fuse_mounted);
+        }
+
+        // 2. Pre-existing FUSE mount on mount_path fails closed WITHOUT unmounting it.
+        let pre_mounted_state = Arc::new(Mutex::new(MockLazyFsState {
+            fuse_mounted: true,
+            ..MockLazyFsState::default()
+        }));
+        let err = super::LazyFsGuard::apply_with_executor(
+            &config,
+            &collector,
+            &scenario,
+            &injection,
+            "run-lazyfs-premounted",
+            Arc::new(MockLazyFsExecutor {
+                state: pre_mounted_state.clone(),
+            }),
+        )
+        .err()
+        .expect("pre-existing FUSE mount must be rejected");
+        assert!(
+            err.to_string().contains("pre-existing FUSE mount"),
+            "{err:#}"
+        );
+        assert!(!state_file.exists(), "rollback must clear mutation lease");
+        {
+            let st = pre_mounted_state.lock().expect("state");
+            assert!(
+                st.fuse_mounted,
+                "guard must NOT unmount a pre-existing FUSE mount it did not create"
+            );
+            assert_eq!(st.helper_created, 1);
+            assert_eq!(st.helper_deleted, 1);
+        }
+
+        // 3. Delayed trigger: apply() mounts LazyFS WITHOUT firing clear-cache immediately;
+        //    clear-cache fires AFTER trigger_after_ms (150ms), and cleanup tears everything down.
         let mock_state = Arc::new(Mutex::new(MockLazyFsState::default()));
         let mut guard = super::LazyFsGuard::apply_with_executor(
             &config,
@@ -5614,7 +6241,7 @@ mod tests {
             &scenario,
             &injection,
             "run-lazyfs-1",
-            Box::new(MockLazyFsExecutor {
+            Arc::new(MockLazyFsExecutor {
                 state: mock_state.clone(),
             }),
         )
@@ -5625,16 +6252,40 @@ mod tests {
         );
         {
             let st = mock_state.lock().expect("state");
+            assert_eq!(st.binding_checks, 1);
             assert!(st.fuse_mounted);
             assert!(st.fifo_exists);
             assert!(st.config_written);
-            assert!(st.crash_triggered);
+            assert!(
+                !st.crash_triggered,
+                "clear-cache must NOT fire immediately at apply() before trigger_after_ms elapses"
+            );
         }
-        let active = guard
+        let early_active = guard.ensure_active("active").expect("ensure active at t=0");
+        assert_eq!(early_active["fstype"], serde_json::json!("fuse.lazyfs"));
+        assert_eq!(early_active["crashTriggered"], serde_json::json!(false));
+        assert_eq!(
+            early_active["targetBinding"]["pod"],
+            serde_json::json!("fault-test-tenant-pool-0-0")
+        );
+
+        let after_workload = guard
             .ensure_active("after-workload")
-            .expect("ensure active");
-        assert_eq!(active["fstype"], serde_json::json!("fuse.lazyfs"));
-        assert_eq!(active["crashTriggered"], serde_json::json!(true));
+            .expect("ensure active after workload & trigger_after_ms");
+        assert_eq!(after_workload["fstype"], serde_json::json!("fuse.lazyfs"));
+        assert_eq!(after_workload["crashTriggered"], serde_json::json!(true));
+        assert!(
+            after_workload["triggeredAtMs"].as_u64().is_some(),
+            "triggeredAtMs must be recorded"
+        );
+        assert!(
+            after_workload["triggerDelayElapsedMs"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 150,
+            "delay must honor trigger_after_ms: {after_workload}"
+        );
+        assert!(mock_state.lock().expect("state").crash_triggered);
 
         guard
             .cleanup_with_timeout(Duration::from_secs(10))
@@ -5669,34 +6320,88 @@ mod tests {
                 .is_file()
         );
 
-        // 2. Failure during FIFO crash trigger rolls back mount, FIFO, config, and lease.
+        // 4. Early cleanup cancels pending delayed trigger without firing clear-cache.
+        let (long_config, long_injection, long_scenario, long_collector, _) =
+            test_lazyfs_fixture(dir.path(), "lazyfs-exec-cancel", 5_000);
+        let cancel_state = Arc::new(Mutex::new(MockLazyFsState::default()));
+        let mut cancel_guard = super::LazyFsGuard::apply_with_executor(
+            &long_config,
+            &long_collector,
+            &long_scenario,
+            &long_injection,
+            "run-lazyfs-cancel",
+            Arc::new(MockLazyFsExecutor {
+                state: cancel_state.clone(),
+            }),
+        )
+        .expect("lazyfs apply for cancel");
+        let cancel_started = Instant::now();
+        cancel_guard
+            .cleanup_with_timeout(Duration::from_secs(5))
+            .expect("early cleanup must cancel trigger");
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(2),
+            "early cleanup must cancel promptly without sleeping full trigger_after_ms"
+        );
+        {
+            let st = cancel_state.lock().expect("state");
+            assert!(
+                !st.crash_triggered,
+                "cancelled trigger must never write lazyfs::clear-cache"
+            );
+            assert!(!st.fuse_mounted);
+            assert_eq!(st.helper_deleted, 1);
+        }
+        let post_cleanup_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                long_collector
+                    .case_dir(long_scenario.case_name)
+                    .join("lazyfs-post-cleanup.json"),
+            )
+            .expect("read post cleanup"),
+        )
+        .expect("parse post cleanup");
+        assert_eq!(
+            post_cleanup_json["triggerCancelled"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            post_cleanup_json["crashTriggered"],
+            serde_json::json!(false)
+        );
+
+        // 5. Delayed FIFO trigger failure surfaces on ensure_active("after-workload") and cleans up cleanly.
         let fail_state = Arc::new(Mutex::new(MockLazyFsState {
             fail_trigger: true,
             ..MockLazyFsState::default()
         }));
-        let err = super::LazyFsGuard::apply_with_executor(
+        let mut fail_guard = super::LazyFsGuard::apply_with_executor(
             &config,
             &collector,
             &scenario,
             &injection,
             "run-lazyfs-fail",
-            Box::new(MockLazyFsExecutor {
+            Arc::new(MockLazyFsExecutor {
                 state: fail_state.clone(),
             }),
         )
-        .err()
-        .expect("trigger failure must fail apply");
+        .expect("apply mounts LazyFS before delayed trigger fires");
+        let err = fail_guard
+            .ensure_active("after-workload")
+            .expect_err("delayed FIFO failure must surface at after-workload");
         assert!(err.to_string().contains("FIFO write failure"), "{err:#}");
-        assert!(!state_file.exists(), "rollback must clear mutation lease");
+        fail_guard
+            .cleanup_with_timeout(Duration::from_secs(10))
+            .expect("cleanup after trigger error");
         {
             let st = fail_state.lock().expect("state");
-            assert!(!st.fuse_mounted, "rollback must unmount FUSE");
-            assert!(!st.fifo_exists, "rollback must remove FIFO");
-            assert!(!st.config_written, "rollback must remove config");
+            assert!(!st.fuse_mounted);
+            assert!(!st.fifo_exists);
+            assert!(!st.config_written);
             assert_eq!(st.helper_deleted, 1);
         }
 
-        // 3. Standalone cleanup_lazyfs_host unmounts stale FUSE mount and removes FIFO/configs.
+        // 6. Standalone cleanup_lazyfs_host unmounts stale FUSE mount and removes FIFO/configs.
         let stale_state = Arc::new(Mutex::new(MockLazyFsState {
             fuse_mounted: true,
             fifo_exists: true,
@@ -5718,5 +6423,155 @@ mod tests {
         assert!(!st.config_written);
         assert_eq!(st.helper_created, 1);
         assert_eq!(st.helper_deleted, 1);
+    }
+
+    #[test]
+    fn lazyfs_guard_cleanup_handles_helper_failure_lease_error_and_timeout() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. ensure_helper_ready failure in apply_with_executor STILL deletes the helper pod.
+        let (config, injection, scenario, collector, state_file) =
+            test_lazyfs_fixture(dir.path(), "lazyfs-helper-fail-apply", 5_000);
+        let helper_fail_apply = Arc::new(Mutex::new(MockLazyFsState {
+            fail_helper_ready: true,
+            ..MockLazyFsState::default()
+        }));
+        let err = super::LazyFsGuard::apply_with_executor(
+            &config,
+            &collector,
+            &scenario,
+            &injection,
+            "run-helper-fail-apply",
+            Arc::new(MockLazyFsExecutor {
+                state: helper_fail_apply.clone(),
+            }),
+        )
+        .err()
+        .expect("helper ready failure must error");
+        assert!(err.to_string().contains("condition=Ready"), "{err:#}");
+        assert!(
+            !state_file.exists(),
+            "lease must be cleared when no host mutation happened"
+        );
+        {
+            let st = helper_fail_apply.lock().expect("state");
+            assert_eq!(st.helper_created, 1);
+            assert_eq!(
+                st.helper_deleted, 1,
+                "helper pod must be deleted on ensure_helper_ready failure in apply"
+            );
+        }
+
+        // 2. ensure_helper_ready failure in cleanup_lazyfs_host_with_executor STILL deletes helper pod.
+        let helper_fail_cleanup = Arc::new(Mutex::new(MockLazyFsState {
+            fail_helper_ready: true,
+            ..MockLazyFsState::default()
+        }));
+        let err = super::cleanup_lazyfs_host_with_executor(
+            &config,
+            &injection,
+            "run-helper-fail-cleanup",
+            &MockLazyFsExecutor {
+                state: helper_fail_cleanup.clone(),
+            },
+        )
+        .expect_err("helper ready failure must error");
+        assert!(err.to_string().contains("condition=Ready"), "{err:#}");
+        {
+            let st = helper_fail_cleanup.lock().expect("state");
+            assert_eq!(st.helper_created, 1);
+            assert_eq!(
+                st.helper_deleted, 1,
+                "helper pod must be deleted on ensure_helper_ready failure in standalone cleanup"
+            );
+        }
+
+        // 3. HostMutationLease rollback failure MUST NOT skip unmount, file cleanup, or delete_helper.
+        let (lease_config, lease_injection, lease_scenario, lease_collector, lease_file) =
+            test_lazyfs_fixture(dir.path(), "lazyfs-lease-err", 5_000);
+        let lease_state = Arc::new(Mutex::new(MockLazyFsState::default()));
+        let mut lease_guard = super::LazyFsGuard::apply_with_executor(
+            &lease_config,
+            &lease_collector,
+            &lease_scenario,
+            &lease_injection,
+            "run-lease-err",
+            Arc::new(MockLazyFsExecutor {
+                state: lease_state.clone(),
+            }),
+        )
+        .expect("apply for lease error test");
+        // Replace the lease file with a directory so `set_phase(Rollback)` fails to write it.
+        std::fs::remove_file(&lease_file).expect("remove lease file");
+        std::fs::create_dir(&lease_file).expect("replace lease file with dir");
+
+        let err = lease_guard
+            .cleanup_with_timeout(Duration::from_secs(5))
+            .expect_err("lease error must be reported");
+        assert!(
+            err.to_string().contains("host mutation lease"),
+            "lease failure should be surfaced: {err:#}"
+        );
+        {
+            let st = lease_state.lock().expect("state");
+            assert!(!st.fuse_mounted, "unmount must still run on lease error");
+            assert!(
+                !st.fifo_exists,
+                "FIFO removal must still run on lease error"
+            );
+            assert!(
+                !st.config_written,
+                "config removal must still run on lease error"
+            );
+            assert_eq!(
+                st.helper_deleted, 1,
+                "helper pod deletion must still run on lease error"
+            );
+        }
+
+        // 4. cleanup_with_timeout enforces the supplied timeout and still attempts helper deletion.
+        let (to_config, to_injection, to_scenario, to_collector, to_lease_file) =
+            test_lazyfs_fixture(dir.path(), "lazyfs-timeout", 5_000);
+        let timeout_state = Arc::new(Mutex::new(MockLazyFsState {
+            unmount_delay: Some(Duration::from_millis(120)),
+            ..MockLazyFsState::default()
+        }));
+        let mut timeout_guard = super::LazyFsGuard::apply_with_executor(
+            &to_config,
+            &to_collector,
+            &to_scenario,
+            &to_injection,
+            "run-cleanup-timeout",
+            Arc::new(MockLazyFsExecutor {
+                state: timeout_state.clone(),
+            }),
+        )
+        .expect("apply for timeout test");
+        let err = timeout_guard
+            .cleanup_with_timeout(Duration::from_millis(30))
+            .expect_err("cleanup must enforce timeout");
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(
+            to_lease_file.exists(),
+            "timed-out cleanup must retain RecoveryRequired lease instead of clearing it"
+        );
+        {
+            let st = timeout_state.lock().expect("state");
+            assert_eq!(
+                st.helper_deleted, 1,
+                "timed-out cleanup must still attempt helper pod deletion"
+            );
+            assert!(
+                st.observed_cleanup_timeouts
+                    .iter()
+                    .any(|seen| *seen <= Duration::from_millis(30)),
+                "cleanup commands must receive bounded remaining timeout"
+            );
+        }
+        // Clean up the mock mount state so Drop doesn't sleep unnecessarily.
+        timeout_state.lock().expect("state").unmount_delay = None;
     }
 }

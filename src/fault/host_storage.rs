@@ -26,6 +26,9 @@ pub const HOST_STORAGE_PROOF_SCHEMA_VERSION: u8 = 3;
 pub const HOST_STORAGE_PROOF_ARTIFACT: &str = "host-storage-proof.json";
 pub const HOST_STORAGE_CLEANUP_ARTIFACT: &str = "host-storage-post-cleanup.json";
 pub const DM_FILESYSTEM_CHECK_ARTIFACT: &str = "dm-filesystem-check.json";
+pub const LAZYFS_PLAN_ARTIFACT: &str = "lazyfs-plan.json";
+pub const LAZYFS_ACTIVE_ARTIFACT: &str = "lazyfs-active.json";
+pub const LAZYFS_CLEANUP_ARTIFACT: &str = "lazyfs-post-cleanup.json";
 pub(crate) const DM_FILESYSTEM_CHECK_SCHEMA_VERSION: u8 = 1;
 pub const HOST_STORAGE_PROOF_MAX_AGE_MS: u64 = 60_000;
 
@@ -1448,6 +1451,69 @@ impl DmDelayCommandPlan {
             ],
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LazyFsTargetBinding {
+    pub node: String,
+    pub pod: String,
+    pub pod_uid: String,
+    pub volume_name: String,
+    pub persistent_volume_claim: String,
+    pub persistent_volume: String,
+    pub container_mount_path: String,
+    pub host_mount_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LazyFsPlanArtifact {
+    pub scenario: String,
+    #[serde(flatten)]
+    pub plan: LazyFsCommandPlan,
+    pub target_binding: LazyFsTargetBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LazyFsActiveArtifact {
+    pub stage: String,
+    pub scenario: String,
+    pub run_id: String,
+    pub node: String,
+    pub mount_path: String,
+    pub root_dir: String,
+    pub crash_fifo_path: String,
+    pub config_path: String,
+    pub fstype: String,
+    pub cache_size_mb: u32,
+    pub drop_unsynced_on_crash: bool,
+    pub armed_at_ms: u64,
+    pub trigger_after_ms: u64,
+    pub crash_triggered: bool,
+    pub triggered_at_ms: Option<u64>,
+    pub trigger_delay_elapsed_ms: Option<u64>,
+    pub target_binding: LazyFsTargetBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LazyFsPostCleanupArtifact {
+    pub scenario: String,
+    pub run_id: String,
+    pub node: String,
+    pub mount_path: String,
+    pub crash_fifo_path: String,
+    pub config_path: String,
+    pub armed_at_ms: u64,
+    pub trigger_after_ms: u64,
+    pub crash_triggered: bool,
+    pub triggered_at_ms: Option<u64>,
+    pub trigger_cancelled: bool,
+    pub unmounted: bool,
+    pub artifacts_removed: bool,
+    pub target_binding: LazyFsTargetBinding,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
