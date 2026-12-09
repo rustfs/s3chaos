@@ -259,11 +259,16 @@ fn fault_command(
     } else if let Some(case) = &args.case {
         let spec = scenario_spec(case)?;
         command
-            .arg(if spec.backend == FaultBackend::DeviceMapper {
-                "dm-run"
-            } else {
-                "run"
-            })
+            .arg(
+                if matches!(
+                    spec.backend,
+                    FaultBackend::DeviceMapper | FaultBackend::LazyFs
+                ) {
+                    "dm-run"
+                } else {
+                    "run"
+                },
+            )
             .arg(case);
     } else {
         let suite = if let Some(original) = original {

@@ -32,9 +32,13 @@ pub const BUCKET_POLICY_MALFORMED_POLICY_REJECTED: &str = "bucket-policy-malform
 pub const BUCKET_POLICY_PREFIX_SCOPE: &str = "bucket-policy-prefix-scope";
 pub const COMPAT_BUCKET_LIST_CREATE_DELETE: &str = "compat-bucket-list-create-delete";
 pub const COMPAT_BUCKET_HEAD: &str = "compat-bucket-head";
+pub const COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE: &str =
+    "compat-bucket-unsupported-subresource-delete";
 pub const COMPAT_LIST_OBJECTS_BASIC: &str = "compat-list-objects-basic";
+pub const COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT: &str = "compat-multipart-checksum-enforcement";
 pub const COMPAT_MULTIPART_UPLOAD_SMALL: &str = "compat-multipart-upload-small";
 pub const COMPAT_MULTI_OBJECT_DELETE: &str = "compat-multi-object-delete";
+pub const COMPAT_OBJECT_CONDITIONAL_WRITES: &str = "compat-object-conditional-writes";
 pub const COMPAT_OBJECT_COPY_SAME_BUCKET: &str = "compat-object-copy-same-bucket";
 pub const COMPAT_OBJECT_PUT_GET_DELETE: &str = "compat-object-put-get-delete";
 pub const COMPAT_VERSIONING_HEAD_REMOVAL: &str = "compat-versioning-head-removal";
@@ -365,6 +369,27 @@ const NO_SUCH_PUBLIC_ACCESS_BLOCK_VARIANTS: &[ProtocolVariant] = &[ProtocolVaria
         error_code: "NoSuchPublicAccessBlockConfiguration",
     },
 }];
+const PRECONDITION_FAILED_VARIANTS: &[ProtocolVariant] = &[ProtocolVariant {
+    id: ProtocolVariantId::new(DEFAULT_PROTOCOL_VARIANT),
+    expected: ProtocolExpectedOutcome::S3Error {
+        http_status: 412,
+        error_code: "PreconditionFailed",
+    },
+}];
+const INVALID_REQUEST_VARIANTS: &[ProtocolVariant] = &[ProtocolVariant {
+    id: ProtocolVariantId::new(DEFAULT_PROTOCOL_VARIANT),
+    expected: ProtocolExpectedOutcome::S3Error {
+        http_status: 400,
+        error_code: "InvalidRequest",
+    },
+}];
+const NOT_IMPLEMENTED_VARIANTS: &[ProtocolVariant] = &[ProtocolVariant {
+    id: ProtocolVariantId::new(DEFAULT_PROTOCOL_VARIANT),
+    expected: ProtocolExpectedOutcome::S3Error {
+        http_status: 501,
+        error_code: "NotImplemented",
+    },
+}];
 const BUCKET_EXCLUSIVE_LOCKS: &[ProtocolLockRequirement] = &[ProtocolLockRequirement {
     resource: ProtocolLockResource::Bucket,
     mode: ProtocolLockMode::Exclusive,
@@ -561,6 +586,27 @@ const fn compatibility_case(id: &'static str, domain: ProtocolDomain) -> Protoco
         ownership: BUCKET_OWNERSHIP,
         cleanup_scopes: BUCKET_CLEANUP,
         variants: DEFAULT_SUCCESS_VARIANTS,
+    }
+}
+
+const fn compatibility_regression_case(
+    id: &'static str,
+    domain: ProtocolDomain,
+    variants: &'static [ProtocolVariant],
+) -> ProtocolCase {
+    ProtocolCase {
+        id: ProtocolCaseId::new(id),
+        domain,
+        group: "s3-compatibility",
+        tags: &["compatibility", "parallel-safe", "regression"],
+        isolation: ProtocolIsolation::Case,
+        capabilities: &[ProtocolCapability::S3],
+        serial: false,
+        executor: ProtocolExecutor::Compatibility,
+        lock_requirements: BUCKET_EXCLUSIVE_LOCKS,
+        ownership: BUCKET_OWNERSHIP,
+        cleanup_scopes: BUCKET_CLEANUP,
+        variants,
     }
 }
 
@@ -1009,7 +1055,9 @@ mod tests {
         BUCKET_POLICY_AUTHENTICATED_USER_RW, BUCKET_POLICY_DELETE_RESTORES_PRIVATE,
         BUCKET_POLICY_EXPLICIT_DENY_OVERRIDES_ALLOW, BUCKET_POLICY_MALFORMED_POLICY_REJECTED,
         BUCKET_POLICY_PREFIX_SCOPE, COMPAT_BUCKET_HEAD, COMPAT_BUCKET_LIST_CREATE_DELETE,
-        COMPAT_LIST_OBJECTS_BASIC, COMPAT_MULTI_OBJECT_DELETE, COMPAT_MULTIPART_UPLOAD_SMALL,
+        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE, COMPAT_LIST_OBJECTS_BASIC,
+        COMPAT_MULTI_OBJECT_DELETE, COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT,
+        COMPAT_MULTIPART_UPLOAD_SMALL, COMPAT_OBJECT_CONDITIONAL_WRITES,
         COMPAT_OBJECT_COPY_SAME_BUCKET, COMPAT_OBJECT_PUT_GET_DELETE,
         COMPAT_VERSIONING_HEAD_REMOVAL, DELETE_FORCE_HEADER_CONTRACT,
         IAM_CANNED_POLICY_CONSOLE_ADMIN_DELETE, IAM_CANNED_POLICY_MATRIX,
@@ -1037,9 +1085,12 @@ mod tests {
                 BUCKET_POLICY_PREFIX_SCOPE,
                 COMPAT_BUCKET_HEAD,
                 COMPAT_BUCKET_LIST_CREATE_DELETE,
+                COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE,
                 COMPAT_LIST_OBJECTS_BASIC,
                 COMPAT_MULTI_OBJECT_DELETE,
+                COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT,
                 COMPAT_MULTIPART_UPLOAD_SMALL,
+                COMPAT_OBJECT_CONDITIONAL_WRITES,
                 COMPAT_OBJECT_COPY_SAME_BUCKET,
                 COMPAT_OBJECT_PUT_GET_DELETE,
                 COMPAT_VERSIONING_HEAD_REMOVAL,

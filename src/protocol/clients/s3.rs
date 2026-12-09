@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{
@@ -24,26 +24,42 @@ use aws_sdk_s3::{
     error::{BoxError, ProvideErrorMetadata, SdkError},
     primitives::ByteStream,
     types::{
-        BucketVersioningStatus, CompletedMultipartUpload, CompletedPart as AwsCompletedPart,
-        Delete, ObjectIdentifier, PublicAccessBlockConfiguration,
+        BucketVersioningStatus, ChecksumAlgorithm as AwsChecksumAlgorithm,
+        CompletedMultipartUpload, CompletedPart as AwsCompletedPart, Delete, ObjectIdentifier,
+        PublicAccessBlockConfiguration,
     },
 };
-use std::{fmt::Debug, time::Duration};
+use aws_sigv4::http_request::{
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings, sign,
+};
+use aws_sigv4::sign::v4;
+use http::{Method, Request};
+use std::{
+    fmt::Debug,
+    time::{Duration, SystemTime},
+};
 
 use crate::protocol::{
+    clients::sts::extract_xml_tag,
     credentials::{ActorCredential, AdminCredentials},
     ports::{
         ActorS3ClientFactory, ExclusiveBucketOwnership, ProtocolAuthorizationPort,
-        ProtocolBucketConfigPort, ProtocolBucketPort, ProtocolCompletedPart,
-        ProtocolListObjectsResult, ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort,
-        ProtocolObjectVersion, ProtocolPublicAccessBlock, ProtocolRequestShape,
-        ProtocolS3CleanupPort, ProtocolS3Error, ProtocolVersioningPort,
+        ProtocolBucketConfigPort, ProtocolBucketPort, ProtocolChecksumAlgorithm,
+        ProtocolCompatibilityRegressionPort, ProtocolCompletedPart, ProtocolListObjectsResult,
+        ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort, ProtocolObjectVersion,
+        ProtocolPublicAccessBlock, ProtocolRequestShape, ProtocolS3CleanupPort, ProtocolS3Error,
+        ProtocolVersioningPort, ProtocolWritePrecondition, UnsupportedBucketSubresource,
     },
 };
 
 #[derive(Debug, Clone)]
 pub struct ProtocolS3Client {
     client: Client,
+    endpoint: String,
+    region: String,
+    credentials: Credentials,
+    http: reqwest::Client,
+    shape: ProtocolRequestShape,
 }
 
 #[derive(Debug, Clone)]
@@ -177,7 +193,7 @@ impl ProtocolS3Client {
         );
         let shared = aws_config::defaults(BehaviorVersion::latest())
             .region(Region::new(region.to_string()))
-            .credentials_provider(credentials)
+            .credentials_provider(credentials.clone())
             .endpoint_url(endpoint)
             .load()
             .await;
@@ -194,8 +210,17 @@ impl ProtocolS3Client {
                 shape: shape.clone(),
             });
         }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .context("build raw S3 HTTP client")?;
         Ok(Self {
             client: Client::from_conf(builder.build()),
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            region: region.to_string(),
+            credentials,
+            http,
+            shape: shape.clone(),
         })
     }
 
@@ -360,6 +385,33 @@ impl ProtocolS3Client {
         Ok(())
     }
 
+    pub async fn put_object_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        precondition: &ProtocolWritePrecondition,
+    ) -> Result<String, ProtocolS3Error> {
+        let mut request = self
+            .client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from(body.to_vec()));
+        request = match precondition {
+            ProtocolWritePrecondition::IfNoneMatchAny => request.if_none_match("*"),
+            ProtocolWritePrecondition::IfMatch(etag) => request.if_match(etag),
+        };
+        request
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?
+            .e_tag()
+            .map(str::to_string)
+            .filter(|etag| !etag.trim().is_empty())
+            .ok_or_else(|| local_s3_error("MissingConditionalPutEtag"))
+    }
+
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Vec<u8>, ProtocolS3Error> {
         let output = self
             .client
@@ -467,6 +519,209 @@ impl ProtocolS3Client {
             .upload_id()
             .map(str::to_string)
             .ok_or_else(|| local_s3_error("MissingMultipartUploadId"))
+    }
+
+    pub async fn create_multipart_upload_with_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        algorithm: ProtocolChecksumAlgorithm,
+    ) -> Result<String, ProtocolS3Error> {
+        let aws_algorithm = match algorithm {
+            ProtocolChecksumAlgorithm::Crc32 => AwsChecksumAlgorithm::Crc32,
+            ProtocolChecksumAlgorithm::Sha256 => AwsChecksumAlgorithm::Sha256,
+        };
+        self.client
+            .create_multipart_upload()
+            .bucket(bucket)
+            .key(key)
+            .checksum_algorithm(aws_algorithm)
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?
+            .upload_id()
+            .map(str::to_string)
+            .ok_or_else(|| local_s3_error("MissingMultipartUploadId"))
+    }
+
+    pub async fn upload_part_with_explicit_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: i32,
+        body: &[u8],
+        checksum: Option<(ProtocolChecksumAlgorithm, &str)>,
+    ) -> Result<String, ProtocolS3Error> {
+        if bucket.contains(['/', '?', '#']) || key.contains(['?', '#']) || part_number <= 0 {
+            return Err(local_s3_error("InvalidMultipartUploadCoordinates"));
+        }
+        let query = serde_urlencoded::to_string([
+            ("partNumber", part_number.to_string()),
+            ("uploadId", upload_id.to_string()),
+        ])
+        .map_err(|_| local_s3_error("EncodeMultipartQuery"))?;
+        let url = format!("{}/{bucket}/{key}?{query}", self.endpoint);
+        let extra_headers = checksum
+            .map(|(algorithm, digest)| vec![(algorithm.header_name(), digest)])
+            .unwrap_or_default();
+        let response = self
+            .send_raw_signed_s3_request(Method::PUT, &url, &extra_headers, body.to_vec())
+            .await?;
+        response
+            .etag
+            .filter(|etag| !etag.trim().is_empty())
+            .ok_or_else(|| local_s3_error("MissingMultipartPartEtag"))
+    }
+
+    pub async fn complete_multipart_upload_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        parts: &[ProtocolCompletedPart],
+        precondition: &ProtocolWritePrecondition,
+    ) -> Result<String, ProtocolS3Error> {
+        let parts = parts
+            .iter()
+            .map(|part| {
+                AwsCompletedPart::builder()
+                    .part_number(part.part_number)
+                    .e_tag(&part.etag)
+                    .build()
+            })
+            .collect::<Vec<_>>();
+        let upload = CompletedMultipartUpload::builder()
+            .set_parts(Some(parts))
+            .build();
+        let mut request = self
+            .client
+            .complete_multipart_upload()
+            .bucket(bucket)
+            .key(key)
+            .upload_id(upload_id)
+            .multipart_upload(upload);
+        request = match precondition {
+            ProtocolWritePrecondition::IfNoneMatchAny => request.if_none_match("*"),
+            ProtocolWritePrecondition::IfMatch(etag) => request.if_match(etag),
+        };
+        request
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?
+            .e_tag()
+            .map(str::to_string)
+            .filter(|etag| !etag.trim().is_empty())
+            .ok_or_else(|| local_s3_error("MissingConditionalCompleteMultipartEtag"))
+    }
+
+    pub async fn delete_bucket_subresource(
+        &self,
+        bucket: &str,
+        subresource: UnsupportedBucketSubresource,
+    ) -> Result<(), ProtocolS3Error> {
+        if bucket.contains(['/', '?', '#']) {
+            return Err(local_s3_error("InvalidBucketName"));
+        }
+        let url = format!("{}/{bucket}?{}", self.endpoint, subresource.query_key());
+        self.send_raw_signed_s3_request(Method::DELETE, &url, &[], Vec::new())
+            .await?;
+        Ok(())
+    }
+
+    async fn send_raw_signed_s3_request(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Result<RawS3Response, ProtocolS3Error> {
+        let mut builder = Request::builder().method(method.clone()).uri(url);
+        for (name, value) in &self.shape.extra_headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut request = builder
+            .body(body)
+            .map_err(|_| local_s3_error("BuildRawS3Request"))?;
+        self.sign_raw_s3_request(&mut request)?;
+        let (parts, body) = request.into_parts();
+        let response = self
+            .http
+            .request(parts.method, url)
+            .headers(parts.headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| {
+                let code = if error.is_timeout() {
+                    "Timeout"
+                } else {
+                    "DispatchFailure"
+                };
+                local_s3_error(code)
+            })?;
+        let status = response.status();
+        let request_id = response
+            .headers()
+            .get("x-amz-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let response_body = response
+            .bytes()
+            .await
+            .map_err(|_| local_s3_error("ResponseBodyError"))?;
+        if !status.is_success() {
+            let code = extract_xml_tag(&response_body, "Code")
+                .map(|raw| raw.trim().to_string())
+                .filter(|raw| !raw.is_empty())
+                .unwrap_or_else(|| MISSING_S3_ERROR_CODE.to_string());
+            return Err(ProtocolS3Error {
+                code,
+                status: Some(status.as_u16()),
+                request_id,
+            });
+        }
+        Ok(RawS3Response { etag })
+    }
+
+    fn sign_raw_s3_request(&self, request: &mut Request<Vec<u8>>) -> Result<(), ProtocolS3Error> {
+        let identity = self.credentials.clone().into();
+        let mut settings = SigningSettings::default();
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.region)
+            .name("s3")
+            .time(SystemTime::now())
+            .settings(settings)
+            .build()
+            .map_err(|_| local_s3_error("BuildRawS3SigningParameters"))?
+            .into();
+        let headers = request
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value)));
+        let signable = SignableRequest::new(
+            request.method().as_str(),
+            request.uri().to_string(),
+            headers,
+            SignableBody::Bytes(request.body()),
+        )
+        .map_err(|_| local_s3_error("BuildSignableRawS3Request"))?;
+        let (instructions, _) = sign(signable, &params)
+            .map_err(|_| local_s3_error("SignRawS3Request"))?
+            .into_parts();
+        instructions.apply_to_request_http1x(request);
+        Ok(())
     }
 
     pub async fn upload_part(
@@ -944,6 +1199,76 @@ impl ProtocolBucketConfigPort for ProtocolS3Client {
 }
 
 #[async_trait::async_trait]
+impl ProtocolCompatibilityRegressionPort for ProtocolS3Client {
+    async fn put_object_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        precondition: &ProtocolWritePrecondition,
+    ) -> Result<String, ProtocolS3Error> {
+        ProtocolS3Client::put_object_conditional(self, bucket, key, body, precondition).await
+    }
+
+    async fn complete_multipart_upload_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        parts: &[ProtocolCompletedPart],
+        precondition: &ProtocolWritePrecondition,
+    ) -> Result<String, ProtocolS3Error> {
+        ProtocolS3Client::complete_multipart_upload_conditional(
+            self,
+            bucket,
+            key,
+            upload_id,
+            parts,
+            precondition,
+        )
+        .await
+    }
+
+    async fn create_multipart_upload_with_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        algorithm: ProtocolChecksumAlgorithm,
+    ) -> Result<String, ProtocolS3Error> {
+        ProtocolS3Client::create_multipart_upload_with_checksum(self, bucket, key, algorithm).await
+    }
+
+    async fn upload_part_with_explicit_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: i32,
+        body: &[u8],
+        checksum: Option<(ProtocolChecksumAlgorithm, &str)>,
+    ) -> Result<String, ProtocolS3Error> {
+        ProtocolS3Client::upload_part_with_explicit_checksum(
+            self,
+            bucket,
+            key,
+            upload_id,
+            part_number,
+            body,
+            checksum,
+        )
+        .await
+    }
+
+    async fn delete_bucket_subresource(
+        &self,
+        bucket: &str,
+        subresource: UnsupportedBucketSubresource,
+    ) -> Result<(), ProtocolS3Error> {
+        ProtocolS3Client::delete_bucket_subresource(self, bucket, subresource).await
+    }
+}
+
+#[async_trait::async_trait]
 impl ProtocolS3CleanupPort for ProtocolS3Client {
     async fn cleanup_bucket_names(&self, prefix: &str) -> Result<Vec<String>, ProtocolS3Error> {
         ProtocolS3Client::list_buckets_with_prefix(self, prefix).await
@@ -1118,11 +1443,14 @@ where
     let code = error
         .as_service_error()
         .and_then(ProvideErrorMetadata::code)
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
         .unwrap_or(match error {
             SdkError::TimeoutError(_) => "Timeout",
             SdkError::DispatchFailure(_) => "DispatchFailure",
             SdkError::ResponseError(_) => "ResponseError",
             SdkError::ConstructionFailure(_) => "ConstructionFailure",
+            SdkError::ServiceError(_) => MISSING_S3_ERROR_CODE,
             _ => "S3RequestFailed",
         })
         .to_string();
@@ -1160,6 +1488,12 @@ fn invalid_version_listing() -> ProtocolS3Error {
     }
 }
 
+struct RawS3Response {
+    etag: Option<String>,
+}
+
+const MISSING_S3_ERROR_CODE: &str = "MissingS3ErrorCode";
+
 fn local_s3_error(code: &str) -> ProtocolS3Error {
     ProtocolS3Error {
         code: code.to_string(),
@@ -1171,15 +1505,21 @@ fn local_s3_error(code: &str) -> ProtocolS3Error {
 #[cfg(test)]
 mod tests {
     use super::{ProtocolS3Client, ProtocolS3Error};
-    use crate::protocol::{credentials::ActorCredential, ports::ProtocolRequestShape};
+    use crate::protocol::{
+        credentials::ActorCredential,
+        ports::{
+            ProtocolChecksumAlgorithm, ProtocolRequestShape, ProtocolWritePrecondition,
+            UnsupportedBucketSubresource,
+        },
+    };
+    use sha2::Digest;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
 
-    /// Accepts one HTTP/1.1 request, returns its head, and answers 204 so the SDK treats the
-    /// exchange as a completed DeleteObject.
-    async fn capture_one_request(listener: TcpListener) -> String {
+    /// Accepts one HTTP/1.1 request, returns its head, and answers with `response`.
+    async fn capture_one_request_with_response(listener: TcpListener, response: Vec<u8>) -> String {
         let (mut socket, _) = listener.accept().await.expect("accept");
         let mut raw = Vec::new();
         let mut chunk = [0u8; 1024];
@@ -1191,12 +1531,23 @@ mod tests {
                 break;
             }
         }
-        socket
-            .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\ncontent-length: 0\r\n\r\n")
-            .await
-            .expect("write response");
+        socket.write_all(&response).await.expect("write response");
         socket.shutdown().await.expect("shutdown");
-        String::from_utf8(raw).expect("ascii request head")
+        let head_end = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("header terminator");
+        String::from_utf8(raw[..head_end].to_vec()).expect("ascii request head")
+    }
+
+    /// Accepts one HTTP/1.1 request, returns its head, and answers 204 so the SDK treats the
+    /// exchange as a completed DeleteObject.
+    async fn capture_one_request(listener: TcpListener) -> String {
+        capture_one_request_with_response(
+            listener,
+            b"HTTP/1.1 204 No Content\r\nconnection: close\r\ncontent-length: 0\r\n\r\n".to_vec(),
+        )
+        .await
     }
 
     #[tokio::test]
@@ -1323,5 +1674,285 @@ mod tests {
                 "{code} must not satisfy an authorization assertion"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn raw_upload_part_omits_checksum_header_when_none_and_parses_400_xml() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let xml = "<Error><Code>InvalidRequest</Code><Message>missing checksum</Message></Error>";
+        let response = format!(
+            "HTTP/1.1 400 Bad Request\r\nconnection: close\r\nx-amz-request-id: req-400\r\ncontent-length: {}\r\n\r\n{xml}",
+            xml.len()
+        )
+        .into_bytes();
+        let capture = tokio::spawn(capture_one_request_with_response(listener, response));
+        let credential =
+            ActorCredential::generated("actor", "checksum-user", "resource-1").expect("cred");
+        let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+            .await
+            .expect("client");
+
+        let error = client
+            .upload_part_with_explicit_checksum(
+                "bucket",
+                "cases/part",
+                "upload+id/1",
+                1,
+                b"payload",
+                None,
+            )
+            .await
+            .expect_err("400 InvalidRequest expected");
+        assert_eq!(error.status, Some(400));
+        assert_eq!(error.code, "InvalidRequest");
+        assert_eq!(error.request_id.as_deref(), Some("req-400"));
+
+        let head = capture.await.expect("capture");
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with(
+                "PUT /bucket/cases/part?partNumber=1&uploadId=upload%2Bid%2F1 HTTP/1.1"
+            ),
+            "{head}"
+        );
+        assert!(
+            !lower.contains("x-amz-checksum-"),
+            "SDK or raw client must not inject any x-amz-checksum-* header when None: {head}"
+        );
+        let sha256_headers = lower
+            .lines()
+            .filter(|line| line.starts_with("x-amz-content-sha256:"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sha256_headers.len(),
+            1,
+            "x-amz-content-sha256 must appear exactly once: {head}"
+        );
+        assert!(
+            sha256_headers[0].ends_with(&hex::encode(sha2::Sha256::digest(b"payload"))),
+            "unexpected x-amz-content-sha256 digest: {head}"
+        );
+        assert!(lower.contains("authorization: aws4-hmac-sha256"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn raw_upload_part_signs_explicit_checksum_header_and_returns_etag() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let response = b"HTTP/1.1 200 OK\r\nconnection: close\r\netag: \"part-etag-1\"\r\ncontent-length: 0\r\n\r\n".to_vec();
+        let capture = tokio::spawn(capture_one_request_with_response(listener, response));
+        let credential =
+            ActorCredential::generated("actor", "checksum-user", "resource-1").expect("cred");
+        let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+            .await
+            .expect("client");
+
+        let etag = client
+            .upload_part_with_explicit_checksum(
+                "bucket",
+                "cases/part",
+                "upload-1",
+                1,
+                b"payload",
+                Some((ProtocolChecksumAlgorithm::Sha256, "AAAA")),
+            )
+            .await
+            .expect("200 OK with ETag");
+        assert_eq!(etag, "\"part-etag-1\"");
+
+        let head = capture.await.expect("capture");
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("x-amz-checksum-sha256: aaaa"), "{head}");
+        let signed = head
+            .split("SignedHeaders=")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .expect("SignedHeaders list");
+        assert!(
+            signed
+                .split(';')
+                .any(|name| name == "x-amz-checksum-sha256"),
+            "explicit checksum header must be in SignedHeaders: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_bucket_subresource_parses_501_not_implemented_and_sends_signed_delete() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let xml = "<Error><Code>NotImplemented</Code><Message>not implemented</Message></Error>";
+        let response = format!(
+            "HTTP/1.1 501 Not Implemented\r\nconnection: close\r\nx-amz-request-id: req-501\r\ncontent-length: {}\r\n\r\n{xml}",
+            xml.len()
+        )
+        .into_bytes();
+        let capture = tokio::spawn(capture_one_request_with_response(listener, response));
+        let credential =
+            ActorCredential::generated("actor", "subresource-user", "resource-1").expect("cred");
+        let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+            .await
+            .expect("client");
+
+        let error = client
+            .delete_bucket_subresource("bucket", UnsupportedBucketSubresource::Notification)
+            .await
+            .expect_err("501 NotImplemented expected");
+        assert_eq!(error.status, Some(501));
+        assert_eq!(error.code, "NotImplemented");
+        assert_eq!(error.request_id.as_deref(), Some("req-501"));
+
+        let head = capture.await.expect("capture");
+        assert!(
+            head.starts_with("DELETE /bucket?notification HTTP/1.1"),
+            "{head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_put_sends_if_none_match_and_parses_412_precondition_failed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let xml = "<Error><Code>PreconditionFailed</Code><Message>conflict</Message></Error>";
+        let response = format!(
+            "HTTP/1.1 412 Precondition Failed\r\nconnection: close\r\nx-amz-request-id: req-412\r\ncontent-length: {}\r\n\r\n{xml}",
+            xml.len()
+        )
+        .into_bytes();
+        let capture = tokio::spawn(capture_one_request_with_response(listener, response));
+        let credential =
+            ActorCredential::generated("actor", "cond-user", "resource-1").expect("cred");
+        let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+            .await
+            .expect("client");
+
+        let error = client
+            .put_object_conditional(
+                "bucket",
+                "key",
+                b"data",
+                &ProtocolWritePrecondition::IfNoneMatchAny,
+            )
+            .await
+            .expect_err("412 expected");
+        assert_eq!(error.status, Some(412));
+        assert_eq!(error.code, "PreconditionFailed");
+
+        let head = capture.await.expect("capture").to_ascii_lowercase();
+        assert!(head.contains("if-none-match: *"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn raw_s3_error_preserves_missing_code_instead_of_synthesizing_from_status() {
+        // 1. Empty-body HTTP 501 must NOT synthesize `NotImplemented`.
+        let listener_501 = TcpListener::bind("127.0.0.1:0").await.expect("bind 501");
+        let endpoint_501 = format!("http://{}", listener_501.local_addr().expect("addr 501"));
+        let response_501 =
+            b"HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+                .to_vec();
+        let capture_501 = tokio::spawn(capture_one_request_with_response(
+            listener_501,
+            response_501,
+        ));
+        let credential =
+            ActorCredential::generated("actor", "missing-code-user", "resource-1").expect("cred");
+        let client_501 = ProtocolS3Client::for_actor(&endpoint_501, "us-east-1", &credential)
+            .await
+            .expect("client 501");
+
+        let error_501 = client_501
+            .delete_bucket_subresource("bucket", UnsupportedBucketSubresource::Notification)
+            .await
+            .expect_err("empty 501 must return error");
+        assert_eq!(error_501.status, Some(501));
+        assert_eq!(error_501.code, super::MISSING_S3_ERROR_CODE);
+        assert_ne!(error_501.code, "NotImplemented");
+        let _ = capture_501.await.expect("capture 501");
+
+        // 2. Non-XML proxy HTML HTTP 400 and blank XML <Code></Code> HTTP 412 must also
+        // preserve the missing-code marker instead of synthesizing S3 error codes.
+        let listener_400 = TcpListener::bind("127.0.0.1:0").await.expect("bind 400");
+        let endpoint_400 = format!("http://{}", listener_400.local_addr().expect("addr 400"));
+        let html = "<html><body>400 Bad Request</body></html>";
+        let response_400 = format!(
+            "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{html}",
+            html.len()
+        )
+        .into_bytes();
+        let capture_400 = tokio::spawn(capture_one_request_with_response(
+            listener_400,
+            response_400,
+        ));
+        let client_400 = ProtocolS3Client::for_actor(&endpoint_400, "us-east-1", &credential)
+            .await
+            .expect("client 400");
+        let error_400 = client_400
+            .upload_part_with_explicit_checksum("bucket", "k", "u1", 1, b"abc", None)
+            .await
+            .expect_err("non-xml 400 must return error");
+        assert_eq!(error_400.status, Some(400));
+        assert_eq!(error_400.code, super::MISSING_S3_ERROR_CODE);
+        assert_ne!(error_400.code, "BadRequest");
+        let _ = capture_400.await.expect("capture 400");
+
+        let listener_412 = TcpListener::bind("127.0.0.1:0").await.expect("bind 412");
+        let endpoint_412 = format!("http://{}", listener_412.local_addr().expect("addr 412"));
+        let blank_xml = "<Error><Code>   </Code><Message>blank</Message></Error>";
+        let response_412 = format!(
+            "HTTP/1.1 412 Precondition Failed\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{blank_xml}",
+            blank_xml.len()
+        )
+        .into_bytes();
+        let capture_412 = tokio::spawn(capture_one_request_with_response(
+            listener_412,
+            response_412,
+        ));
+        let client_412 = ProtocolS3Client::for_actor(&endpoint_412, "us-east-1", &credential)
+            .await
+            .expect("client 412");
+        let error_412 = client_412
+            .put_object_conditional(
+                "bucket",
+                "k",
+                b"abc",
+                &ProtocolWritePrecondition::IfNoneMatchAny,
+            )
+            .await
+            .expect_err("blank-code 412 must return error");
+        assert_eq!(error_412.status, Some(412));
+        assert_eq!(error_412.code, super::MISSING_S3_ERROR_CODE);
+        assert_ne!(error_412.code, "PreconditionFailed");
+        let _ = capture_412.await.expect("capture 412");
+
+        // 3. Raw signed client with blank XML <Code>   </Code> HTTP 501 must also preserve
+        // `MissingS3ErrorCode` instead of whitespace or synthesized `NotImplemented`.
+        let listener_blank_501 = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind blank 501");
+        let endpoint_blank_501 = format!(
+            "http://{}",
+            listener_blank_501.local_addr().expect("addr blank 501")
+        );
+        let response_blank_501 = format!(
+            "HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{blank_xml}",
+            blank_xml.len()
+        )
+        .into_bytes();
+        let capture_blank_501 = tokio::spawn(capture_one_request_with_response(
+            listener_blank_501,
+            response_blank_501,
+        ));
+        let client_blank_501 =
+            ProtocolS3Client::for_actor(&endpoint_blank_501, "us-east-1", &credential)
+                .await
+                .expect("client blank 501");
+        let error_blank_501 = client_blank_501
+            .delete_bucket_subresource("bucket", UnsupportedBucketSubresource::Notification)
+            .await
+            .expect_err("blank-code 501 must return error");
+        assert_eq!(error_blank_501.status, Some(501));
+        assert_eq!(error_blank_501.code, super::MISSING_S3_ERROR_CODE);
+        assert_ne!(error_blank_501.code, "NotImplemented");
+        let _ = capture_blank_501.await.expect("capture blank 501");
     }
 }

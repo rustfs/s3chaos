@@ -49,6 +49,9 @@ pub const POD_FAILURE_QUORUM_EDGE_SCENARIO: &str = "pod-failure-quorum-edge";
 pub const STRESS_CPU_SCENARIO: &str = "stress-cpu";
 pub const STRESS_MEMORY_SCENARIO: &str = "stress-memory";
 pub const DM_FLAKEY_SCENARIO: &str = "dm-flakey";
+pub const DM_DUST_SCENARIO: &str = "dm-dust";
+pub const DM_DELAY_SCENARIO: &str = "dm-delay";
+pub const LAZYFS_POWERLOSS_SCENARIO: &str = "lazyfs-powerloss";
 pub const DM_FLAKEY_VERSIONED_HOT_SCENARIO: &str = "dm-flakey-versioned-hot";
 pub const NODE_CRASH_PROXY_SCENARIO: &str = "node-crash-proxy";
 pub const DM_DROP_WRITES_AFTER_ACK_PUT_SCENARIO: &str = "dm-drop-writes-after-ack-put";
@@ -231,6 +234,9 @@ pub enum FaultBackend {
     ChaosMeshTimeChaos,
     ChaosMeshStressChaos,
     DeviceMapper,
+    /// Userspace FUSE page-cache amnesia fault backend (LazyFS) for proving
+    /// fsync durability barriers under sudden power-loss cache drop.
+    LazyFs,
     MinioWarpWithChaos,
     PlannedReliabilityWorkflow,
     /// kubectl-driven Pod lifecycle operations against the Tenant StatefulSet
@@ -248,6 +254,7 @@ impl FaultBackend {
             Self::ChaosMeshTimeChaos => "chaos-mesh-time-chaos",
             Self::ChaosMeshStressChaos => "chaos-mesh-stress-chaos",
             Self::DeviceMapper => "device-mapper",
+            Self::LazyFs => "lazyfs",
             Self::MinioWarpWithChaos => "minio-warp-with-chaos",
             Self::PlannedReliabilityWorkflow => "planned-reliability-workflow",
             Self::KubernetesLifecycle => "kubernetes-lifecycle",
@@ -276,6 +283,9 @@ pub enum FaultParameterSchema {
     ClockSkew,
     StressCpu,
     StressMemory,
+    DmDust,
+    DmDelay,
+    LazyFs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1112,6 +1122,94 @@ pub const FAULT_SCENARIO_CATALOG: &[FaultScenarioSpec] = &[
         validation: "committed objects remain readable after the device fault is removed, and successful reads never return corrupt bytes",
         observability: "host-storage-proof.json, host-storage-post-cleanup.json, history.jsonl, checker-report.json, dmsetup table/status, kernel logs, PV mapping, events, RustFS logs",
         conflict_domain: "dedicated Linux runner or lab host with an explicitly assigned block device; never part of shared test storage",
+    },
+    FaultScenarioSpec {
+        scenario: DM_DUST_SCENARIO,
+        detector: FaultDetectorSpec::gate_candidate(&[
+            DurabilityBugFamily::DataShardLoss,
+            DurabilityBugFamily::SilentDataCorruption,
+        ]),
+        case_name: "fault_dm_dust_bad_sectors_preserves_committed_objects",
+        description: "Inject localized bad sectors via Linux dm-dust on one dedicated block-device PV, verify RustFS detects read EIO and reconstructs/remaps without silent corruption, and restore the clean linear table.",
+        priority: FaultPriority::P1,
+        backend: FaultBackend::DeviceMapper,
+        status: FaultScenarioStatus::Executable,
+        workload_profile: FaultScenarioWorkloadProfile::Default,
+        isolation: FaultIsolation::DedicatedLinuxBlockDevice,
+        crds: &[],
+        required_tools: &[],
+        percent_supported: false,
+        param_schema: FaultParameterSchema::DmDust,
+        impact_policy: FaultImpactPolicy::ClientDisruptionOptional,
+        boundary: "rustfs-workload/block-device-bad-sectors",
+        ci_phase: "faults",
+        target: "one dedicated Linux block-device-backed PV with bounded non-zero bad-block offsets injected through dm-dust",
+        target_proof: &[
+            "host-storage proof must bind exact node/device/PV allowlists and typed dm-dust block-size/bad-block parameters to live Pod/PVC/PV/mount/mapper identities before mutation",
+            "host-storage proof must record the canonical dm-dust table, disable/clearbadblocks cleanup sequence, linear rollback table, node-quarantine, and post-cleanup observation contract",
+        ],
+        validation: "bad-block reads fail with EIO rather than returning corrupt bytes, writes remap/heal cleanly within erasure redundancy, and committed objects remain readable with matching hashes after bad blocks are cleared and the linear recovery table is restored",
+        observability: "host-storage-proof.json, host-storage-post-cleanup.json, history.jsonl, checker-report.json, dmsetup table/status, bad-block list, PV mapping, events, RustFS logs",
+        conflict_domain: "dedicated Linux runner or lab host with an explicitly assigned block device; never part of shared test storage",
+    },
+    FaultScenarioSpec {
+        scenario: DM_DELAY_SCENARIO,
+        detector: FaultDetectorSpec::gate_candidate(&[
+            DurabilityBugFamily::RecoveryAvailabilityRegression,
+            DurabilityBugFamily::SilentDataCorruption,
+        ]),
+        case_name: "fault_dm_delay_gray_failure_preserves_object_model",
+        description: "Inject bounded read/write latency into one dedicated Linux block-device PV via dm-delay to model a gray-failure slow disk, verify RustFS keeps the S3 object model consistent, and restore the clean linear table.",
+        priority: FaultPriority::P1,
+        backend: FaultBackend::DeviceMapper,
+        status: FaultScenarioStatus::Executable,
+        workload_profile: FaultScenarioWorkloadProfile::Default,
+        isolation: FaultIsolation::DedicatedLinuxBlockDevice,
+        crds: &[],
+        required_tools: &[],
+        percent_supported: false,
+        param_schema: FaultParameterSchema::DmDelay,
+        impact_policy: FaultImpactPolicy::ClientDisruptionOptional,
+        boundary: "rustfs-workload/block-device-gray-failure-delay",
+        ci_phase: "faults",
+        target: "one dedicated Linux block-device-backed PV subjected to bounded dm-delay read/write tail latency",
+        target_proof: &[
+            "host-storage proof must bind exact node/device/PV allowlists and bounded dm-delay parameters to live Pod/PVC/PV/mount/mapper identities before mutation",
+            "host-storage proof must record the canonical dm-delay table, linear rollback table, node-quarantine, and post-cleanup observation contract",
+        ],
+        validation: "successful reads match a committed value under slow-disk tail latency, timed out mutations remain explainable, and all committed objects verify after the linear recovery table is restored",
+        observability: "host-storage-proof.json, host-storage-post-cleanup.json, history.jsonl, checker-report.json, dmsetup table/status, PV mapping, events, RustFS logs",
+        conflict_domain: "dedicated Linux runner or lab host with an explicitly assigned block device; never part of shared test storage",
+    },
+    FaultScenarioSpec {
+        scenario: LAZYFS_POWERLOSS_SCENARIO,
+        detector: FaultDetectorSpec::gate_candidate(&[
+            DurabilityBugFamily::CommitMetadataLoss,
+            DurabilityBugFamily::DataShardLoss,
+            DurabilityBugFamily::VersionLineageLoss,
+        ]),
+        case_name: "fault_lazyfs_powerloss_amnesia_preserves_fsynced_commits",
+        description: "Interpose a LazyFS userspace FUSE page cache on one dedicated storage mount and trigger sudden unsynced cache drop via the crash FIFO to prove RustFS fsync durability barriers hold under power-loss amnesia.",
+        priority: FaultPriority::P0,
+        backend: FaultBackend::LazyFs,
+        status: FaultScenarioStatus::Executable,
+        workload_profile: FaultScenarioWorkloadProfile::VersionedHotMutations,
+        isolation: FaultIsolation::DedicatedLinuxBlockDevice,
+        crds: &[],
+        required_tools: &[],
+        percent_supported: false,
+        param_schema: FaultParameterSchema::LazyFs,
+        impact_policy: FaultImpactPolicy::ClientDisruptionOptional,
+        boundary: "rustfs-workload/lazyfs-unsynced-cache-amnesia",
+        ci_phase: "faults",
+        target: "one dedicated LazyFS FUSE-mounted PV with bounded page cache and validated crash FIFO path",
+        target_proof: &[
+            "host-storage plan must bind exact node, mount path, backing root directory, and validated crash FIFO path before activation",
+            "LazyFS must be configured with dropUnsyncedOnCrash=true so acknowledged mutations survive only if fsynced to backing storage before cache amnesia",
+        ],
+        validation: "after unsynced page-cache drop via the crash FIFO and Pod restart, every acknowledged versioned object and delete marker remains readable with its committed hash and no torn metadata or silent corruption occurs",
+        observability: "run-spec.json/yaml, workload-plan.json, history.jsonl, checker-report.json, lazyfs config and crash-fifo telemetry, Pod UID transition, events, RustFS logs",
+        conflict_domain: "dedicated Linux host with an explicitly assigned LazyFS FUSE mount and backing directory; never part of shared test storage",
     },
     FaultScenarioSpec {
         scenario: DM_FLAKEY_VERSIONED_HOT_SCENARIO,
@@ -2395,8 +2493,8 @@ mod tests {
             );
         }
 
-        assert_eq!(executable_scenario_catalog().count(), 44);
-        assert_eq!(scenario_catalog().len(), 47);
+        assert_eq!(executable_scenario_catalog().count(), 47);
+        assert_eq!(scenario_catalog().len(), 50);
         assert_eq!(
             scenario_catalog()
                 .iter()

@@ -17,6 +17,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::fault::plan::{
+    FaultInjectionParameters, validate_dm_delay_params, validate_dm_dust_params,
+    validate_lazyfs_params,
+};
+
 pub const HOST_STORAGE_PROOF_SCHEMA_VERSION: u8 = 3;
 pub const HOST_STORAGE_PROOF_ARTIFACT: &str = "host-storage-proof.json";
 pub const HOST_STORAGE_CLEANUP_ARTIFACT: &str = "host-storage-post-cleanup.json";
@@ -26,6 +31,9 @@ pub const HOST_STORAGE_PROOF_MAX_AGE_MS: u64 = 60_000;
 
 const DM_FLAKEY_KIND: &str = "rustfs_block_device_flakey";
 const DM_DROP_WRITES_KIND: &str = "rustfs_block_device_drop_writes_crash";
+pub const DM_DUST_KIND: &str = "rustfs_block_device_dust";
+pub const DM_DELAY_KIND: &str = "rustfs_block_device_delay";
+pub const LAZYFS_POWERLOSS_KIND: &str = "rustfs_lazyfs_powerloss";
 pub const DM_QUORUM_EIO_KIND: &str = "rustfs_block_device_quorum_eio";
 pub const DM_STALE_RETURN_KIND: &str = "rustfs_block_device_stale_return";
 const DM_CRASH_TAINT_KEY: &str = "s3chaos.rustfs.com/dm-crash";
@@ -241,6 +249,8 @@ pub struct HostStorageMutationProof {
     pub allowlist: HostStorageAllowlist,
     pub target: HostStorageProvenTarget,
     pub tables: DeviceMapperTableContract,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_parameters: Option<FaultInjectionParameters>,
     pub recovery: HostStorageRecoveryContract,
 }
 
@@ -268,6 +278,18 @@ impl HostStorageMutationProof {
         intent: HostStorageMutationIntent,
         observation: HostStorageTargetObservation,
     ) -> Result<Self> {
+        Self::prove_device_mapper_with_parameters(
+            intent,
+            observation,
+            FaultInjectionParameters::Default,
+        )
+    }
+
+    pub fn prove_device_mapper_with_parameters(
+        intent: HostStorageMutationIntent,
+        observation: HostStorageTargetObservation,
+        parameters: FaultInjectionParameters,
+    ) -> Result<Self> {
         ensure!(
             intent.backend_specific_destructive_opt_in,
             "device-mapper mutation requires RUSTFS_FAULT_TEST_DEVICE_MAPPER_DESTRUCTIVE=1"
@@ -294,10 +316,22 @@ impl HostStorageMutationProof {
             "PersistentVolume claimRef does not bind the observed PVC identity and namespace"
         );
 
+        let fault_parameters = match intent.fault_kind.as_str() {
+            DM_DUST_KIND | DM_DELAY_KIND => Some(parameters),
+            _ => {
+                ensure!(
+                    matches!(parameters, FaultInjectionParameters::Default),
+                    "fault kind {:?} does not accept typed device-mapper fault parameters",
+                    intent.fault_kind
+                );
+                None
+            }
+        };
         let tables = canonical_table_contract(
             &intent.fault_kind,
             &observation.recovery_table,
             intent.fault_table.as_deref(),
+            fault_parameters.as_ref(),
         )?;
         let recovery_table_sha256 = tables.recovery_table_sha256.clone();
         let target = HostStorageProvenTarget {
@@ -345,6 +379,7 @@ impl HostStorageMutationProof {
             allowlist: intent.allowlist,
             target,
             tables,
+            fault_parameters,
             recovery,
         };
         proof.validate()?;
@@ -406,6 +441,7 @@ impl HostStorageMutationProof {
             &self.fault_kind,
             &self.tables.recovery_table,
             Some(&self.tables.fault_table),
+            self.fault_parameters.as_ref(),
         )?;
         ensure!(
             self.tables == canonical_tables
@@ -486,7 +522,7 @@ impl HostStorageMutationProof {
     pub fn refresh_for_apply(&self, observation: HostStorageTargetObservation) -> Result<Self> {
         self.validate()?;
         self.require_apply_observation(&observation)?;
-        let refreshed = Self::prove_device_mapper(
+        let refreshed = Self::prove_device_mapper_with_parameters(
             HostStorageMutationIntent {
                 scenario: self.scenario.clone(),
                 fault_name: self.fault_name.clone(),
@@ -503,10 +539,14 @@ impl HostStorageMutationProof {
                     .then(|| self.tables.fault_table.clone()),
             },
             observation,
+            self.fault_parameters
+                .clone()
+                .unwrap_or(FaultInjectionParameters::Default),
         )?;
         ensure!(
             refreshed.target == self.target
                 && refreshed.tables == self.tables
+                && refreshed.fault_parameters == self.fault_parameters
                 && refreshed.recovery == self.recovery,
             "host-storage authorization changed while refreshing the apply observation"
         );
@@ -564,6 +604,7 @@ fn canonical_table_contract(
     fault_kind: &str,
     recovery_table: &str,
     configured_fault_table: Option<&str>,
+    fault_parameters: Option<&FaultInjectionParameters>,
 ) -> Result<DeviceMapperTableContract> {
     let recovery = parse_linear_table(recovery_table)?;
     let fault_table = match fault_kind {
@@ -578,6 +619,50 @@ fn canonical_table_contract(
                 ensure!(
                     normalize_table(configured) == expected,
                     "drop_writes fault table is not the canonical table derived from recovery state"
+                );
+            }
+            expected
+        }
+        DM_DUST_KIND => {
+            let Some(FaultInjectionParameters::DmDust {
+                bad_blocks,
+                block_size_bytes,
+                clear_on_write,
+                fail_read_on_bad_block,
+            }) = fault_parameters
+            else {
+                bail!("dm-dust requires typed DmDust fault parameters");
+            };
+            validate_dm_dust_params(
+                bad_blocks,
+                *block_size_bytes,
+                *clear_on_write,
+                *fail_read_on_bad_block,
+            )?;
+            validate_dm_dust_geometry(bad_blocks, *block_size_bytes, &recovery)?;
+            let expected = dust_table(&recovery, *block_size_bytes);
+            if let Some(configured) = configured_fault_table {
+                ensure!(
+                    normalize_table(configured) == expected,
+                    "dm-dust fault table is not the canonical table derived from recovery state and typed parameters"
+                );
+            }
+            expected
+        }
+        DM_DELAY_KIND => {
+            let Some(FaultInjectionParameters::DmDelay {
+                read_delay_ms,
+                write_delay_ms,
+            }) = fault_parameters
+            else {
+                bail!("dm-delay requires typed DmDelay fault parameters");
+            };
+            validate_dm_delay_params(*read_delay_ms, *write_delay_ms)?;
+            let expected = delay_table(&recovery, *read_delay_ms, *write_delay_ms);
+            if let Some(configured) = configured_fault_table {
+                ensure!(
+                    normalize_table(configured) == expected,
+                    "dm-delay fault table is not the canonical table derived from recovery state and typed parameters"
                 );
             }
             expected
@@ -610,6 +695,52 @@ fn canonical_table_contract(
         fault_table_sha256: table_sha256(&fault_table),
         fault_table,
     })
+}
+
+fn validate_dm_dust_geometry(
+    bad_blocks: &[u64],
+    block_size_bytes: u32,
+    recovery: &ParsedDmTable,
+) -> Result<()> {
+    let sectors_per_block = u64::from(block_size_bytes / 512);
+    ensure!(
+        recovery.length_sectors.is_multiple_of(sectors_per_block),
+        "dm-dust backing length {} sectors is not aligned to {block_size_bytes}-byte blocks",
+        recovery.length_sectors
+    );
+    let total_blocks = recovery.length_sectors / sectors_per_block;
+    for &block in bad_blocks {
+        ensure!(
+            block < total_blocks,
+            "dm-dust bad block offset {block} is out of bounds for device with {total_blocks} blocks of {block_size_bytes} bytes"
+        );
+    }
+    Ok(())
+}
+
+fn dust_table(recovery: &ParsedDmTable, block_size_bytes: u32) -> String {
+    format!(
+        "{} {} dust {} {} {}",
+        recovery.start_sector,
+        recovery.length_sectors,
+        recovery.backing_device,
+        recovery.backing_offset_sector,
+        block_size_bytes
+    )
+}
+
+fn delay_table(recovery: &ParsedDmTable, read_delay_ms: u32, write_delay_ms: u32) -> String {
+    format!(
+        "{} {} delay {} {} {} {} {} {}",
+        recovery.start_sector,
+        recovery.length_sectors,
+        recovery.backing_device,
+        recovery.backing_offset_sector,
+        read_delay_ms,
+        recovery.backing_device,
+        recovery.backing_offset_sector,
+        write_delay_ms
+    )
 }
 
 fn parse_linear_table(table: &str) -> Result<ParsedDmTable> {
@@ -862,7 +993,8 @@ fn canonical_recovery_contract(
     tables: &DeviceMapperTableContract,
 ) -> Result<HostStorageRecoveryContract> {
     let suspend_mode = match fault_kind {
-        DM_FLAKEY_KIND | DM_STALE_RETURN_KIND | DM_QUORUM_EIO_KIND => "noflush",
+        DM_FLAKEY_KIND | DM_DUST_KIND | DM_DELAY_KIND | DM_STALE_RETURN_KIND
+        | DM_QUORUM_EIO_KIND => "noflush",
         DM_DROP_WRITES_KIND => "nolockfs",
         other => bail!("fault kind {other:?} is not a host-storage mutation"),
     };
@@ -930,7 +1062,8 @@ fn ensure_sha256(label: &str, value: &str) -> Result<()> {
 
 fn ensure_supported_dm_kind(fault_kind: &str) -> Result<()> {
     match fault_kind {
-        DM_FLAKEY_KIND | DM_DROP_WRITES_KIND | DM_STALE_RETURN_KIND | DM_QUORUM_EIO_KIND => Ok(()),
+        DM_FLAKEY_KIND | DM_DROP_WRITES_KIND | DM_DUST_KIND | DM_DELAY_KIND
+        | DM_STALE_RETURN_KIND | DM_QUORUM_EIO_KIND => Ok(()),
         other => bail!("fault kind {other:?} is not a supported device-mapper mutation"),
     }
 }
@@ -1045,8 +1178,454 @@ fn canonical_dm_table(table: &str) -> Result<String> {
     match target {
         "linear" => Ok(parse_linear_table(table)?.canonical),
         "flakey" => canonical_flakey_table(&fields),
+        "dust" => canonical_dust_table(&fields),
+        "delay" => canonical_delay_table(&fields),
         other => bail!("unsupported device-mapper target type {other:?}"),
     }
+}
+
+fn canonical_dust_table(fields: &[&str]) -> Result<String> {
+    ensure!(
+        fields.len() == 6,
+        "device-mapper dust table must have '<start> <length> dust <backing> <offset> <blksz>'"
+    );
+    let start_sector = parse_sector(fields[0], "start")?;
+    let length_sectors = parse_sector(fields[1], "length")?;
+    ensure!(
+        length_sectors > 0,
+        "device-mapper table length must be positive"
+    );
+    let backing_device = parse_backing_device(fields[3])?;
+    let backing_offset_sector = parse_sector(fields[4], "backing offset")?;
+    let block_size_bytes = fields[5]
+        .parse::<u32>()
+        .map_err(|_| anyhow::anyhow!("device-mapper dust block size is invalid"))?;
+    ensure!(
+        matches!(block_size_bytes, 512 | 4096),
+        "device-mapper dust block size must be 512 or 4096"
+    );
+    let sectors_per_block = u64::from(block_size_bytes / 512);
+    ensure!(
+        length_sectors.is_multiple_of(sectors_per_block),
+        "device-mapper dust table length must be aligned to block size"
+    );
+    Ok(format!(
+        "{start_sector} {length_sectors} dust {backing_device} {backing_offset_sector} {block_size_bytes}"
+    ))
+}
+
+fn canonical_delay_table(fields: &[&str]) -> Result<String> {
+    ensure!(
+        fields.len() == 6 || fields.len() == 9,
+        "device-mapper delay table must have 6 or 9 fields"
+    );
+    let start_sector = parse_sector(fields[0], "start")?;
+    let length_sectors = parse_sector(fields[1], "length")?;
+    ensure!(
+        length_sectors > 0,
+        "device-mapper table length must be positive"
+    );
+    let read_backing = parse_backing_device(fields[3])?;
+    let read_offset = parse_sector(fields[4], "read backing offset")?;
+    let read_delay_ms = fields[5]
+        .parse::<u32>()
+        .map_err(|_| anyhow::anyhow!("device-mapper delay read_delay_ms is invalid"))?;
+    let (write_backing, write_offset, write_delay_ms) = if fields.len() == 9 {
+        (
+            parse_backing_device(fields[6])?,
+            parse_sector(fields[7], "write backing offset")?,
+            fields[8]
+                .parse::<u32>()
+                .map_err(|_| anyhow::anyhow!("device-mapper delay write_delay_ms is invalid"))?,
+        )
+    } else {
+        (read_backing.clone(), read_offset, read_delay_ms)
+    };
+    ensure!(
+        write_backing == read_backing && write_offset == read_offset,
+        "device-mapper delay table must keep read and write paths bound to the same backing device and offset"
+    );
+    validate_dm_delay_params(read_delay_ms, write_delay_ms)?;
+    Ok(format!(
+        "{start_sector} {length_sectors} delay {read_backing} {read_offset} {read_delay_ms} {write_backing} {write_offset} {write_delay_ms}"
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmDustCommandPlan {
+    pub mapper_name: String,
+    pub block_size_bytes: u32,
+    pub bad_blocks: Vec<u64>,
+    pub clear_on_write: bool,
+    pub fail_read_on_bad_block: bool,
+    pub fault_table: String,
+    pub recovery_table: String,
+    pub create_command: Vec<String>,
+    pub transition_commands: Vec<Vec<String>>,
+    pub message_commands: Vec<Vec<String>>,
+    pub cleanup_commands: Vec<Vec<String>>,
+}
+
+impl DmDustCommandPlan {
+    pub fn from_proof(proof: &HostStorageMutationProof) -> Result<Self> {
+        proof.validate()?;
+        ensure!(
+            proof.fault_kind == DM_DUST_KIND,
+            "dm-dust command plan requires a {DM_DUST_KIND} host-storage proof"
+        );
+        let Some(FaultInjectionParameters::DmDust {
+            bad_blocks,
+            block_size_bytes,
+            clear_on_write,
+            fail_read_on_bad_block,
+        }) = proof.fault_parameters.as_ref()
+        else {
+            bail!("dm-dust proof is missing typed DmDust parameters");
+        };
+        validate_dm_dust_params(
+            bad_blocks,
+            *block_size_bytes,
+            *clear_on_write,
+            *fail_read_on_bad_block,
+        )?;
+        validate_safe_mapper_name(&proof.target.mapper_name)?;
+        let mut sorted_blocks = bad_blocks.clone();
+        sorted_blocks.sort_unstable();
+        let mapper = &proof.target.mapper_name;
+        let create_command = vec![
+            "/usr/sbin/dmsetup".to_string(),
+            "create".to_string(),
+            mapper.clone(),
+            "--table".to_string(),
+            proof.tables.fault_table.clone(),
+        ];
+        let transition_commands = vec![
+            vec![
+                "/usr/sbin/dmsetup".to_string(),
+                "suspend".to_string(),
+                "--noflush".to_string(),
+                mapper.clone(),
+            ],
+            vec![
+                "/usr/sbin/dmsetup".to_string(),
+                "load".to_string(),
+                mapper.clone(),
+                "--table".to_string(),
+                proof.tables.fault_table.clone(),
+            ],
+            vec![
+                "/usr/sbin/dmsetup".to_string(),
+                "resume".to_string(),
+                "--noudevsync".to_string(),
+                mapper.clone(),
+            ],
+        ];
+        let mut message_commands = sorted_blocks
+            .iter()
+            .map(|block| {
+                vec![
+                    "/usr/sbin/dmsetup".to_string(),
+                    "message".to_string(),
+                    mapper.clone(),
+                    "0".to_string(),
+                    "addbadblock".to_string(),
+                    block.to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        if *fail_read_on_bad_block {
+            message_commands.push(vec![
+                "/usr/sbin/dmsetup".to_string(),
+                "message".to_string(),
+                mapper.clone(),
+                "0".to_string(),
+                "enable".to_string(),
+            ]);
+        }
+        let cleanup_commands = vec![
+            vec![
+                "/usr/sbin/dmsetup".to_string(),
+                "message".to_string(),
+                mapper.clone(),
+                "0".to_string(),
+                "disable".to_string(),
+            ],
+            vec![
+                "/usr/sbin/dmsetup".to_string(),
+                "message".to_string(),
+                mapper.clone(),
+                "0".to_string(),
+                "clearbadblocks".to_string(),
+            ],
+            proof.recovery.rollback.commands.suspend.clone(),
+            proof.recovery.rollback.commands.load.clone(),
+            proof.recovery.rollback.commands.resume.clone(),
+        ];
+        Ok(Self {
+            mapper_name: mapper.clone(),
+            block_size_bytes: *block_size_bytes,
+            bad_blocks: sorted_blocks,
+            clear_on_write: *clear_on_write,
+            fail_read_on_bad_block: *fail_read_on_bad_block,
+            fault_table: proof.tables.fault_table.clone(),
+            recovery_table: proof.tables.recovery_table.clone(),
+            create_command,
+            transition_commands,
+            message_commands,
+            cleanup_commands,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmDelayCommandPlan {
+    pub mapper_name: String,
+    pub read_delay_ms: u32,
+    pub write_delay_ms: u32,
+    pub fault_table: String,
+    pub recovery_table: String,
+    pub create_command: Vec<String>,
+    pub transition_commands: Vec<Vec<String>>,
+    pub cleanup_commands: Vec<Vec<String>>,
+}
+
+impl DmDelayCommandPlan {
+    pub fn from_proof(proof: &HostStorageMutationProof) -> Result<Self> {
+        proof.validate()?;
+        ensure!(
+            proof.fault_kind == DM_DELAY_KIND,
+            "dm-delay command plan requires a {DM_DELAY_KIND} host-storage proof"
+        );
+        let Some(FaultInjectionParameters::DmDelay {
+            read_delay_ms,
+            write_delay_ms,
+        }) = proof.fault_parameters.as_ref()
+        else {
+            bail!("dm-delay proof is missing typed DmDelay parameters");
+        };
+        validate_safe_mapper_name(&proof.target.mapper_name)?;
+        let mapper = &proof.target.mapper_name;
+        Ok(Self {
+            mapper_name: mapper.clone(),
+            read_delay_ms: *read_delay_ms,
+            write_delay_ms: *write_delay_ms,
+            fault_table: proof.tables.fault_table.clone(),
+            recovery_table: proof.tables.recovery_table.clone(),
+            create_command: vec![
+                "/usr/sbin/dmsetup".to_string(),
+                "create".to_string(),
+                mapper.clone(),
+                "--table".to_string(),
+                proof.tables.fault_table.clone(),
+            ],
+            transition_commands: vec![
+                vec![
+                    "/usr/sbin/dmsetup".to_string(),
+                    "suspend".to_string(),
+                    "--noflush".to_string(),
+                    mapper.clone(),
+                ],
+                vec![
+                    "/usr/sbin/dmsetup".to_string(),
+                    "load".to_string(),
+                    mapper.clone(),
+                    "--table".to_string(),
+                    proof.tables.fault_table.clone(),
+                ],
+                vec![
+                    "/usr/sbin/dmsetup".to_string(),
+                    "resume".to_string(),
+                    "--noudevsync".to_string(),
+                    mapper.clone(),
+                ],
+            ],
+            cleanup_commands: vec![
+                proof.recovery.rollback.commands.suspend.clone(),
+                proof.recovery.rollback.commands.load.clone(),
+                proof.recovery.rollback.commands.resume.clone(),
+            ],
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LazyFsHostTarget {
+    pub node: String,
+    pub mount_path: String,
+    pub root_dir: String,
+    pub binary_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LazyFsCommandPlan {
+    pub fault_kind: String,
+    pub run_id: String,
+    pub node: String,
+    pub mount_path: String,
+    pub root_dir: String,
+    pub binary_path: String,
+    pub config_path: String,
+    pub crash_fifo_path: String,
+    pub cache_size_mb: u32,
+    pub drop_unsynced_on_crash: bool,
+    pub trigger_after_ms: u64,
+    pub config_toml: String,
+    pub mount_command: Vec<String>,
+    pub crash_trigger_command: Vec<String>,
+    pub cleanup_commands: Vec<Vec<String>>,
+}
+
+const LAZYFS_FIFO_TRIGGER_SCRIPT: &str = r#"set -eu
+fifo=$1
+[ -p "$fifo" ] || { printf 'lazyfs crash FIFO missing or not a named pipe: %s\n' "$fifo" >&2; exit 73; }
+printf 'lazyfs::clear-cache\n' > "$fifo""#;
+
+impl LazyFsCommandPlan {
+    pub fn build(
+        target: &LazyFsHostTarget,
+        parameters: &FaultInjectionParameters,
+        run_id: &str,
+    ) -> Result<Self> {
+        let FaultInjectionParameters::LazyFs {
+            cache_size_mb,
+            drop_unsynced_on_crash,
+            trigger_after_ms,
+            crash_fifo_path,
+        } = parameters
+        else {
+            bail!("LazyFS command plan requires typed LazyFs parameters");
+        };
+        validate_lazyfs_params(
+            *cache_size_mb,
+            *drop_unsynced_on_crash,
+            *trigger_after_ms,
+            crash_fifo_path,
+        )?;
+        validate_safe_node_name(&target.node)?;
+        validate_safe_absolute_host_path("lazyfs mount_path", &target.mount_path)?;
+        validate_safe_absolute_host_path("lazyfs root_dir", &target.root_dir)?;
+        validate_safe_absolute_host_path("lazyfs binary_path", &target.binary_path)?;
+        ensure!(
+            target.mount_path != target.root_dir
+                && !target
+                    .mount_path
+                    .starts_with(&format!("{}/", target.root_dir))
+                && !target
+                    .root_dir
+                    .starts_with(&format!("{}/", target.mount_path)),
+            "lazyfs mount_path and root_dir must be disjoint directories"
+        );
+        let safe_run_id = sanitize_run_id_segment(run_id)?;
+        let config_path = format!("/run/s3chaos/lazyfs-{safe_run_id}.toml");
+        let config_toml = format!(
+            "[faults]\nfifo_path = \"{crash_fifo_path}\"\n\n[filesystem]\nroot_dir = \"{}\"\nmount_dir = \"{}\"\n\n[cache]\nsimple.blocks_per_page = 1\ncache_size_mb = {cache_size_mb}\ndrop_unsynced_on_crash = {drop_unsynced_on_crash}\n",
+            target.root_dir, target.mount_path
+        );
+        let mount_command = vec![
+            target.binary_path.clone(),
+            target.mount_path.clone(),
+            "--config-path".to_string(),
+            config_path.clone(),
+            "-o".to_string(),
+            "allow_other".to_string(),
+        ];
+        let crash_trigger_command = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            LAZYFS_FIFO_TRIGGER_SCRIPT.to_string(),
+            "s3chaos-lazyfs-clear-cache".to_string(),
+            crash_fifo_path.clone(),
+        ];
+        let cleanup_commands = vec![
+            vec![
+                "/usr/bin/fusermount3".to_string(),
+                "-u".to_string(),
+                target.mount_path.clone(),
+            ],
+            vec![
+                "/usr/bin/rm".to_string(),
+                "-f".to_string(),
+                "--".to_string(),
+                crash_fifo_path.clone(),
+                config_path.clone(),
+            ],
+        ];
+        Ok(Self {
+            fault_kind: LAZYFS_POWERLOSS_KIND.to_string(),
+            run_id: run_id.to_string(),
+            node: target.node.clone(),
+            mount_path: target.mount_path.clone(),
+            root_dir: target.root_dir.clone(),
+            binary_path: target.binary_path.clone(),
+            config_path,
+            crash_fifo_path: crash_fifo_path.clone(),
+            cache_size_mb: *cache_size_mb,
+            drop_unsynced_on_crash: *drop_unsynced_on_crash,
+            trigger_after_ms: *trigger_after_ms,
+            config_toml,
+            mount_command,
+            crash_trigger_command,
+            cleanup_commands,
+        })
+    }
+}
+
+fn validate_safe_mapper_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+')),
+        "device-mapper name {name:?} contains unsupported characters"
+    );
+    Ok(())
+}
+
+fn validate_safe_node_name(node: &str) -> Result<()> {
+    ensure!(
+        !node.is_empty()
+            && node
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')),
+        "host node name {node:?} contains unsupported characters"
+    );
+    Ok(())
+}
+
+fn validate_safe_absolute_host_path(label: &str, path: &str) -> Result<()> {
+    ensure!(
+        path.starts_with('/') && path != "/" && !path.ends_with('/'),
+        "{label} must be a normalized absolute non-root path without trailing slash, got {path:?}"
+    );
+    ensure!(
+        path.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')),
+        "{label} contains unsupported characters: {path:?}"
+    );
+    ensure!(
+        path.split('/')
+            .skip(1)
+            .all(|component| !component.is_empty() && component != "." && component != ".."),
+        "{label} must not contain empty, '.', or '..' path segments: {path:?}"
+    );
+    Ok(())
+}
+
+fn sanitize_run_id_segment(run_id: &str) -> Result<String> {
+    let trimmed = run_id.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && trimmed
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')),
+        "run_id {run_id:?} contains unsupported characters for host config path"
+    );
+    Ok(trimmed.to_string())
 }
 
 fn canonical_flakey_table(fields: &[&str]) -> Result<String> {
@@ -1113,10 +1692,13 @@ fn canonical_flakey_table(fields: &[&str]) -> Result<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        DM_STALE_RETURN_KIND, HostStorageAllowlist, HostStorageMutationIntent,
-        HostStorageMutationProof, HostStorageNodeSelector, HostStoragePersistentVolumeClaimRef,
-        HostStoragePostCleanupObservation, HostStorageTargetObservation, dm_tables_match,
+        DM_DELAY_KIND, DM_DUST_KIND, DM_STALE_RETURN_KIND, DmDelayCommandPlan, DmDustCommandPlan,
+        HostStorageAllowlist, HostStorageMutationIntent, HostStorageMutationProof,
+        HostStorageNodeSelector, HostStoragePersistentVolumeClaimRef,
+        HostStoragePostCleanupObservation, HostStorageTargetObservation, LazyFsCommandPlan,
+        LazyFsHostTarget, dm_tables_match,
     };
+    use crate::fault::plan::FaultInjectionParameters;
     use std::collections::BTreeMap;
 
     fn observation() -> HostStorageTargetObservation {
@@ -1480,5 +2062,333 @@ pub(crate) mod tests {
         released_pv.persistent_volume_phase = "Released".to_string();
         released_pv.observed_at_ms = 2;
         assert!(proof.refresh_for_apply(released_pv).is_err());
+    }
+
+    #[test]
+    fn dm_dust_proof_derives_canonical_table_and_safe_command_plan() {
+        let mut dust_intent = intent();
+        dust_intent.scenario = "dm-dust".to_string();
+        dust_intent.fault_name = "dm-dust-00-rustfs_block_device_dust".to_string();
+        dust_intent.fault_kind = DM_DUST_KIND.to_string();
+        dust_intent.fault_table = None;
+
+        // 1024 sectors = 128 4096-byte blocks (offsets 1..=127 valid).
+        let params = FaultInjectionParameters::DmDust {
+            bad_blocks: vec![64, 16, 32],
+            block_size_bytes: 4096,
+            clear_on_write: true,
+            fail_read_on_bad_block: true,
+        };
+        let proof = HostStorageMutationProof::prove_device_mapper_with_parameters(
+            dust_intent.clone(),
+            observation(),
+            params.clone(),
+        )
+        .expect("dm-dust proof");
+        assert_eq!(proof.tables.fault_table, "0 1024 dust /dev/loop0 0 4096");
+        assert_eq!(proof.recovery.rollback.suspend_mode, "noflush");
+        proof.validate().expect("valid dm-dust proof");
+        assert!(
+            dm_tables_match(
+                "0 1024 dust /dev/loop0 0 4096",
+                "0 1024 dust /dev/loop0 0 4096"
+            )
+            .expect("dust tables match")
+        );
+
+        let plan = DmDustCommandPlan::from_proof(&proof).expect("dm-dust command plan");
+        assert_eq!(plan.bad_blocks, vec![16, 32, 64]);
+        assert_eq!(
+            plan.create_command,
+            vec![
+                "/usr/sbin/dmsetup",
+                "create",
+                "rustfs-fault-dm",
+                "--table",
+                "0 1024 dust /dev/loop0 0 4096",
+            ]
+        );
+        assert_eq!(
+            plan.message_commands,
+            vec![
+                vec![
+                    "/usr/sbin/dmsetup",
+                    "message",
+                    "rustfs-fault-dm",
+                    "0",
+                    "addbadblock",
+                    "16"
+                ],
+                vec![
+                    "/usr/sbin/dmsetup",
+                    "message",
+                    "rustfs-fault-dm",
+                    "0",
+                    "addbadblock",
+                    "32"
+                ],
+                vec![
+                    "/usr/sbin/dmsetup",
+                    "message",
+                    "rustfs-fault-dm",
+                    "0",
+                    "addbadblock",
+                    "64"
+                ],
+                vec![
+                    "/usr/sbin/dmsetup",
+                    "message",
+                    "rustfs-fault-dm",
+                    "0",
+                    "enable"
+                ],
+            ]
+        );
+        assert_eq!(
+            plan.cleanup_commands[0],
+            vec![
+                "/usr/sbin/dmsetup",
+                "message",
+                "rustfs-fault-dm",
+                "0",
+                "disable"
+            ]
+        );
+        assert_eq!(
+            plan.cleanup_commands[1],
+            vec![
+                "/usr/sbin/dmsetup",
+                "message",
+                "rustfs-fault-dm",
+                "0",
+                "clearbadblocks"
+            ]
+        );
+        assert_eq!(
+            plan.cleanup_commands[3],
+            vec![
+                "/usr/sbin/dmsetup",
+                "load",
+                "rustfs-fault-dm",
+                "--table",
+                "0 1024 linear /dev/loop0 0",
+            ]
+        );
+
+        // Unsupported clearOnWrite=false must fail closed (Linux dm-dust always clears on write).
+        let persistent_unsupported = FaultInjectionParameters::DmDust {
+            bad_blocks: vec![4],
+            block_size_bytes: 4096,
+            clear_on_write: false,
+            fail_read_on_bad_block: true,
+        };
+        assert!(
+            HostStorageMutationProof::prove_device_mapper_with_parameters(
+                dust_intent.clone(),
+                observation(),
+                persistent_unsupported,
+            )
+            .is_err()
+        );
+
+        // Out-of-bounds bad block for 1024 sectors (128 4K blocks) must fail closed.
+        let oob = FaultInjectionParameters::DmDust {
+            bad_blocks: vec![128],
+            block_size_bytes: 4096,
+            clear_on_write: true,
+            fail_read_on_bad_block: true,
+        };
+        assert!(
+            HostStorageMutationProof::prove_device_mapper_with_parameters(
+                dust_intent.clone(),
+                observation(),
+                oob,
+            )
+            .is_err()
+        );
+
+        // Unaligned backing device for 4K block size must fail closed.
+        let mut unaligned = observation();
+        unaligned.recovery_table = "0 1025 linear /dev/loop0 0".to_string();
+        assert!(
+            HostStorageMutationProof::prove_device_mapper_with_parameters(
+                dust_intent.clone(),
+                unaligned,
+                params.clone(),
+            )
+            .is_err()
+        );
+
+        // Raw fault-table override redirecting backing device must fail closed.
+        let mut redirected = dust_intent;
+        redirected.fault_table = Some("0 1024 dust /dev/sda 0 4096".to_string());
+        assert!(
+            HostStorageMutationProof::prove_device_mapper_with_parameters(
+                redirected,
+                observation(),
+                params,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dm_delay_proof_derives_canonical_table_and_rejects_invalid_delays() {
+        let mut delay_intent = intent();
+        delay_intent.scenario = "dm-delay".to_string();
+        delay_intent.fault_name = "dm-delay-00-rustfs_block_device_delay".to_string();
+        delay_intent.fault_kind = DM_DELAY_KIND.to_string();
+        delay_intent.fault_table = None;
+
+        let params = FaultInjectionParameters::DmDelay {
+            read_delay_ms: 120,
+            write_delay_ms: 450,
+        };
+        let proof = HostStorageMutationProof::prove_device_mapper_with_parameters(
+            delay_intent.clone(),
+            observation(),
+            params.clone(),
+        )
+        .expect("dm-delay proof");
+        assert_eq!(
+            proof.tables.fault_table,
+            "0 1024 delay /dev/loop0 0 120 /dev/loop0 0 450"
+        );
+        proof.validate().expect("valid dm-delay proof");
+
+        // Equal read/write shorthand matches canonical 9-field delay table.
+        assert!(
+            dm_tables_match(
+                "0 1024 delay /dev/loop0 0 200",
+                "0 1024 delay /dev/loop0 0 200 /dev/loop0 0 200"
+            )
+            .expect("shorthand delay match")
+        );
+        // Split backing devices in delay table are rejected.
+        assert!(
+            dm_tables_match(
+                "0 1024 delay /dev/loop0 0 200 /dev/sda 0 200",
+                "0 1024 delay /dev/loop0 0 200 /dev/loop0 0 200"
+            )
+            .is_err()
+        );
+
+        let plan = DmDelayCommandPlan::from_proof(&proof).expect("dm-delay command plan");
+        assert_eq!(plan.read_delay_ms, 120);
+        assert_eq!(plan.write_delay_ms, 450);
+        assert_eq!(
+            plan.create_command,
+            vec![
+                "/usr/sbin/dmsetup",
+                "create",
+                "rustfs-fault-dm",
+                "--table",
+                "0 1024 delay /dev/loop0 0 120 /dev/loop0 0 450",
+            ]
+        );
+        assert_eq!(plan.cleanup_commands.len(), 3);
+        assert_eq!(
+            plan.cleanup_commands[1],
+            vec![
+                "/usr/sbin/dmsetup",
+                "load",
+                "rustfs-fault-dm",
+                "--table",
+                "0 1024 linear /dev/loop0 0",
+            ]
+        );
+
+        // Zero delays or out-of-bounds delays fail closed.
+        assert!(
+            HostStorageMutationProof::prove_device_mapper_with_parameters(
+                delay_intent.clone(),
+                observation(),
+                FaultInjectionParameters::DmDelay {
+                    read_delay_ms: 0,
+                    write_delay_ms: 0,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            HostStorageMutationProof::prove_device_mapper_with_parameters(
+                delay_intent,
+                observation(),
+                FaultInjectionParameters::DmDelay {
+                    read_delay_ms: 10_001,
+                    write_delay_ms: 100,
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn lazyfs_command_plan_validates_paths_and_builds_safe_amnesia_and_cleanup_commands() {
+        let target = LazyFsHostTarget {
+            node: "worker-a".to_string(),
+            mount_path: "/data/rustfs-lazyfs/mnt".to_string(),
+            root_dir: "/data/rustfs-lazyfs/backing".to_string(),
+            binary_path: "/usr/local/bin/lazyfs".to_string(),
+        };
+        let params = FaultInjectionParameters::LazyFs {
+            cache_size_mb: 256,
+            drop_unsynced_on_crash: true,
+            trigger_after_ms: 3_000,
+            crash_fifo_path: "/run/s3chaos/lazyfs-crash.fifo".to_string(),
+        };
+        let plan = LazyFsCommandPlan::build(&target, &params, "run-123").expect("lazyfs plan");
+        assert_eq!(plan.config_path, "/run/s3chaos/lazyfs-run-123.toml");
+        assert!(
+            plan.config_toml
+                .contains("fifo_path = \"/run/s3chaos/lazyfs-crash.fifo\"")
+        );
+        assert!(plan.config_toml.contains("drop_unsynced_on_crash = true"));
+        assert_eq!(
+            plan.mount_command,
+            vec![
+                "/usr/local/bin/lazyfs",
+                "/data/rustfs-lazyfs/mnt",
+                "--config-path",
+                "/run/s3chaos/lazyfs-run-123.toml",
+                "-o",
+                "allow_other",
+            ]
+        );
+        assert_eq!(
+            plan.crash_trigger_command.last().map(String::as_str),
+            Some("/run/s3chaos/lazyfs-crash.fifo")
+        );
+        assert!(plan.crash_trigger_command[2].contains("[ -p \"$fifo\" ]"));
+        assert!(plan.crash_trigger_command[2].contains("lazyfs::clear-cache"));
+        assert_eq!(
+            plan.cleanup_commands[0],
+            vec!["/usr/bin/fusermount3", "-u", "/data/rustfs-lazyfs/mnt"]
+        );
+        assert_eq!(
+            plan.cleanup_commands[1],
+            vec![
+                "/usr/bin/rm",
+                "-f",
+                "--",
+                "/run/s3chaos/lazyfs-crash.fifo",
+                "/run/s3chaos/lazyfs-run-123.toml",
+            ]
+        );
+
+        // Overlapping mount_path and root_dir must fail closed.
+        let nested = LazyFsHostTarget {
+            root_dir: "/data/rustfs-lazyfs/mnt/sub".to_string(),
+            ..target.clone()
+        };
+        assert!(LazyFsCommandPlan::build(&nested, &params, "run-123").is_err());
+
+        // Path traversal / unsafe node / unsafe run_id must fail closed.
+        let traversal = LazyFsHostTarget {
+            mount_path: "/data/../etc".to_string(),
+            ..target.clone()
+        };
+        assert!(LazyFsCommandPlan::build(&traversal, &params, "run-123").is_err());
+        assert!(LazyFsCommandPlan::build(&target, &params, "../escape").is_err());
     }
 }

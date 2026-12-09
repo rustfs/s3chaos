@@ -64,6 +64,10 @@ impl ProtocolCaseOutcome {
 pub enum ProtocolAssertionClass {
     Ok,
     AccessDenied,
+    PreconditionFailed,
+    InvalidRequest,
+    BadDigest,
+    NotImplemented,
     NoSuchBucket,
     NoSuchBucketPolicy,
     NoSuchKey,

@@ -46,6 +46,23 @@ struct LegacyCompatibilityCoverageEnvelope {
     kind: String,
 }
 
+pub fn validate_protocol_artifacts(
+    root: impl AsRef<Path>,
+    forbidden_material: &[String],
+) -> Result<ProtocolArtifactValidationReport> {
+    let root = root.as_ref();
+    let mut checked_files = 0;
+    validate_contract(root, forbidden_material, &mut checked_files)?;
+    Ok(ProtocolArtifactValidationReport {
+        api_version: "rustfs.com/s3chaos/v1alpha1".to_string(),
+        kind: "ProtocolArtifactValidationReport".to_string(),
+        artifact_root: root.display().to_string(),
+        valid: true,
+        checked_files,
+        errors: Vec::new(),
+    })
+}
+
 pub fn validate_protocol_artifacts_and_write_report(
     root: impl AsRef<Path>,
     forbidden_material: &[String],

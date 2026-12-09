@@ -156,6 +156,48 @@ pub struct ProtocolCompletedPart {
     pub etag: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolWritePrecondition {
+    /// `If-None-Match: *` — succeed only when no object exists at the target key.
+    IfNoneMatchAny,
+    /// `If-Match: <etag>` — succeed only when the target object's current ETag matches.
+    IfMatch(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolChecksumAlgorithm {
+    Crc32,
+    Sha256,
+}
+
+impl ProtocolChecksumAlgorithm {
+    pub const fn header_name(self) -> &'static str {
+        match self {
+            Self::Crc32 => "x-amz-checksum-crc32",
+            Self::Sha256 => "x-amz-checksum-sha256",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedBucketSubresource {
+    Accelerate,
+    RequestPayment,
+    Logging,
+    Notification,
+}
+
+impl UnsupportedBucketSubresource {
+    pub const fn query_key(self) -> &'static str {
+        match self {
+            Self::Accelerate => "accelerate",
+            Self::RequestPayment => "requestPayment",
+            Self::Logging => "logging",
+            Self::Notification => "notification",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtocolPublicAccessBlock {
     pub block_public_acls: bool,
@@ -437,6 +479,58 @@ pub trait ProtocolBucketConfigPort: Send + Sync {
     async fn delete_public_access_block(&self, bucket: &str) -> Result<(), ProtocolS3Error>;
 }
 
+/// Targeted compatibility regression probes covering conditional writes (`If-None-Match` /
+/// `If-Match`), declared multipart checksum enforcement (`rustfs/backlog#3434`), and unsupported
+/// bucket subresource `DELETE` (`rustfs/backlog#3473`).
+#[async_trait]
+pub trait ProtocolCompatibilityRegressionPort: Send + Sync {
+    async fn put_object_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        precondition: &ProtocolWritePrecondition,
+    ) -> Result<String, ProtocolS3Error>;
+
+    async fn complete_multipart_upload_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        parts: &[ProtocolCompletedPart],
+        precondition: &ProtocolWritePrecondition,
+    ) -> Result<String, ProtocolS3Error>;
+
+    async fn create_multipart_upload_with_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        algorithm: ProtocolChecksumAlgorithm,
+    ) -> Result<String, ProtocolS3Error>;
+
+    /// Sends a raw SigV4 `UploadPart` request with explicit checksum header control so tests can
+    /// omit `x-amz-checksum-*` completely or supply a mismatched algorithm/digest without SDK
+    /// auto-checksum injection.
+    async fn upload_part_with_explicit_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: i32,
+        body: &[u8],
+        checksum: Option<(ProtocolChecksumAlgorithm, &str)>,
+    ) -> Result<String, ProtocolS3Error>;
+
+    /// Sends `DELETE /<bucket>?<subresource>` using a raw SigV4 request so unsupported bucket
+    /// subresource responses (`501 NotImplemented` vs regressed `204 No Content`) are observed
+    /// directly.
+    async fn delete_bucket_subresource(
+        &self,
+        bucket: &str,
+        subresource: UnsupportedBucketSubresource,
+    ) -> Result<(), ProtocolS3Error>;
+}
+
 #[async_trait]
 pub trait ProtocolAuthorizationPort: Send + Sync {
     async fn put_bucket_policy(&self, bucket: &str, policy: &str) -> Result<(), ProtocolS3Error>;
@@ -672,6 +766,7 @@ pub trait ProtocolS3CasePorts:
     + ProtocolMultipartPort
     + ProtocolVersioningPort
     + ProtocolBucketConfigPort
+    + ProtocolCompatibilityRegressionPort
     + ProtocolAuthorizationPort
 {
 }
@@ -685,6 +780,7 @@ pub trait ProtocolS3CompatibilityPorts:
     + ProtocolMultipartPort
     + ProtocolVersioningPort
     + ProtocolBucketConfigPort
+    + ProtocolCompatibilityRegressionPort
 {
 }
 
@@ -719,6 +815,7 @@ impl<T> ProtocolS3CompatibilityPorts for T where
         + ProtocolMultipartPort
         + ProtocolVersioningPort
         + ProtocolBucketConfigPort
+        + ProtocolCompatibilityRegressionPort
 {
 }
 
@@ -729,6 +826,7 @@ impl<T> ProtocolS3CasePorts for T where
         + ProtocolMultipartPort
         + ProtocolVersioningPort
         + ProtocolBucketConfigPort
+        + ProtocolCompatibilityRegressionPort
         + ProtocolAuthorizationPort
 {
 }

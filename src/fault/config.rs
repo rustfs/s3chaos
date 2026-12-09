@@ -47,6 +47,7 @@ pub const MAX_RECOVERY_STABILITY_REREAD_SECONDS: u64 = 120;
 pub const DEFAULT_CLUSTER_TIMEOUT_SECONDS: u64 = 300;
 pub const DEFAULT_WARP_DURATION_SECONDS: u64 = 60;
 pub const DEFAULT_DM_HELPER_IMAGE: &str = "rancher/mirrored-library-busybox:1.37.0";
+pub const DEFAULT_LAZYFS_BINARY: &str = "/usr/local/bin/lazyfs";
 pub const MIN_WORKLOAD_OBJECTS: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +153,11 @@ pub struct FaultTestConfig {
     pub dm_observer_pod: Option<String>,
     pub dm_observer_namespace: Option<String>,
     pub device_mapper_destructive_enabled: bool,
+    pub lazyfs_node: Option<String>,
+    pub lazyfs_mount_path: Option<String>,
+    pub lazyfs_root_dir: Option<String>,
+    pub lazyfs_binary: String,
+    pub lazyfs_destructive_enabled: bool,
     pub host_mutation_allowed_nodes: Vec<String>,
     pub host_mutation_allowed_devices: Vec<String>,
     pub host_mutation_allowed_persistent_volumes: Vec<String>,
@@ -445,6 +451,15 @@ impl FaultTestConfig {
                 &get_env,
                 "RUSTFS_FAULT_TEST_DEVICE_MAPPER_DESTRUCTIVE",
             )?,
+            lazyfs_node: env_optional(&get_env, "RUSTFS_FAULT_TEST_LAZYFS_NODE"),
+            lazyfs_mount_path: env_optional(&get_env, "RUSTFS_FAULT_TEST_LAZYFS_MOUNT_PATH"),
+            lazyfs_root_dir: env_optional(&get_env, "RUSTFS_FAULT_TEST_LAZYFS_ROOT_DIR"),
+            lazyfs_binary: env_or(
+                &get_env,
+                "RUSTFS_FAULT_TEST_LAZYFS_BINARY",
+                DEFAULT_LAZYFS_BINARY,
+            ),
+            lazyfs_destructive_enabled: env_bool(&get_env, "RUSTFS_FAULT_TEST_LAZYFS_DESTRUCTIVE")?,
             host_mutation_allowed_nodes: env_list(
                 &get_env,
                 "RUSTFS_FAULT_TEST_HOST_NODE_ALLOWLIST",
@@ -1400,5 +1415,45 @@ mod tests {
         .expect("fault config");
 
         assert_eq!(config.percent, 100);
+    }
+
+    #[test]
+    fn lazyfs_host_config_defaults_safe_and_parses_explicit_env() {
+        let default_config = FaultTestConfig::for_test("production-test-cluster", "fast-csi");
+        assert!(!default_config.lazyfs_destructive_enabled);
+        assert_eq!(default_config.lazyfs_binary, super::DEFAULT_LAZYFS_BINARY);
+        assert_eq!(default_config.lazyfs_node, None);
+        assert_eq!(default_config.lazyfs_mount_path, None);
+        assert_eq!(default_config.lazyfs_root_dir, None);
+
+        let configured = FaultTestConfig::from_env_with(
+            |name| match name {
+                "RUSTFS_FAULT_TEST_STORAGE_CLASS" => Some("local-static".to_string()),
+                "RUSTFS_FAULT_TEST_SERVER_IMAGE" => Some("rustfs/rustfs:test".to_string()),
+                "RUSTFS_FAULT_TEST_LAZYFS_NODE" => Some("worker-a".to_string()),
+                "RUSTFS_FAULT_TEST_LAZYFS_MOUNT_PATH" => {
+                    Some("/data/rustfs-lazyfs/mnt".to_string())
+                }
+                "RUSTFS_FAULT_TEST_LAZYFS_ROOT_DIR" => {
+                    Some("/data/rustfs-lazyfs/backing".to_string())
+                }
+                "RUSTFS_FAULT_TEST_LAZYFS_BINARY" => Some("/opt/lazyfs/bin/lazyfs".to_string()),
+                "RUSTFS_FAULT_TEST_LAZYFS_DESTRUCTIVE" => Some("1".to_string()),
+                _ => None,
+            },
+            "production-test-cluster".to_string(),
+        )
+        .expect("lazyfs fault config");
+        assert!(configured.lazyfs_destructive_enabled);
+        assert_eq!(configured.lazyfs_node.as_deref(), Some("worker-a"));
+        assert_eq!(
+            configured.lazyfs_mount_path.as_deref(),
+            Some("/data/rustfs-lazyfs/mnt")
+        );
+        assert_eq!(
+            configured.lazyfs_root_dir.as_deref(),
+            Some("/data/rustfs-lazyfs/backing")
+        );
+        assert_eq!(configured.lazyfs_binary, "/opt/lazyfs/bin/lazyfs");
     }
 }

@@ -1465,7 +1465,11 @@ fn build_fault_spec(
             .with_name_suffix(resource_name_suffix);
             Ok(FaultSpec::Stress(chaos))
         }
-        FaultKind::RustfsBlockDeviceFlakey | FaultKind::RustfsBlockDeviceDropWritesCrash => {
+        FaultKind::RustfsBlockDeviceFlakey
+        | FaultKind::RustfsBlockDeviceDropWritesCrash
+        | FaultKind::RustfsBlockDeviceDust
+        | FaultKind::RustfsBlockDeviceDelay
+        | FaultKind::RustfsLazyFsPowerloss => {
             bail!(
                 "fault kind {} must be applied by the host backend",
                 injection.kind().as_str()

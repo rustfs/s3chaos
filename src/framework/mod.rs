@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod artifacts;
+pub mod cert_verdict;
 pub mod command;
 pub mod config;
 pub mod kube_client;
