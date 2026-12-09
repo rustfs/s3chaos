@@ -14,6 +14,7 @@
 
 use crate::framework::{command::CommandOutput, config::ClusterTestConfig, kubectl::Kubectl};
 use anyhow::{Context, Result, bail, ensure};
+use std::time::Duration;
 
 const REMOTE_EXIT_MARKER: &str = "__S3CHAOS_HOST_COMMAND_EXIT__=";
 const REMOTE_COMMAND_WRAPPER: &str = r#"self_mount_namespace=$(/usr/bin/readlink /proc/self/ns/mnt)
@@ -38,9 +39,24 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    run_with_timeout(config, namespace, pod, args, config.timeout)
+}
+
+pub(super) fn run_with_timeout<I, S>(
+    config: &ClusterTestConfig,
+    namespace: &str,
+    pod: &str,
+    args: I,
+    timeout: Duration,
+) -> Result<CommandOutput>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let output = Kubectl::new(config)
         .namespaced(namespace)
         .command(command_args(pod, args))
+        .timeout(timeout)
         .run()?;
     decode_output(output).context("decode host command result from kubectl exec")
 }
@@ -55,7 +71,21 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let output = run(config, namespace, pod, args)?;
+    run_checked_with_timeout(config, namespace, pod, args, config.timeout)
+}
+
+pub(super) fn run_checked_with_timeout<I, S>(
+    config: &ClusterTestConfig,
+    namespace: &str,
+    pod: &str,
+    args: I,
+    timeout: Duration,
+) -> Result<CommandOutput>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let output = run_with_timeout(config, namespace, pod, args, timeout)?;
     if output.code == Some(0) {
         Ok(output)
     } else {
