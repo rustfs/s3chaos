@@ -963,10 +963,15 @@ impl FaultInjectionParameters {
                 Self::DmDust {
                     bad_blocks,
                     block_size_bytes,
-                    clear_on_write: _,
+                    clear_on_write,
                     fail_read_on_bad_block,
                 },
-            ) => validate_dm_dust_params(bad_blocks, *block_size_bytes, *fail_read_on_bad_block),
+            ) => validate_dm_dust_params(
+                bad_blocks,
+                *block_size_bytes,
+                *clear_on_write,
+                *fail_read_on_bad_block,
+            ),
             (
                 FaultKind::RustfsBlockDeviceDelay,
                 Self::DmDelay {
@@ -1080,6 +1085,7 @@ fn validate_memory_size(value: &str) -> Result<()> {
 pub(crate) fn validate_dm_dust_params(
     bad_blocks: &[u64],
     block_size_bytes: u32,
+    clear_on_write: bool,
     fail_read_on_bad_block: bool,
 ) -> Result<()> {
     ensure!(
@@ -1110,6 +1116,10 @@ pub(crate) fn validate_dm_dust_params(
             "params.badBlocks for dm-dust must not contain duplicate offset {block}"
         );
     }
+    ensure!(
+        clear_on_write,
+        "params.clearOnWrite for dm-dust must be true: Linux dm-dust always remaps/clears bad blocks on write and cannot disable clear-on-write"
+    );
     ensure!(
         fail_read_on_bad_block,
         "params.failReadOnBadBlock must be true so dm-dust activates bad-block read failures"
@@ -2708,15 +2718,29 @@ mod tests {
             .expect("valid dm-dust params");
         assert!(valid.validate_for_scenario(DM_DELAY_SCENARIO).is_err());
 
-        // Block size 512 is also valid.
+        // Block size 512 is also valid with clearOnWrite=true.
         FaultInjectionParameters::DmDust {
             bad_blocks: vec![1],
             block_size_bytes: 512,
-            clear_on_write: false,
+            clear_on_write: true,
             fail_read_on_bad_block: true,
         }
         .validate_for_scenario(DM_DUST_SCENARIO)
         .expect("512-byte dm-dust block size");
+
+        // Linux dm-dust cannot disable clear-on-write, so clearOnWrite=false must fail closed.
+        let clear_on_write_err = FaultInjectionParameters::DmDust {
+            bad_blocks: vec![16],
+            block_size_bytes: 4096,
+            clear_on_write: false,
+            fail_read_on_bad_block: true,
+        }
+        .validate_for_scenario(DM_DUST_SCENARIO)
+        .expect_err("clearOnWrite=false must be rejected");
+        assert!(
+            clear_on_write_err.to_string().contains("clearOnWrite"),
+            "{clear_on_write_err:#}"
+        );
 
         // Reject invalid block sizes, block 0, empty list, duplicates, over-bound list, and no-op read flag.
         let invalid_cases = [

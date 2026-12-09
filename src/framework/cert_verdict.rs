@@ -32,17 +32,21 @@ use uuid::Uuid;
 
 use crate::fault::{
     artifact_validation::{
-        ArtifactValidationOptions, ArtifactValidationReport, validate_fault_artifacts,
+        ArtifactValidationOptions, ArtifactValidationReport, validate_expected_failure_artifacts,
+        validate_fault_artifacts,
     },
     config::DEFAULT_RUSTFS_VOLUME_PATH,
     events::{RunEvent, RunEventStatus},
     reporting::FailureSummary,
     scenarios::scenario_spec,
     spec::FaultRunSpec,
-    suite_plan::{FAULT_SUITE_PLAN_API_VERSION, FAULT_SUITE_PLAN_KIND, FaultSuitePlan},
+    suite_plan::{
+        FAULT_SUITE_PLAN_API_VERSION, FAULT_SUITE_PLAN_KIND, FaultSuitePlan, FaultSuitePlanAttempt,
+    },
     suite_runner::{
-        FAULT_SUITE_RUN_API_VERSION, FAULT_SUITE_RUN_KIND, FaultSuiteRunSummary,
-        SuiteAttemptStatus, SuiteRunStatus,
+        FAULT_SUITE_RUN_API_VERSION, FAULT_SUITE_RUN_KIND, FaultSuiteRunAttempt,
+        FaultSuiteRunFailure, FaultSuiteRunFailureKind, FaultSuiteRunSummary, SuiteAttemptStatus,
+        SuiteRunStatus,
     },
 };
 use crate::protocol::{
@@ -641,21 +645,32 @@ fn export_fault_suite_verdict(
     let mut total_committed: usize = 0;
     let mut total_recommitted: usize = 0;
     let mut validated_attempts: usize = 0;
+    let mut verified_no_signal_attempts: usize = 0;
+    let mut verified_no_signal_attempt_indices = BTreeSet::new();
 
     if summary.status == SuiteRunStatus::Running {
         inconclusive_reasons
             .push("fault suite run is still in progress (status=running)".to_string());
     }
 
+    let planned_by_index = plan
+        .attempts
+        .iter()
+        .map(|attempt| (attempt.index, attempt))
+        .collect::<BTreeMap<_, _>>();
+
+    let mut deferred_no_signal_suite_failures = Vec::new();
     for suite_failure in &summary.failures {
-        if suite_failure.classification.as_deref() == Some("no_signal")
-            && suite_failure.kind
-                == crate::fault::suite_runner::FaultSuiteRunFailureKind::AttemptFailure
+        if let Some(filter) = scenario_override
+            && suite_failure_scenario(suite_failure, &planned_by_index)
+                .is_some_and(|scenario| scenario != filter)
         {
-            inconclusive_reasons.push(format!(
-                "suite failure {} ({}): no_signal",
-                suite_failure.index, suite_failure.reason
-            ));
+            continue;
+        }
+        if suite_failure.classification.as_deref() == Some("no_signal")
+            && suite_failure.kind == FaultSuiteRunFailureKind::AttemptFailure
+        {
+            deferred_no_signal_suite_failures.push(suite_failure);
         } else {
             failures.push(format!(
                 "suite failure {} ({:?}): {}",
@@ -664,12 +679,9 @@ fn export_fault_suite_verdict(
         }
     }
 
-    let planned_by_index = plan
-        .attempts
-        .iter()
-        .map(|attempt| (attempt.index, attempt))
-        .collect::<BTreeMap<_, _>>();
     let mut seen_attempt_indices = BTreeSet::new();
+    let mut seen_run_ids = BTreeSet::new();
+    let mut seen_attempt_roots = BTreeSet::new();
 
     for attempt in &summary.attempts {
         if let Some(filter) = scenario_override
@@ -701,28 +713,64 @@ fn export_fault_suite_verdict(
             ));
             continue;
         }
-
-        let resolved_attempt_root = resolve_bounded_suite_attempt_root(
-            &canonical_root,
-            &plan.artifact_root,
-            &attempt.artifacts_dir,
-        );
+        let Some(planned_run_id) = planned
+            .run_id
+            .as_deref()
+            .filter(|run_id| !run_id.trim().is_empty())
+        else {
+            summary_counts.failed += 1;
+            failures.push(format!(
+                "suite-plan.json attempt {} ({}) is missing a planned runId",
+                attempt.index, attempt.scenario
+            ));
+            continue;
+        };
+        if attempt.run_id != planned_run_id {
+            summary_counts.failed += 1;
+            failures.push(format!(
+                "attempt {} ({}) runId {:?} does not match planned runId {:?}",
+                attempt.index, attempt.scenario, attempt.run_id, planned_run_id
+            ));
+            continue;
+        }
+        if !seen_run_ids.insert(attempt.run_id.clone()) {
+            summary_counts.failed += 1;
+            failures.push(format!(
+                "suite-summary contains duplicate attempt runId {:?} at attempt {} ({})",
+                attempt.run_id, attempt.index, attempt.scenario
+            ));
+            continue;
+        }
 
         match attempt.status {
             SuiteAttemptStatus::Running => {
-                summary_counts.skipped += 1;
-                inconclusive_reasons.push(format!(
-                    "attempt {} ({}) is still running",
-                    attempt.index, attempt.scenario
-                ));
+                if summary.status != SuiteRunStatus::Running {
+                    summary_counts.failed += 1;
+                    failures.push(format!(
+                        "attempt {} ({}) is still marked running inside completed suite (status={:?})",
+                        attempt.index, attempt.scenario, summary.status
+                    ));
+                } else {
+                    summary_counts.skipped += 1;
+                    inconclusive_reasons.push(format!(
+                        "attempt {} ({}) is still running",
+                        attempt.index, attempt.scenario
+                    ));
+                }
             }
             SuiteAttemptStatus::Succeeded => {
-                let attempt_root = match resolved_attempt_root {
+                let attempt_root = match resolve_unique_planned_attempt_root(
+                    &canonical_root,
+                    &plan.artifact_root,
+                    planned,
+                    attempt,
+                    &mut seen_attempt_roots,
+                ) {
                     Ok(path) => path,
                     Err(error) => {
                         summary_counts.failed += 1;
                         failures.push(format!(
-                            "attempt {} ({}) artifact path invalid: {error}",
+                            "attempt {} ({}) artifact path invalid: {error:#}",
                             attempt.index, attempt.scenario
                         ));
                         continue;
@@ -730,8 +778,9 @@ fn export_fault_suite_verdict(
                 };
                 match validate_single_attempt_under_root(
                     &attempt_root,
-                    Some(&attempt.scenario),
-                    Some(&attempt.run_id),
+                    Some(&planned.scenario),
+                    Some(planned_run_id),
+                    Some(&planned.case_name),
                 ) {
                     Ok((report, rel_refs)) => {
                         for rel in rel_refs {
@@ -758,70 +807,62 @@ fn export_fault_suite_verdict(
                     Err(error) => {
                         summary_counts.failed += 1;
                         failures.push(format!(
-                            "attempt {} ({}) artifact validation failed: {error}",
+                            "attempt {} ({}) artifact validation failed: {error:#}",
                             attempt.index, attempt.scenario
                         ));
                     }
                 }
             }
             SuiteAttemptStatus::ExpectedFailure => {
-                let attempt_root = match resolved_attempt_root {
-                    Ok(path) => path,
+                match validate_suite_expected_failure_attempt(
+                    &canonical_root,
+                    &plan.artifact_root,
+                    planned,
+                    attempt,
+                    planned_run_id,
+                    &mut seen_attempt_roots,
+                ) {
+                    Ok(refs) => {
+                        evidence_refs.extend(refs);
+                        summary_counts.passed += 1;
+                        validated_attempts += 1;
+                    }
                     Err(error) => {
                         summary_counts.failed += 1;
                         failures.push(format!(
-                            "expected-failure attempt {} ({}) artifact path invalid: {error}",
+                            "expected-failure attempt {} ({}) validation failed: {error:#}",
                             attempt.index, attempt.scenario
                         ));
-                        continue;
                     }
-                };
-                let case_dir = attempt_root.join(&planned.case_name);
-                let failure_summary_path = case_dir.join("failure-summary.json");
-                let failure_parsed = read_json::<FailureSummary>(&failure_summary_path);
-                if attempt.expected_failure_matched == Some(true) && failure_parsed.is_ok() {
-                    if let Ok(rel) = failure_summary_path.strip_prefix(&canonical_root) {
-                        evidence_refs.insert(rel.display().to_string());
-                    }
-                    summary_counts.passed += 1;
-                    validated_attempts += 1;
-                } else {
-                    summary_counts.failed += 1;
-                    failures.push(format!(
-                        "expected-failure attempt {} ({}) lacks verified failure-summary.json or matched=true",
-                        attempt.index, attempt.scenario
-                    ));
                 }
             }
             SuiteAttemptStatus::Failed => {
                 if attempt.classification.as_deref() == Some("no_signal") {
-                    let failure_artifact_contradicts = resolved_attempt_root
-                        .as_ref()
-                        .ok()
-                        .is_some_and(|attempt_root| {
-                            let failure_path = attempt_root
-                                .join(&planned.case_name)
-                                .join("failure-summary.json");
-                            if !failure_path.is_file() {
-                                return false;
-                            }
-                            match read_json::<FailureSummary>(&failure_path) {
-                                Ok(summary) => summary.classification != "no_signal",
-                                Err(_) => true,
-                            }
-                        });
-                    if failure_artifact_contradicts {
-                        summary_counts.failed += 1;
-                        failures.push(format!(
-                            "attempt {} ({}) claimed no_signal in suite-summary.json but failure-summary.json disagreed or was invalid",
-                            attempt.index, attempt.scenario
-                        ));
-                    } else {
-                        summary_counts.skipped += 1;
-                        inconclusive_reasons.push(format!(
-                            "attempt {} ({}) produced no_signal",
-                            attempt.index, attempt.scenario
-                        ));
+                    match validate_suite_no_signal_attempt(
+                        &canonical_root,
+                        &plan.artifact_root,
+                        planned,
+                        attempt,
+                        planned_run_id,
+                        &mut seen_attempt_roots,
+                    ) {
+                        Ok(rel_ref) => {
+                            evidence_refs.insert(rel_ref);
+                            summary_counts.skipped += 1;
+                            verified_no_signal_attempts += 1;
+                            verified_no_signal_attempt_indices.insert(attempt.index);
+                            inconclusive_reasons.push(format!(
+                                "attempt {} ({}) produced verified no_signal",
+                                attempt.index, attempt.scenario
+                            ));
+                        }
+                        Err(error) => {
+                            summary_counts.failed += 1;
+                            failures.push(format!(
+                                "attempt {} ({}) claimed no_signal in suite-summary.json but artifact verification failed: {error:#}",
+                                attempt.index, attempt.scenario
+                            ));
+                        }
                     }
                 } else {
                     summary_counts.failed += 1;
@@ -836,6 +877,23 @@ fn export_fault_suite_verdict(
                     ));
                 }
             }
+        }
+    }
+
+    for suite_failure in deferred_no_signal_suite_failures {
+        let backed_by_verified_attempt = suite_failure
+            .attempt_index
+            .is_some_and(|index| verified_no_signal_attempt_indices.contains(&index));
+        if backed_by_verified_attempt {
+            inconclusive_reasons.push(format!(
+                "suite failure {} ({}): verified no_signal",
+                suite_failure.index, suite_failure.reason
+            ));
+        } else {
+            failures.push(format!(
+                "suite failure {} claimed no_signal without a matching verified no_signal attempt: {}",
+                suite_failure.index, suite_failure.reason
+            ));
         }
     }
 
@@ -864,17 +922,35 @@ fn export_fault_suite_verdict(
         json!(total_recommitted),
     );
 
-    let all_artifacts_valid = failures.is_empty();
+    let failed_explained_solely_by_no_signal = verified_no_signal_attempts > 0
+        && summary_counts.failed == 0
+        && failures.is_empty()
+        && summary_counts.passed + verified_no_signal_attempts == expected_attempts
+        && expected_attempts == executed_attempts;
+    let other_scenario_failed = scenario_override.is_some_and(|filter| {
+        summary.attempts.iter().any(|attempt| {
+            attempt.scenario != filter && attempt.status == SuiteAttemptStatus::Failed
+        }) || summary.failures.iter().any(|suite_failure| {
+            suite_failure_scenario(suite_failure, &planned_by_index)
+                .is_some_and(|scenario| scenario != filter)
+        })
+    });
+    let unexplained_suite_failure = summary.status == SuiteRunStatus::Failed
+        && !failed_explained_solely_by_no_signal
+        && !other_scenario_failed;
+
+    let all_artifacts_valid = failures.is_empty() && !unexplained_suite_failure;
     metrics.insert(
         "artifact_validation_valid".to_string(),
         Value::Bool(all_artifacts_valid),
     );
 
-    let status = if !failures.is_empty()
-        || summary.status == SuiteRunStatus::Failed && inconclusive_reasons.is_empty()
-    {
+    let status = if !failures.is_empty() || unexplained_suite_failure {
         if failures.is_empty() {
-            failures.push("fault suite reported failed status".to_string());
+            failures.push(
+                "fault suite reported failed status without verified no_signal-only attempts"
+                    .to_string(),
+            );
         }
         if summary_counts.failed == 0 {
             summary_counts.failed = 1;
@@ -1067,9 +1143,14 @@ fn export_fault_single_run_verdict(
                         Value::String(summary.classification.clone()),
                     );
                 }
-                let is_no_signal = failure_summary
-                    .as_ref()
-                    .is_some_and(|summary| summary.classification == "no_signal");
+                let is_no_signal = failure_summary.as_ref().is_some_and(|summary| {
+                    summary.classification == "no_signal"
+                        && summary.scenario == scenario
+                        && summary
+                            .run_id
+                            .as_deref()
+                            .is_none_or(|id| id == run_spec.metadata.run_id)
+                });
                 if is_no_signal {
                     Ok(CertVerdict {
                         schema_version: CERT_VERDICT_SCHEMA_VERSION,
@@ -1168,10 +1249,178 @@ fn fail_closed_fault_verdict(
     }
 }
 
+fn suite_failure_scenario<'a>(
+    suite_failure: &'a FaultSuiteRunFailure,
+    planned_by_index: &'a BTreeMap<usize, &'a FaultSuitePlanAttempt>,
+) -> Option<&'a str> {
+    suite_failure.scenario.as_deref().or_else(|| {
+        suite_failure
+            .attempt_index
+            .and_then(|idx| planned_by_index.get(&idx))
+            .map(|planned| planned.scenario.as_str())
+    })
+}
+
+fn resolve_unique_planned_attempt_root(
+    canonical_suite_root: &Path,
+    recorded_plan_root: &str,
+    planned: &FaultSuitePlanAttempt,
+    attempt: &FaultSuiteRunAttempt,
+    seen_attempt_roots: &mut BTreeSet<PathBuf>,
+) -> Result<PathBuf> {
+    let planned_root = resolve_bounded_suite_attempt_root(
+        canonical_suite_root,
+        recorded_plan_root,
+        &planned.artifacts.attempt_dir,
+    )
+    .context("resolve planned attempt artifact dir")?;
+    let recorded_root = resolve_bounded_suite_attempt_root(
+        canonical_suite_root,
+        recorded_plan_root,
+        &attempt.artifacts_dir,
+    )
+    .context("resolve recorded attempt artifact dir")?;
+    ensure!(
+        recorded_root == planned_root,
+        "recorded attempt artifact dir {} does not match planned attempt artifact dir {}",
+        recorded_root.display(),
+        planned_root.display()
+    );
+    ensure!(
+        seen_attempt_roots.insert(recorded_root.clone()),
+        "attempt artifact dir {} was reused across multiple suite attempts",
+        recorded_root.display()
+    );
+    Ok(recorded_root)
+}
+
+fn validate_suite_expected_failure_attempt(
+    canonical_suite_root: &Path,
+    recorded_plan_root: &str,
+    planned: &FaultSuitePlanAttempt,
+    attempt: &FaultSuiteRunAttempt,
+    planned_run_id: &str,
+    seen_attempt_roots: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<String>> {
+    ensure!(
+        attempt.expected_failure_matched == Some(true),
+        "expected-failure attempt must record expectedFailureMatched=true"
+    );
+    let expected_contract = planned
+        .expected_failure
+        .as_ref()
+        .context("suite-plan.json attempt has no expectedFailure contract")?;
+    let ended_at_ms = attempt
+        .ended_at_ms
+        .context("expected-failure attempt is missing endedAtMs")?;
+    let attempt_root = resolve_unique_planned_attempt_root(
+        canonical_suite_root,
+        recorded_plan_root,
+        planned,
+        attempt,
+        seen_attempt_roots,
+    )?;
+    let case_dir = attempt_root.join(&planned.case_name);
+    let report = validate_expected_failure_artifacts(
+        canonical_suite_root,
+        &case_dir,
+        planned_run_id,
+        &planned.scenario,
+        &planned.case_name,
+        attempt.started_at_ms,
+        ended_at_ms,
+    )?;
+    expected_contract.validate_observed(
+        report.summary.classification(),
+        report.summary.severity(),
+        report.summary.responsibility_domain(),
+        report.summary.primary_evidence_refs(),
+    )?;
+    let mut refs = Vec::with_capacity(1 + report.summary.primary_evidence_refs.len());
+    refs.push(report.failure_summary);
+    refs.extend(report.summary.primary_evidence_refs);
+    Ok(refs)
+}
+
+fn validate_suite_no_signal_attempt(
+    canonical_suite_root: &Path,
+    recorded_plan_root: &str,
+    planned: &FaultSuitePlanAttempt,
+    attempt: &FaultSuiteRunAttempt,
+    planned_run_id: &str,
+    seen_attempt_roots: &mut BTreeSet<PathBuf>,
+) -> Result<String> {
+    let attempt_root = resolve_unique_planned_attempt_root(
+        canonical_suite_root,
+        recorded_plan_root,
+        planned,
+        attempt,
+        seen_attempt_roots,
+    )?;
+    let case_dir = fs::canonicalize(attempt_root.join(&planned.case_name)).with_context(|| {
+        format!(
+            "canonicalize no_signal case directory {}",
+            attempt_root.join(&planned.case_name).display()
+        )
+    })?;
+    ensure!(
+        case_dir.starts_with(&attempt_root),
+        "no_signal case directory {} escapes attempt root {}",
+        case_dir.display(),
+        attempt_root.display()
+    );
+    let failure_path =
+        fs::canonicalize(case_dir.join("failure-summary.json")).with_context(|| {
+            format!(
+                "missing or unreadable failure-summary.json under {}",
+                case_dir.display()
+            )
+        })?;
+    ensure!(
+        failure_path.parent() == Some(case_dir.as_path()),
+        "no_signal failure-summary.json {} escapes case directory {}",
+        failure_path.display(),
+        case_dir.display()
+    );
+    let summary = read_json::<FailureSummary>(&failure_path)?;
+    summary.validate_classification_projection()?;
+    ensure!(
+        summary.scenario == planned.scenario,
+        "failure-summary.json scenario {:?} does not match planned scenario {:?}",
+        summary.scenario,
+        planned.scenario
+    );
+    ensure!(
+        summary.classification == "no_signal",
+        "failure-summary.json classification {:?} does not match claimed no_signal",
+        summary.classification
+    );
+    ensure!(
+        summary.run_id.as_deref() == Some(planned_run_id),
+        "failure-summary.json run_id {:?} does not match planned runId {:?}",
+        summary.run_id,
+        planned_run_id
+    );
+    ensure!(
+        summary
+            .case_name
+            .as_deref()
+            .is_none_or(|case_name| case_name == planned.case_name),
+        "failure-summary.json case_name {:?} does not match planned case_name {:?}",
+        summary.case_name,
+        planned.case_name
+    );
+    let rel = failure_path
+        .strip_prefix(canonical_suite_root)
+        .context("failure-summary.json is outside suite artifact root")?;
+    Ok(rel.display().to_string())
+}
+
 fn validate_single_attempt_under_root(
     attempt_root: &Path,
     expected_scenario: Option<&str>,
     expected_run_id: Option<&str>,
+    expected_case_name: Option<&str>,
 ) -> Result<(ArtifactValidationReport, Vec<String>)> {
     let (effective_root, case_dir, run_spec) =
         locate_single_fault_run_spec(attempt_root, expected_scenario)?;
@@ -1187,6 +1436,13 @@ fn validate_single_attempt_under_root(
             run_spec.metadata.run_id == run_id,
             "run-spec.json run_id {:?} does not match expected {run_id:?}",
             run_spec.metadata.run_id
+        );
+    }
+    if let Some(case_name) = expected_case_name {
+        ensure!(
+            run_spec.scenario.case_name == case_name,
+            "run-spec.json case_name {:?} does not match expected {case_name:?}",
+            run_spec.scenario.case_name
         );
     }
     let options = validation_options_from_run_spec(&effective_root, &run_spec);
@@ -1327,7 +1583,10 @@ fn is_uncorrupted_incomplete_run(case_dir: &Path, scenario: &str, run_id: &str) 
                 RunEventStatus::Succeeded | RunEventStatus::Failed
             )
     });
-    Ok(has_run_started && !has_run_terminal)
+    let has_any_failed_stage = events
+        .iter()
+        .any(|event| event.status == RunEventStatus::Failed);
+    Ok(has_run_started && !has_run_terminal && !has_any_failed_stage)
 }
 
 fn resolve_bounded_suite_attempt_root(
@@ -1391,7 +1650,9 @@ mod tests {
         export_fault_cert_verdict, export_protocol_cert_verdict, write_cert_verdict_atomic,
     };
     use crate::fault::{
-        artifact_validation::write_success_artifacts_for_test,
+        artifact_validation::{
+            write_success_artifacts_for_test, write_success_artifacts_with_run_id_for_test,
+        },
         config::FaultTestConfig,
         events::{RunEvent, RunEventStatus},
         reporting::FailureSummary,
@@ -1878,6 +2139,194 @@ mod tests {
         assert_eq!(incomplete.summary.passed, 0);
         assert_eq!(incomplete.summary.failed, 0);
         assert_eq!(incomplete.summary.skipped, 1);
+
+        // 4. FAIL when a stage recorded Failed even without a terminal run event or failure-summary.json.
+        let stage_failed_events = [
+            serde_json::to_string(&started_only).expect("started event"),
+            serde_json::to_string(&RunEvent {
+                at_ms: 1500,
+                run_id: run_spec.metadata.run_id.clone(),
+                scenario: run_spec.scenario.name.clone(),
+                stage: "workload".to_string(),
+                status: RunEventStatus::Failed,
+                message: "workload crashed before terminal run event".to_string(),
+                details: None,
+            })
+            .expect("stage failed event"),
+        ]
+        .join("\n");
+        fs::write(
+            inc_case_dir.join("run-events.jsonl"),
+            format!("{stage_failed_events}\n"),
+        )
+        .expect("write stage-failed events");
+        let stage_failed = export_fault_cert_verdict(incomplete_dir.path(), None, &options)
+            .expect("export stage failed verdict");
+        assert_eq!(stage_failed.status, CertVerdictStatus::Fail);
+        assert_eq!(stage_failed.summary.failed, 1);
+    }
+
+    fn write_bound_success_attempt(planned: &crate::fault::suite_plan::FaultSuitePlanAttempt) {
+        let attempt_dir = Path::new(&planned.artifacts.attempt_dir);
+        fs::create_dir_all(attempt_dir).expect("attempt dir");
+        let planned_run_id = planned.run_id.as_deref().expect("planned run id");
+        write_success_artifacts_with_run_id_for_test(
+            attempt_dir,
+            &planned.scenario,
+            planned_run_id,
+        );
+    }
+
+    fn write_expected_failure_attempt_fixture(
+        suite_root: &Path,
+        planned: &crate::fault::suite_plan::FaultSuitePlanAttempt,
+    ) -> serde_json::Value {
+        let case_dir = Path::new(&planned.artifacts.case_dir);
+        let run_id = planned.run_id.as_deref().expect("planned run id");
+        fs::create_dir_all(case_dir).expect("case dir");
+        fs::write(
+            case_dir.join("run-spec.json"),
+            serde_json::to_string(&serde_json::json!({
+                "metadata": {"name": planned.case_name, "run_id": run_id},
+                "scenario": {
+                    "name": planned.scenario,
+                    "case_name": planned.case_name,
+                    "detector": planned.detector
+                }
+            }))
+            .expect("run spec json"),
+        )
+        .expect("write run spec");
+        fs::write(
+            case_dir.join("checker-report.json"),
+            serde_json::to_string(&serde_json::json!({
+                "scenario": planned.scenario,
+                "run_id": run_id,
+                "committed_puts": 1,
+                "expected_live_objects": 1,
+                "verified_live_objects": 1,
+                "missing_committed_objects": [],
+                "unavailable_committed_objects": [],
+                "unknown_committed_read_failures": [],
+                "hash_mismatches": ["k: hash mismatch"],
+                "successful_corrupted_reads": [],
+                "unexpected_visible_deleted_objects": [],
+                "list_history_warning_count": 0,
+                "final_list_warning_count": 0,
+                "list_history_warnings": [],
+                "list_warnings": [],
+                "final_listed_objects": 1,
+                "tenant_recovered": true,
+                "passed": false
+            }))
+            .expect("checker json"),
+        )
+        .expect("write checker report");
+        fs::write(
+            case_dir.join("fault-evidence.json"),
+            serde_json::to_string(&serde_json::json!({
+                "scenario": planned.scenario,
+                "run_id": run_id,
+                "injected": true,
+                "active_during_workload": true,
+                "recovered": true,
+                "require_client_disruption": false,
+                "client_disruptions": 1,
+                "pods_before": [],
+                "pods_after": [],
+                "active_snapshots": [{}],
+                "workload_snapshots": [{}],
+                "fault_apply_started_at_ms": 20,
+                "fault_active_at_ms": 30,
+                "workload_started_at_ms": 40,
+                "workload_ended_at_ms": 50,
+                "fault_delete_started_at_ms": 60,
+                "recovery_started_at_ms": 70,
+                "recovery_ended_at_ms": 80
+            }))
+            .expect("fault evidence json"),
+        )
+        .expect("write fault evidence");
+        let counts = |failed: usize| {
+            serde_json::json!({
+                "ok": 0,
+                "not_found": 0,
+                "failed": failed,
+                "timeout": 0,
+                "unknown": 0
+            })
+        };
+        fs::write(
+            case_dir.join("workload-summary.json"),
+            serde_json::to_string(&serde_json::json!({
+                "scenario": planned.scenario,
+                "run_id": run_id,
+                "seed": 1,
+                "object_count": 1,
+                "concurrency": 1,
+                "recommitted_after_recovery": 0,
+                "puts": counts(1),
+                "gets": counts(0),
+                "deletes": counts(0),
+                "lists": counts(0),
+                "multipart_completes": counts(0),
+                "multipart_aborts": counts(0)
+            }))
+            .expect("workload summary json"),
+        )
+        .expect("write workload summary");
+        fs::write(
+            case_dir.join("workload-plan.json"),
+            serde_json::to_string(&serde_json::json!({
+                "scenario": planned.scenario,
+                "run_id": run_id
+            }))
+            .expect("workload plan json"),
+        )
+        .expect("write workload plan");
+        fs::write(
+            case_dir.join("run-events.jsonl"),
+            [
+                serde_json::json!({"at_ms": 10, "scenario": planned.scenario, "run_id": run_id, "stage": "run", "status": "started", "message": "started"}).to_string(),
+                serde_json::json!({"at_ms": 83, "scenario": planned.scenario, "run_id": run_id, "stage": "checker-final", "status": "failed", "message": "hash mismatch"}).to_string(),
+                serde_json::json!({"at_ms": 84, "scenario": planned.scenario, "run_id": run_id, "stage": "checker-verdict", "status": "failed", "message": "hash mismatch"}).to_string(),
+                serde_json::json!({"at_ms": 90, "scenario": planned.scenario, "run_id": run_id, "stage": "run", "status": "failed", "message": "failed"}).to_string(),
+            ]
+            .join("\n"),
+        )
+        .expect("write run events");
+        let relative_case = case_dir.strip_prefix(suite_root).expect("relative case");
+        let evidence_ref = |name: &str| relative_case.join(name).display().to_string();
+        let summary = serde_json::json!({
+            "schema_version": 2,
+            "scenario": planned.scenario,
+            "run_id": run_id,
+            "case_name": planned.case_name,
+            "observed_at_ms": 85,
+            "stage": "checker-verdict",
+            "phase": "checker",
+            "verdict": "failed",
+            "severity": "fail_correctness",
+            "classification": "data_corruption",
+            "s3_model_classification": "data_corruption",
+            "responsibility_domain": "product",
+            "data_correctness": "failed",
+            "availability": "unknown",
+            "primary_evidence_refs": [
+                evidence_ref("checker-report.json"),
+                evidence_ref("fault-evidence.json"),
+                evidence_ref("run-events.jsonl")
+            ],
+            "corruption": true,
+            "evidence_classifications": ["data_corruption"],
+            "message": "hash mismatch"
+        });
+        fs::write(
+            case_dir.join("failure-summary.json"),
+            serde_json::to_string_pretty(&summary).expect("failure summary json"),
+        )
+        .expect("write failure summary");
+        summary
     }
 
     #[test]
@@ -1901,22 +2350,14 @@ scenarios:
         base.cluster.artifacts_dir = dir.path().to_path_buf();
         let expanded =
             build_fault_suite_plan_expansion(suite, base, "suite-run-1".to_string()).expect("plan");
-        let attempt_dir_rel = "attempt-01-io-eio";
-        let attempt_dir = dir.path().join(attempt_dir_rel);
-        fs::create_dir_all(&attempt_dir).expect("attempt dir");
-        write_success_artifacts_for_test(&attempt_dir, "io-eio");
-        let run_spec: FaultRunSpec = serde_json::from_str(
-            &fs::read_to_string(
-                attempt_dir
-                    .join("fault_io_eio_preserves_committed_objects")
-                    .join("run-spec.json"),
-            )
-            .expect("read run-spec"),
-        )
-        .expect("parse run-spec");
+        let suite_root = std::path::PathBuf::from(&expanded.plan.artifact_root);
+        fs::create_dir_all(&suite_root).expect("suite root");
+        let planned = &expanded.plan.attempts[0];
+        let planned_run_id = planned.run_id.as_deref().expect("planned run id");
+        write_bound_success_attempt(planned);
 
         fs::write(
-            dir.path().join("suite-plan.json"),
+            suite_root.join("suite-plan.json"),
             expanded.plan.to_json().expect("plan json"),
         )
         .expect("write plan");
@@ -1938,14 +2379,14 @@ scenarios:
             max_client_disruptions: None,
             total_client_disruptions: 0,
             attempts: vec![FaultSuiteRunAttempt {
-                index: expanded.plan.attempts[0].index,
-                run_id: run_spec.metadata.run_id.clone(),
+                index: planned.index,
+                run_id: planned_run_id.to_string(),
                 scenario: "io-eio".to_string(),
                 repetition: 1,
                 status: SuiteAttemptStatus::Succeeded,
                 started_at_ms: 1000,
                 ended_at_ms: Some(2000),
-                artifacts_dir: attempt_dir_rel.to_string(),
+                artifacts_dir: planned.artifacts.attempt_dir.clone(),
                 expected_failure: None,
                 expected_failure_matched: None,
                 failure_summary: None,
@@ -1964,13 +2405,13 @@ scenarios:
             }],
         };
         fs::write(
-            dir.path().join("suite-summary.json"),
+            suite_root.join("suite-summary.json"),
             serde_json::to_string_pretty(&pass_summary).expect("summary json"),
         )
         .expect("write summary");
 
         let options = CertVerdictOptions::for_fault();
-        let pass = export_fault_cert_verdict(dir.path(), None, &options).expect("suite pass");
+        let pass = export_fault_cert_verdict(&suite_root, None, &options).expect("suite pass");
         assert_eq!(pass.status, CertVerdictStatus::Pass);
         assert_eq!(pass.summary.total_checks, 1);
         assert_eq!(pass.summary.passed, 1);
@@ -1982,14 +2423,30 @@ scenarios:
         running_summary.ended_at_ms = None;
         running_summary.attempts[0].status = SuiteAttemptStatus::Running;
         fs::write(
-            dir.path().join("suite-summary.json"),
+            suite_root.join("suite-summary.json"),
             serde_json::to_string_pretty(&running_summary).expect("running json"),
         )
         .expect("write running summary");
-        let running = export_fault_cert_verdict(dir.path(), None, &options).expect("suite running");
+        let running =
+            export_fault_cert_verdict(&suite_root, None, &options).expect("suite running");
         assert_eq!(running.status, CertVerdictStatus::Inconclusive);
 
-        // INCONCLUSIVE when attempt terminated solely with `no_signal`.
+        // INCONCLUSIVE when attempt terminated solely with a verified `no_signal` failure-summary.json.
+        let no_signal_file = FailureSummary::new(
+            "io-eio",
+            "crash-recovery-boundary",
+            "no_signal",
+            "fault did not inject",
+        )
+        .expect("no_signal failure summary")
+        .with_run_id(planned_run_id);
+        let case_dir = Path::new(&planned.artifacts.case_dir);
+        fs::write(
+            case_dir.join("failure-summary.json"),
+            serde_json::to_string_pretty(&no_signal_file).expect("no_signal json"),
+        )
+        .expect("write no_signal failure summary");
+
         let mut no_signal_summary = pass_summary.clone();
         no_signal_summary.status = SuiteRunStatus::Failed;
         no_signal_summary.attempts[0].status = SuiteAttemptStatus::Failed;
@@ -1999,7 +2456,7 @@ scenarios:
             kind: FaultSuiteRunFailureKind::AttemptFailure,
             reason: "fault did not inject".to_string(),
             stopped_suite: true,
-            attempt_index: Some(expanded.plan.attempts[0].index),
+            attempt_index: Some(planned.index),
             scenario: Some("io-eio".to_string()),
             repetition: Some(1),
             severity: None,
@@ -2010,30 +2467,31 @@ scenarios:
             responsibility_domain: None,
             primary_evidence_artifacts: None,
             evidence_classifications: None,
-            attempt_artifacts_dir: Some(attempt_dir_rel.to_string()),
+            attempt_artifacts_dir: Some(planned.artifacts.attempt_dir.clone()),
             failure_summary: None,
         }];
         fs::write(
-            dir.path().join("suite-summary.json"),
+            suite_root.join("suite-summary.json"),
             serde_json::to_string_pretty(&no_signal_summary).expect("no_signal json"),
         )
         .expect("write no_signal summary");
         let no_signal =
-            export_fault_cert_verdict(dir.path(), None, &options).expect("suite no_signal");
+            export_fault_cert_verdict(&suite_root, None, &options).expect("suite no_signal");
         assert_eq!(no_signal.status, CertVerdictStatus::Inconclusive);
 
         // FAIL on duplicate attempt index in suite-summary.json (fail-closed tamper guard).
+        let _ = fs::remove_file(case_dir.join("failure-summary.json"));
         let mut duplicate_summary = pass_summary.clone();
         duplicate_summary
             .attempts
             .push(duplicate_summary.attempts[0].clone());
         fs::write(
-            dir.path().join("suite-summary.json"),
+            suite_root.join("suite-summary.json"),
             serde_json::to_string_pretty(&duplicate_summary).expect("duplicate json"),
         )
         .expect("write duplicate summary");
         let duplicate =
-            export_fault_cert_verdict(dir.path(), None, &options).expect("suite duplicate");
+            export_fault_cert_verdict(&suite_root, None, &options).expect("suite duplicate");
         assert_eq!(duplicate.status, CertVerdictStatus::Fail);
         assert!(
             duplicate
@@ -2054,21 +2512,518 @@ scenarios:
             "data_corruption",
             "committed object hash mismatch",
         )
-        .expect("failure summary");
+        .expect("failure summary")
+        .with_run_id(planned_run_id);
         fs::write(
-            attempt_dir
-                .join("fault_io_eio_preserves_committed_objects")
-                .join("failure-summary.json"),
+            case_dir.join("failure-summary.json"),
             serde_json::to_string_pretty(&failure_file).expect("failure json"),
         )
         .expect("write failure summary");
         fs::write(
-            dir.path().join("suite-summary.json"),
+            suite_root.join("suite-summary.json"),
             serde_json::to_string_pretty(&failed_summary).expect("failed json"),
         )
         .expect("write failed summary");
-        let failed = export_fault_cert_verdict(dir.path(), None, &options).expect("suite failed");
+        let failed = export_fault_cert_verdict(&suite_root, None, &options).expect("suite failed");
         assert_eq!(failed.status, CertVerdictStatus::Fail);
         assert_eq!(failed.summary.failed, 1);
+    }
+
+    #[test]
+    fn fault_cert_verdict_suite_binds_planned_run_id_and_rejects_reused_attempt_artifacts() {
+        let suite = serde_yaml_ng::from_str::<FaultSuite>(
+            r#"
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: FaultSuite
+metadata:
+  name: repeat-binding-suite
+scenarios:
+  - name: io-eio
+    repetitions: 2
+"#,
+        )
+        .expect("suite yaml")
+        .resolve()
+        .expect("resolved suite");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut base = FaultTestConfig::for_test("real-cluster", "fast-csi");
+        base.cluster.artifacts_dir = dir.path().to_path_buf();
+        let expanded = build_fault_suite_plan_expansion(suite, base, "suite-repeat-1".to_string())
+            .expect("plan");
+        let suite_root = std::path::PathBuf::from(&expanded.plan.artifact_root);
+        fs::create_dir_all(&suite_root).expect("suite root");
+        fs::write(
+            suite_root.join("suite-plan.json"),
+            expanded.plan.to_json().expect("plan json"),
+        )
+        .expect("write plan");
+
+        let first = &expanded.plan.attempts[0];
+        let second = &expanded.plan.attempts[1];
+        write_bound_success_attempt(first);
+
+        let make_attempt = |planned: &crate::fault::suite_plan::FaultSuitePlanAttempt,
+                            run_id: &str,
+                            artifacts_dir: &str| FaultSuiteRunAttempt {
+            index: planned.index,
+            run_id: run_id.to_string(),
+            scenario: planned.scenario.clone(),
+            repetition: planned.repetition,
+            status: SuiteAttemptStatus::Succeeded,
+            started_at_ms: 1000,
+            ended_at_ms: Some(2000),
+            artifacts_dir: artifacts_dir.to_string(),
+            expected_failure: None,
+            expected_failure_matched: None,
+            failure_summary: None,
+            seed: Some(42),
+            client_disruptions: Some(0),
+            recommitted: Some(0),
+            committed: Some(2),
+            severity: None,
+            classification: None,
+            phase: None,
+            s3_model_classification: None,
+            run_failure_reason: None,
+            responsibility_domain: None,
+            evidence_classifications: None,
+            error: None,
+        };
+
+        let mut summary = FaultSuiteRunSummary {
+            api_version: FAULT_SUITE_RUN_API_VERSION.to_string(),
+            kind: FAULT_SUITE_RUN_KIND.to_string(),
+            suite: expanded.plan.suite.clone(),
+            run_id: expanded.plan.run_id.clone(),
+            status: SuiteRunStatus::Succeeded,
+            started_at_ms: 1000,
+            ended_at_ms: Some(3000),
+            elapsed_seconds: Some(2),
+            failures: Vec::new(),
+            stop_reason: None,
+            stop_on_first_failure: true,
+            continue_on_severities: Vec::new(),
+            max_duration_seconds: None,
+            max_client_disruptions: None,
+            total_client_disruptions: 0,
+            attempts: vec![
+                make_attempt(
+                    first,
+                    first.run_id.as_deref().expect("first run id"),
+                    &first.artifacts.attempt_dir,
+                ),
+                // Forged attempt 2 reusing attempt 1's run_id and artifacts_dir.
+                make_attempt(
+                    second,
+                    first.run_id.as_deref().expect("first run id"),
+                    &first.artifacts.attempt_dir,
+                ),
+            ],
+        };
+        fs::write(
+            suite_root.join("suite-summary.json"),
+            serde_json::to_string_pretty(&summary).expect("summary json"),
+        )
+        .expect("write summary");
+
+        let options = CertVerdictOptions::for_fault();
+        let reused_run =
+            export_fault_cert_verdict(&suite_root, None, &options).expect("reused run verdict");
+        assert_eq!(reused_run.status, CertVerdictStatus::Fail);
+        assert!(
+            reused_run
+                .failures
+                .iter()
+                .any(|reason| reason.contains("does not match planned runId")),
+            "{:?}",
+            reused_run.failures
+        );
+
+        // Even with the right planned run_id, pointing artifacts_dir to attempt 1 must FAIL.
+        summary.attempts[1].run_id = second.run_id.clone().expect("second run id");
+        fs::write(
+            suite_root.join("suite-summary.json"),
+            serde_json::to_string_pretty(&summary).expect("summary json"),
+        )
+        .expect("write summary");
+        let reused_dir =
+            export_fault_cert_verdict(&suite_root, None, &options).expect("reused dir verdict");
+        assert_eq!(reused_dir.status, CertVerdictStatus::Fail);
+        assert!(
+            reused_dir
+                .failures
+                .iter()
+                .any(|reason| reason.contains("artifact path invalid")),
+            "{:?}",
+            reused_dir.failures
+        );
+
+        // With genuine distinct artifacts for attempt 2, both attempts PASS.
+        write_bound_success_attempt(second);
+        summary.attempts[1].artifacts_dir = second.artifacts.attempt_dir.clone();
+        fs::write(
+            suite_root.join("suite-summary.json"),
+            serde_json::to_string_pretty(&summary).expect("summary json"),
+        )
+        .expect("write summary");
+        let both_pass =
+            export_fault_cert_verdict(&suite_root, None, &options).expect("both pass verdict");
+        assert_eq!(both_pass.status, CertVerdictStatus::Pass);
+        assert_eq!(both_pass.summary.passed, 2);
+        assert_eq!(both_pass.summary.failed, 0);
+    }
+
+    #[test]
+    fn fault_cert_verdict_suite_expected_failure_revalidates_full_contract_and_rejects_forgery() {
+        let suite = serde_yaml_ng::from_str::<FaultSuite>(
+            r#"
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: FaultSuite
+metadata:
+  name: expected-failure-suite
+scenarios:
+  - name: io-eio
+    expectedFailure:
+      classification: data_corruption
+      severity: fail_correctness
+      responsibilityDomain: product
+      evidenceRefs:
+        - checker-report.json
+        - fault-evidence.json
+        - run-events.jsonl
+"#,
+        )
+        .expect("suite yaml")
+        .resolve()
+        .expect("resolved suite");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut base = FaultTestConfig::for_test("real-cluster", "fast-csi");
+        base.cluster.artifacts_dir = dir.path().to_path_buf();
+        let expanded = build_fault_suite_plan_expansion(suite, base, "suite-expfail-1".to_string())
+            .expect("plan");
+        let suite_root = std::path::PathBuf::from(&expanded.plan.artifact_root);
+        fs::create_dir_all(&suite_root).expect("suite root");
+        fs::write(
+            suite_root.join("suite-plan.json"),
+            expanded.plan.to_json().expect("plan json"),
+        )
+        .expect("write plan");
+
+        let planned = &expanded.plan.attempts[0];
+        let planned_run_id = planned.run_id.as_deref().expect("planned run id");
+        let valid_summary_json = write_expected_failure_attempt_fixture(&suite_root, planned);
+
+        let suite_summary = FaultSuiteRunSummary {
+            api_version: FAULT_SUITE_RUN_API_VERSION.to_string(),
+            kind: FAULT_SUITE_RUN_KIND.to_string(),
+            suite: expanded.plan.suite.clone(),
+            run_id: expanded.plan.run_id.clone(),
+            status: SuiteRunStatus::Succeeded,
+            started_at_ms: 10,
+            ended_at_ms: Some(100),
+            elapsed_seconds: Some(1),
+            failures: Vec::new(),
+            stop_reason: None,
+            stop_on_first_failure: true,
+            continue_on_severities: Vec::new(),
+            max_duration_seconds: None,
+            max_client_disruptions: None,
+            total_client_disruptions: 1,
+            attempts: vec![FaultSuiteRunAttempt {
+                index: planned.index,
+                run_id: planned_run_id.to_string(),
+                scenario: planned.scenario.clone(),
+                repetition: 1,
+                status: SuiteAttemptStatus::ExpectedFailure,
+                started_at_ms: 10,
+                ended_at_ms: Some(100),
+                artifacts_dir: planned.artifacts.attempt_dir.clone(),
+                expected_failure: planned.expected_failure.clone(),
+                expected_failure_matched: Some(true),
+                failure_summary: None,
+                seed: Some(42),
+                client_disruptions: Some(1),
+                recommitted: None,
+                committed: None,
+                severity: None,
+                classification: Some("data_corruption".to_string()),
+                phase: None,
+                s3_model_classification: Some("data_corruption".to_string()),
+                run_failure_reason: None,
+                responsibility_domain: None,
+                evidence_classifications: None,
+                error: None,
+            }],
+        };
+        fs::write(
+            suite_root.join("suite-summary.json"),
+            serde_json::to_string_pretty(&suite_summary).expect("summary json"),
+        )
+        .expect("write summary");
+
+        let options = CertVerdictOptions::for_fault();
+        let valid = export_fault_cert_verdict(&suite_root, None, &options).expect("valid verdict");
+        assert_eq!(
+            valid.status,
+            CertVerdictStatus::Pass,
+            "{:?}",
+            valid.failures
+        );
+        assert_eq!(valid.summary.passed, 1);
+
+        // Tamper: delete fault-evidence.json -> must FAIL (cannot shortcut on failure-summary.json alone).
+        let case_dir = Path::new(&planned.artifacts.case_dir);
+        fs::remove_file(case_dir.join("fault-evidence.json")).expect("remove fault evidence");
+        let missing_evidence =
+            export_fault_cert_verdict(&suite_root, None, &options).expect("missing evidence");
+        assert_eq!(missing_evidence.status, CertVerdictStatus::Fail);
+        assert_eq!(missing_evidence.summary.failed, 1);
+
+        // Restore artifacts, then tamper failure-summary.json classification to mismatch planned contract -> FAIL.
+        let mut wrong_class = valid_summary_json;
+        write_expected_failure_attempt_fixture(&suite_root, planned);
+        wrong_class["classification"] = serde_json::json!("committed_object_unavailable");
+        wrong_class["s3_model_classification"] = serde_json::json!("committed_object_unavailable");
+        wrong_class["severity"] = serde_json::json!("fail_availability");
+        wrong_class["evidence_classifications"] =
+            serde_json::json!(["committed_object_unavailable"]);
+        fs::write(
+            case_dir.join("failure-summary.json"),
+            serde_json::to_string_pretty(&wrong_class).expect("wrong class json"),
+        )
+        .expect("write wrong classification");
+        let mismatched =
+            export_fault_cert_verdict(&suite_root, None, &options).expect("mismatched verdict");
+        assert_eq!(mismatched.status, CertVerdictStatus::Fail);
+    }
+
+    #[test]
+    fn fault_cert_verdict_suite_no_signal_fails_closed_and_filters_scenario_failures() {
+        let suite = serde_yaml_ng::from_str::<FaultSuite>(
+            r#"
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: FaultSuite
+metadata:
+  name: multi-scenario-suite
+scenarios:
+  - name: io-eio
+  - name: network-delay
+"#,
+        )
+        .expect("suite yaml")
+        .resolve()
+        .expect("resolved suite");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut base = FaultTestConfig::for_test("real-cluster", "fast-csi");
+        base.cluster.artifacts_dir = dir.path().to_path_buf();
+        let expanded = build_fault_suite_plan_expansion(suite, base, "suite-multi-1".to_string())
+            .expect("plan");
+        let suite_root = std::path::PathBuf::from(&expanded.plan.artifact_root);
+        fs::create_dir_all(&suite_root).expect("suite root");
+        fs::write(
+            suite_root.join("suite-plan.json"),
+            expanded.plan.to_json().expect("plan json"),
+        )
+        .expect("write plan");
+
+        let io_planned = &expanded.plan.attempts[0];
+        let net_planned = &expanded.plan.attempts[1];
+        let io_run_id = io_planned.run_id.as_deref().expect("io run id");
+        let net_run_id = net_planned.run_id.as_deref().expect("net run id");
+        write_bound_success_attempt(io_planned);
+        fs::create_dir_all(&net_planned.artifacts.case_dir).expect("net case dir");
+
+        let options = CertVerdictOptions::for_fault();
+
+        // 1. `--scenario io-eio` passes when `network-delay` is the only failing scenario in `summary.failures`.
+        let partial_fail_summary = FaultSuiteRunSummary {
+            api_version: FAULT_SUITE_RUN_API_VERSION.to_string(),
+            kind: FAULT_SUITE_RUN_KIND.to_string(),
+            suite: expanded.plan.suite.clone(),
+            run_id: expanded.plan.run_id.clone(),
+            status: SuiteRunStatus::Failed,
+            started_at_ms: 1000,
+            ended_at_ms: Some(3000),
+            elapsed_seconds: Some(2),
+            failures: vec![FaultSuiteRunFailure {
+                index: 1,
+                kind: FaultSuiteRunFailureKind::AttemptFailure,
+                reason: "network-delay failed".to_string(),
+                stopped_suite: true,
+                attempt_index: Some(net_planned.index),
+                scenario: Some("network-delay".to_string()),
+                repetition: Some(1),
+                severity: None,
+                classification: Some("data_corruption".to_string()),
+                phase: None,
+                s3_model_classification: None,
+                run_failure_reason: None,
+                responsibility_domain: None,
+                primary_evidence_artifacts: None,
+                evidence_classifications: None,
+                attempt_artifacts_dir: Some(net_planned.artifacts.attempt_dir.clone()),
+                failure_summary: None,
+            }],
+            stop_reason: None,
+            stop_on_first_failure: false,
+            continue_on_severities: Vec::new(),
+            max_duration_seconds: None,
+            max_client_disruptions: None,
+            total_client_disruptions: 0,
+            attempts: vec![
+                FaultSuiteRunAttempt {
+                    index: io_planned.index,
+                    run_id: io_run_id.to_string(),
+                    scenario: "io-eio".to_string(),
+                    repetition: 1,
+                    status: SuiteAttemptStatus::Succeeded,
+                    started_at_ms: 1000,
+                    ended_at_ms: Some(2000),
+                    artifacts_dir: io_planned.artifacts.attempt_dir.clone(),
+                    expected_failure: None,
+                    expected_failure_matched: None,
+                    failure_summary: None,
+                    seed: Some(42),
+                    client_disruptions: Some(0),
+                    recommitted: Some(0),
+                    committed: Some(2),
+                    severity: None,
+                    classification: None,
+                    phase: None,
+                    s3_model_classification: None,
+                    run_failure_reason: None,
+                    responsibility_domain: None,
+                    evidence_classifications: None,
+                    error: None,
+                },
+                FaultSuiteRunAttempt {
+                    index: net_planned.index,
+                    run_id: net_run_id.to_string(),
+                    scenario: "network-delay".to_string(),
+                    repetition: 1,
+                    status: SuiteAttemptStatus::Failed,
+                    started_at_ms: 2000,
+                    ended_at_ms: Some(3000),
+                    artifacts_dir: net_planned.artifacts.attempt_dir.clone(),
+                    expected_failure: None,
+                    expected_failure_matched: None,
+                    failure_summary: None,
+                    seed: Some(43),
+                    client_disruptions: Some(0),
+                    recommitted: None,
+                    committed: None,
+                    severity: None,
+                    classification: Some("data_corruption".to_string()),
+                    phase: None,
+                    s3_model_classification: None,
+                    run_failure_reason: None,
+                    responsibility_domain: None,
+                    evidence_classifications: None,
+                    error: Some("hash mismatch".to_string()),
+                },
+            ],
+        };
+        fs::write(
+            suite_root.join("suite-summary.json"),
+            serde_json::to_string_pretty(&partial_fail_summary).expect("summary json"),
+        )
+        .expect("write summary");
+
+        let full_verdict = export_fault_cert_verdict(&suite_root, None, &options).expect("full");
+        assert_eq!(full_verdict.status, CertVerdictStatus::Fail);
+
+        let filtered_pass =
+            export_fault_cert_verdict(&suite_root, Some("io-eio"), &options).expect("filtered");
+        assert_eq!(
+            filtered_pass.status,
+            CertVerdictStatus::Pass,
+            "{:?}",
+            filtered_pass.failures
+        );
+        assert_eq!(filtered_pass.summary.total_checks, 1);
+        assert_eq!(filtered_pass.summary.passed, 1);
+        assert_eq!(filtered_pass.summary.failed, 0);
+
+        let filtered_fail = export_fault_cert_verdict(&suite_root, Some("network-delay"), &options)
+            .expect("filtered fail");
+        assert_eq!(filtered_fail.status, CertVerdictStatus::Fail);
+
+        // 2. `no_signal` with missing failure-summary.json -> FAIL (never INCONCLUSIVE).
+        let mut missing_no_signal = partial_fail_summary.clone();
+        missing_no_signal.attempts[1].classification = Some("no_signal".to_string());
+        missing_no_signal.attempts[1].error = None;
+        missing_no_signal.failures[0].classification = Some("no_signal".to_string());
+        fs::write(
+            suite_root.join("suite-summary.json"),
+            serde_json::to_string_pretty(&missing_no_signal).expect("missing no_signal json"),
+        )
+        .expect("write missing no_signal");
+        let missing_verdict = export_fault_cert_verdict(&suite_root, None, &options)
+            .expect("missing no_signal verdict");
+        assert_eq!(missing_verdict.status, CertVerdictStatus::Fail);
+        assert!(
+            missing_verdict
+                .failures
+                .iter()
+                .any(|reason| reason.contains("claimed no_signal")),
+            "{:?}",
+            missing_verdict.failures
+        );
+
+        // 3. `no_signal` with escaping `artifacts_dir` -> FAIL (never INCONCLUSIVE).
+        let mut escaping_no_signal = missing_no_signal.clone();
+        escaping_no_signal.attempts[1].artifacts_dir = "../outside".to_string();
+        fs::write(
+            suite_root.join("suite-summary.json"),
+            serde_json::to_string_pretty(&escaping_no_signal).expect("escaping no_signal json"),
+        )
+        .expect("write escaping no_signal");
+        let escaping_verdict = export_fault_cert_verdict(&suite_root, None, &options)
+            .expect("escaping no_signal verdict");
+        assert_eq!(escaping_verdict.status, CertVerdictStatus::Fail);
+
+        // 4. `SuiteRunStatus::Failed` with one verified `no_signal` AND one real failure -> FAIL.
+        let io_no_signal = FailureSummary::new(
+            "io-eio",
+            "crash-recovery-boundary",
+            "no_signal",
+            "no mutation observed",
+        )
+        .expect("io no_signal")
+        .with_run_id(io_run_id);
+        fs::write(
+            Path::new(&io_planned.artifacts.case_dir).join("failure-summary.json"),
+            serde_json::to_string_pretty(&io_no_signal).expect("io no_signal json"),
+        )
+        .expect("write io no_signal");
+        let mut mixed_failure = partial_fail_summary.clone();
+        mixed_failure.attempts[0].status = SuiteAttemptStatus::Failed;
+        mixed_failure.attempts[0].classification = Some("no_signal".to_string());
+        fs::write(
+            suite_root.join("suite-summary.json"),
+            serde_json::to_string_pretty(&mixed_failure).expect("mixed failure json"),
+        )
+        .expect("write mixed failure");
+        let mixed_verdict =
+            export_fault_cert_verdict(&suite_root, None, &options).expect("mixed verdict");
+        assert_eq!(mixed_verdict.status, CertVerdictStatus::Fail);
+
+        // 5. `SuiteRunStatus::Failed` with a still-running attempt -> FAIL (not downgraded to INCONCLUSIVE).
+        let mut failed_with_running = partial_fail_summary;
+        failed_with_running.failures.clear();
+        failed_with_running.attempts[1].status = SuiteAttemptStatus::Running;
+        failed_with_running.attempts[1].classification = None;
+        failed_with_running.attempts[1].error = None;
+        fs::write(
+            suite_root.join("suite-summary.json"),
+            serde_json::to_string_pretty(&failed_with_running).expect("failed running json"),
+        )
+        .expect("write failed running");
+        let failed_running_verdict =
+            export_fault_cert_verdict(&suite_root, None, &options).expect("failed running verdict");
+        assert_eq!(failed_running_verdict.status, CertVerdictStatus::Fail);
     }
 }

@@ -627,13 +627,18 @@ fn canonical_table_contract(
             let Some(FaultInjectionParameters::DmDust {
                 bad_blocks,
                 block_size_bytes,
-                clear_on_write: _,
+                clear_on_write,
                 fail_read_on_bad_block,
             }) = fault_parameters
             else {
                 bail!("dm-dust requires typed DmDust fault parameters");
             };
-            validate_dm_dust_params(bad_blocks, *block_size_bytes, *fail_read_on_bad_block)?;
+            validate_dm_dust_params(
+                bad_blocks,
+                *block_size_bytes,
+                *clear_on_write,
+                *fail_read_on_bad_block,
+            )?;
             validate_dm_dust_geometry(bad_blocks, *block_size_bytes, &recovery)?;
             let expected = dust_table(&recovery, *block_size_bytes);
             if let Some(configured) = configured_fault_table {
@@ -1278,6 +1283,12 @@ impl DmDustCommandPlan {
         else {
             bail!("dm-dust proof is missing typed DmDust parameters");
         };
+        validate_dm_dust_params(
+            bad_blocks,
+            *block_size_bytes,
+            *clear_on_write,
+            *fail_read_on_bad_block,
+        )?;
         validate_safe_mapper_name(&proof.target.mapper_name)?;
         let mut sorted_blocks = bad_blocks.clone();
         sorted_blocks.sort_unstable();
@@ -2162,6 +2173,22 @@ pub(crate) mod tests {
                 "--table",
                 "0 1024 linear /dev/loop0 0",
             ]
+        );
+
+        // Unsupported clearOnWrite=false must fail closed (Linux dm-dust always clears on write).
+        let persistent_unsupported = FaultInjectionParameters::DmDust {
+            bad_blocks: vec![4],
+            block_size_bytes: 4096,
+            clear_on_write: false,
+            fail_read_on_bad_block: true,
+        };
+        assert!(
+            HostStorageMutationProof::prove_device_mapper_with_parameters(
+                dust_intent.clone(),
+                observation(),
+                persistent_unsupported,
+            )
+            .is_err()
         );
 
         // Out-of-bounds bad block for 1024 sectors (128 4K blocks) must fail closed.

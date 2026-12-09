@@ -680,7 +680,9 @@ impl ProtocolS3Client {
             .map_err(|_| local_s3_error("ResponseBodyError"))?;
         if !status.is_success() {
             let code = extract_xml_tag(&response_body, "Code")
-                .unwrap_or_else(|| fallback_s3_error_code(status.as_u16()).to_string());
+                .map(|raw| raw.trim().to_string())
+                .filter(|raw| !raw.is_empty())
+                .unwrap_or_else(|| MISSING_S3_ERROR_CODE.to_string());
             return Err(ProtocolS3Error {
                 code,
                 status: Some(status.as_u16()),
@@ -1441,11 +1443,14 @@ where
     let code = error
         .as_service_error()
         .and_then(ProvideErrorMetadata::code)
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
         .unwrap_or(match error {
             SdkError::TimeoutError(_) => "Timeout",
             SdkError::DispatchFailure(_) => "DispatchFailure",
             SdkError::ResponseError(_) => "ResponseError",
             SdkError::ConstructionFailure(_) => "ConstructionFailure",
+            SdkError::ServiceError(_) => MISSING_S3_ERROR_CODE,
             _ => "S3RequestFailed",
         })
         .to_string();
@@ -1487,17 +1492,7 @@ struct RawS3Response {
     etag: Option<String>,
 }
 
-fn fallback_s3_error_code(status: u16) -> &'static str {
-    match status {
-        400 => "BadRequest",
-        403 => "AccessDenied",
-        404 => "NotFound",
-        412 => "PreconditionFailed",
-        500 => "InternalError",
-        501 => "NotImplemented",
-        _ => "S3RequestFailed",
-    }
-}
+const MISSING_S3_ERROR_CODE: &str = "MissingS3ErrorCode";
 
 fn local_s3_error(code: &str) -> ProtocolS3Error {
     ProtocolS3Error {
@@ -1845,5 +1840,119 @@ mod tests {
 
         let head = capture.await.expect("capture").to_ascii_lowercase();
         assert!(head.contains("if-none-match: *"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn raw_s3_error_preserves_missing_code_instead_of_synthesizing_from_status() {
+        // 1. Empty-body HTTP 501 must NOT synthesize `NotImplemented`.
+        let listener_501 = TcpListener::bind("127.0.0.1:0").await.expect("bind 501");
+        let endpoint_501 = format!("http://{}", listener_501.local_addr().expect("addr 501"));
+        let response_501 =
+            b"HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+                .to_vec();
+        let capture_501 = tokio::spawn(capture_one_request_with_response(
+            listener_501,
+            response_501,
+        ));
+        let credential =
+            ActorCredential::generated("actor", "missing-code-user", "resource-1").expect("cred");
+        let client_501 = ProtocolS3Client::for_actor(&endpoint_501, "us-east-1", &credential)
+            .await
+            .expect("client 501");
+
+        let error_501 = client_501
+            .delete_bucket_subresource("bucket", UnsupportedBucketSubresource::Notification)
+            .await
+            .expect_err("empty 501 must return error");
+        assert_eq!(error_501.status, Some(501));
+        assert_eq!(error_501.code, super::MISSING_S3_ERROR_CODE);
+        assert_ne!(error_501.code, "NotImplemented");
+        let _ = capture_501.await.expect("capture 501");
+
+        // 2. Non-XML proxy HTML HTTP 400 and blank XML <Code></Code> HTTP 412 must also
+        // preserve the missing-code marker instead of synthesizing S3 error codes.
+        let listener_400 = TcpListener::bind("127.0.0.1:0").await.expect("bind 400");
+        let endpoint_400 = format!("http://{}", listener_400.local_addr().expect("addr 400"));
+        let html = "<html><body>400 Bad Request</body></html>";
+        let response_400 = format!(
+            "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{html}",
+            html.len()
+        )
+        .into_bytes();
+        let capture_400 = tokio::spawn(capture_one_request_with_response(
+            listener_400,
+            response_400,
+        ));
+        let client_400 = ProtocolS3Client::for_actor(&endpoint_400, "us-east-1", &credential)
+            .await
+            .expect("client 400");
+        let error_400 = client_400
+            .upload_part_with_explicit_checksum("bucket", "k", "u1", 1, b"abc", None)
+            .await
+            .expect_err("non-xml 400 must return error");
+        assert_eq!(error_400.status, Some(400));
+        assert_eq!(error_400.code, super::MISSING_S3_ERROR_CODE);
+        assert_ne!(error_400.code, "BadRequest");
+        let _ = capture_400.await.expect("capture 400");
+
+        let listener_412 = TcpListener::bind("127.0.0.1:0").await.expect("bind 412");
+        let endpoint_412 = format!("http://{}", listener_412.local_addr().expect("addr 412"));
+        let blank_xml = "<Error><Code>   </Code><Message>blank</Message></Error>";
+        let response_412 = format!(
+            "HTTP/1.1 412 Precondition Failed\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{blank_xml}",
+            blank_xml.len()
+        )
+        .into_bytes();
+        let capture_412 = tokio::spawn(capture_one_request_with_response(
+            listener_412,
+            response_412,
+        ));
+        let client_412 = ProtocolS3Client::for_actor(&endpoint_412, "us-east-1", &credential)
+            .await
+            .expect("client 412");
+        let error_412 = client_412
+            .put_object_conditional(
+                "bucket",
+                "k",
+                b"abc",
+                &ProtocolWritePrecondition::IfNoneMatchAny,
+            )
+            .await
+            .expect_err("blank-code 412 must return error");
+        assert_eq!(error_412.status, Some(412));
+        assert_eq!(error_412.code, super::MISSING_S3_ERROR_CODE);
+        assert_ne!(error_412.code, "PreconditionFailed");
+        let _ = capture_412.await.expect("capture 412");
+
+        // 3. Raw signed client with blank XML <Code>   </Code> HTTP 501 must also preserve
+        // `MissingS3ErrorCode` instead of whitespace or synthesized `NotImplemented`.
+        let listener_blank_501 = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind blank 501");
+        let endpoint_blank_501 = format!(
+            "http://{}",
+            listener_blank_501.local_addr().expect("addr blank 501")
+        );
+        let response_blank_501 = format!(
+            "HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{blank_xml}",
+            blank_xml.len()
+        )
+        .into_bytes();
+        let capture_blank_501 = tokio::spawn(capture_one_request_with_response(
+            listener_blank_501,
+            response_blank_501,
+        ));
+        let client_blank_501 =
+            ProtocolS3Client::for_actor(&endpoint_blank_501, "us-east-1", &credential)
+                .await
+                .expect("client blank 501");
+        let error_blank_501 = client_blank_501
+            .delete_bucket_subresource("bucket", UnsupportedBucketSubresource::Notification)
+            .await
+            .expect_err("blank-code 501 must return error");
+        assert_eq!(error_blank_501.status, Some(501));
+        assert_eq!(error_blank_501.code, super::MISSING_S3_ERROR_CODE);
+        assert_ne!(error_blank_501.code, "NotImplemented");
+        let _ = capture_blank_501.await.expect("capture blank 501");
     }
 }

@@ -16,7 +16,7 @@ use crate::{
     fault::{
         backends::{
             chaos_mesh::{self, ChaosGuard},
-            host::{self, DmFlakeyGuard, DmStatusSnapshot},
+            host::{self, DmFlakeyGuard, DmStatusSnapshot, LazyFsGuard},
             lifecycle,
         },
         config::FaultTestConfig,
@@ -141,6 +141,13 @@ pub(in crate::fault) fn cleanup_fault_backends(
     plan: &FaultPlan,
 ) -> Result<()> {
     cleanup_fault_backend(config, plan.fault().backend(), plan.fault().kind())?;
+    for fault in plan
+        .faults()
+        .iter()
+        .filter(|fault| fault.backend() == FaultBackend::LazyFs)
+    {
+        host::cleanup_lazyfs_host(config, fault)?;
+    }
     Ok(())
 }
 
@@ -279,6 +286,10 @@ struct DmFlakeyFaultHandle {
     guard: Box<DmFlakeyGuard>,
 }
 
+struct LazyFsFaultHandle {
+    guard: Box<LazyFsGuard>,
+}
+
 pub(in crate::fault) struct PreparedHostFault {
     guard: Box<DmFlakeyGuard>,
 }
@@ -341,11 +352,16 @@ fn apply_fault_backend(request: &FaultApplyRequest<'_>) -> Result<AppliedFault> 
     match request.injection.backend() {
         FaultBackend::DeviceMapper => apply_host_fault_backend(request),
         FaultBackend::LazyFs => {
-            let _plan =
-                host::validate_lazyfs_config(request.config, request.injection, request.run_id)?;
-            bail!(
-                "lazyfs live host execution requires the dedicated host LazyFS supervisor; use fault-suite-plan to export the validated LazyFS plan"
-            )
+            let guard = host::LazyFsGuard::apply(
+                request.config,
+                request.collector,
+                request.scenario,
+                request.injection,
+                request.run_id,
+            )?;
+            Ok(Box::new(LazyFsFaultHandle {
+                guard: Box::new(guard),
+            }))
         }
         FaultBackend::ChaosMeshIoChaos
         | FaultBackend::ChaosMeshPodChaos
@@ -641,6 +657,39 @@ impl FaultLifecyclePort for DmFlakeyFaultHandle {
 
     fn recovery_dm_snapshot(&self) -> Option<DmStatusSnapshot> {
         self.guard.recovery_snapshot().cloned()
+    }
+}
+
+impl FaultLifecyclePort for LazyFsFaultHandle {
+    fn wait_active(&self, _timeout: Duration) -> Result<()> {
+        self.guard.ensure_active("wait-active")?;
+        Ok(())
+    }
+
+    fn ensure_active(&self, stage: &str) -> Result<()> {
+        self.guard.ensure_active(stage)?;
+        Ok(())
+    }
+
+    fn delete(&mut self, timeout: Duration) -> Result<()> {
+        self.guard.cleanup_with_timeout(timeout)
+    }
+
+    fn snapshot(&self, stage: &str) -> Result<FaultStatusSnapshot> {
+        let status = match stage {
+            "active" | "after-workload" => self.guard.ensure_active(stage)?,
+            _ => self.guard.snapshot(stage)?,
+        };
+        Ok(FaultStatusSnapshot {
+            stage: stage.to_string(),
+            resource_kind: Some("lazyfs".to_string()),
+            resource_name: Some(self.guard.mount_path().to_string()),
+            chaos_status: Some(status),
+            dm_status: None,
+            quorum_dm_status: None,
+            pod_kill_status: None,
+            lifecycle_status: None,
+        })
     }
 }
 
