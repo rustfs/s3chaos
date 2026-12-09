@@ -3221,17 +3221,48 @@ scenarios:
             pass.evidence_refs
         );
 
-        // Removing lazyfs-post-cleanup.json must fail closed as FAIL.
         let catalog = crate::fault::scenarios::scenario_spec(
             crate::fault::scenarios::LAZYFS_POWERLOSS_SCENARIO,
         )
         .expect("lazyfs spec");
-        fs::remove_file(
-            dir.path()
-                .join(catalog.case_name)
-                .join("lazyfs-post-cleanup.json"),
+        let case_dir = dir.path().join(catalog.case_name);
+
+        // Tampering fault-evidence.json `chaos_status` must fail closed as FAIL.
+        let evidence_path = case_dir.join("fault-evidence.json");
+        let evidence_backup = fs::read_to_string(&evidence_path).expect("read fault-evidence");
+        let mut tampered_evidence: serde_json::Value =
+            serde_json::from_str(&evidence_backup).expect("parse fault-evidence");
+        tampered_evidence["workload_snapshots"][0]["chaos_status"]["crashTriggered"] =
+            serde_json::json!(false);
+        fs::write(
+            &evidence_path,
+            serde_json::to_string_pretty(&tampered_evidence).expect("serialize fault-evidence"),
         )
-        .expect("remove cleanup artifact");
+        .expect("write tampered fault-evidence");
+        let tampered_evidence_verdict = export_fault_cert_verdict(dir.path(), None, &options)
+            .expect("tampered chaos_status cert verdict");
+        assert_eq!(tampered_evidence_verdict.status, CertVerdictStatus::Fail);
+        fs::write(&evidence_path, &evidence_backup).expect("restore fault-evidence");
+
+        // Tampering lazyfs-plan.json `mountCommand` must fail closed as FAIL.
+        let plan_path = case_dir.join("lazyfs-plan.json");
+        let plan_backup = fs::read_to_string(&plan_path).expect("read lazyfs-plan");
+        let mut tampered_plan: serde_json::Value =
+            serde_json::from_str(&plan_backup).expect("parse lazyfs-plan");
+        tampered_plan["mountCommand"] = serde_json::json!(["/bin/true"]);
+        fs::write(
+            &plan_path,
+            serde_json::to_string_pretty(&tampered_plan).expect("serialize lazyfs-plan"),
+        )
+        .expect("write tampered lazyfs-plan");
+        let tampered_plan_verdict = export_fault_cert_verdict(dir.path(), None, &options)
+            .expect("tampered plan cert verdict");
+        assert_eq!(tampered_plan_verdict.status, CertVerdictStatus::Fail);
+        fs::write(&plan_path, &plan_backup).expect("restore lazyfs-plan");
+
+        // Removing lazyfs-post-cleanup.json must fail closed as FAIL.
+        fs::remove_file(case_dir.join("lazyfs-post-cleanup.json"))
+            .expect("remove cleanup artifact");
         let fail = export_fault_cert_verdict(dir.path(), None, &options)
             .expect("lazyfs tampered cert verdict");
         assert_eq!(fail.status, CertVerdictStatus::Fail);

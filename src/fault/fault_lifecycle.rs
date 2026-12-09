@@ -38,6 +38,15 @@ pub(super) trait FaultLifecyclePort: Send {
         self.snapshot(stage).map(|snapshot| vec![snapshot])
     }
 
+    /// Optional cancellation-aware async wait executed before capturing the
+    /// `"after-workload"` snapshot (for example, waiting for a delayed LazyFS
+    /// crash trigger without blocking a Tokio worker thread).
+    fn wait_after_workload_trigger(
+        &self,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>>> {
+        None
+    }
+
     /// Harness-time slot the runner fills when the first fault-phase S3
     /// request starts; a backend whose disruption must land under load waits
     /// on it before acting.

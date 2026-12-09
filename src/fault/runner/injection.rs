@@ -770,6 +770,18 @@ impl FaultRun<'_> {
             "capturing fault status snapshots after workload",
             None,
         )?;
+        if let Some(wait_future) = fault.wait_after_workload_trigger()
+            && let Err(error) = self.deadline.run(wait_future).await
+        {
+            self.record_failure(
+                "fault-snapshot-after-workload",
+                "environment_or_fault_backend",
+                &error,
+                None,
+                Some((fault, "after-workload-trigger-wait-failed")),
+            )?;
+            return Err(error);
+        }
         let workload_snapshots = match fault.snapshots("after-workload") {
             Ok(snapshots) => snapshots,
             Err(error) => {

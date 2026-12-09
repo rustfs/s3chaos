@@ -1459,11 +1459,78 @@ pub struct LazyFsTargetBinding {
     pub node: String,
     pub pod: String,
     pub pod_uid: String,
+    #[serde(default = "default_rustfs_container_name")]
+    pub container_name: String,
     pub volume_name: String,
     pub persistent_volume_claim: String,
     pub persistent_volume: String,
     pub container_mount_path: String,
     pub host_mount_path: String,
+}
+
+fn default_rustfs_container_name() -> String {
+    "rustfs".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LazyFsContainerMountProof {
+    pub pod: String,
+    pub original_pod_uid: String,
+    pub rebound_pod_uid: String,
+    pub container_name: String,
+    pub container_mount_path: String,
+    pub fstype: String,
+    pub mount_source: String,
+    pub verified_at_ms: u64,
+}
+
+/// Parses Linux `/proc/self/mountinfo` and returns the `(fstype, mount_source)` of the
+/// topmost mount entry whose mount point matches `mount_path`.
+pub fn parse_mountinfo_for_path(mountinfo: &str, mount_path: &str) -> Option<(String, String)> {
+    let target = mount_path.trim_end_matches('/');
+    let target = if target.is_empty() { "/" } else { target };
+    let mut matched = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let left_fields: Vec<&str> = left.split_whitespace().collect();
+        let right_fields: Vec<&str> = right.split_whitespace().collect();
+        if left_fields.len() < 5 || right_fields.len() < 2 {
+            continue;
+        }
+        let mount_point = unescape_mountinfo_field(left_fields[4]);
+        let normalized = mount_point.trim_end_matches('/');
+        let normalized = if normalized.is_empty() {
+            "/"
+        } else {
+            normalized
+        };
+        if normalized == target {
+            matched = Some((
+                unescape_mountinfo_field(right_fields[0]),
+                unescape_mountinfo_field(right_fields[1]),
+            ));
+        }
+    }
+    matched
+}
+
+fn unescape_mountinfo_field(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// Returns true only when the container mount entry genuinely traverses LazyFS FUSE.
+pub fn is_lazyfs_fuse_mount(fstype: &str, mount_source: &str) -> bool {
+    let fs_lower = fstype.trim().to_ascii_lowercase();
+    let src_lower = mount_source.trim().to_ascii_lowercase();
+    fs_lower == "fuse.lazyfs"
+        || fs_lower.starts_with("fuse.lazyfs")
+        || (fs_lower == "fuse" && src_lower.contains("lazyfs"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1495,6 +1562,7 @@ pub struct LazyFsActiveArtifact {
     pub triggered_at_ms: Option<u64>,
     pub trigger_delay_elapsed_ms: Option<u64>,
     pub target_binding: LazyFsTargetBinding,
+    pub container_mount_proof: LazyFsContainerMountProof,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1513,7 +1581,11 @@ pub struct LazyFsPostCleanupArtifact {
     pub trigger_cancelled: bool,
     pub unmounted: bool,
     pub artifacts_removed: bool,
+    #[serde(default)]
+    pub pod_restored_after_unmount: bool,
     pub target_binding: LazyFsTargetBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_mount_proof: Option<LazyFsContainerMountProof>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2456,5 +2528,23 @@ pub(crate) mod tests {
         };
         assert!(LazyFsCommandPlan::build(&traversal, &params, "run-123").is_err());
         assert!(LazyFsCommandPlan::build(&target, &params, "../escape").is_err());
+    }
+
+    #[test]
+    fn mountinfo_parser_selects_topmost_mount_and_verifies_lazyfs_fuse() {
+        let mountinfo = "\
+101 88 259:1 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p1 rw
+202 101 259:2 /mnt /data/rustfs0 rw,relatime - xfs /dev/nvme1n1 rw
+303 202 0:58 / /data/rustfs0 rw,relatime - fuse.lazyfs lazyfs rw,user_id=0,group_id=0,allow_other
+";
+        let parsed = super::parse_mountinfo_for_path(mountinfo, "/data/rustfs0")
+            .expect("topmost /data/rustfs0 mount");
+        assert_eq!(parsed, ("fuse.lazyfs".to_string(), "lazyfs".to_string()));
+        assert!(super::is_lazyfs_fuse_mount(&parsed.0, &parsed.1));
+        assert!(super::is_lazyfs_fuse_mount("fuse", "lazyfs"));
+        assert!(!super::is_lazyfs_fuse_mount("ext4", "/dev/nvme1n1"));
+        assert!(!super::is_lazyfs_fuse_mount("xfs", "/dev/nvme1n1"));
+        assert!(!super::is_lazyfs_fuse_mount("fuse.sshfs", "user@host:/tmp"));
+        assert!(super::parse_mountinfo_for_path(mountinfo, "/data/missing").is_none());
     }
 }

@@ -671,6 +671,12 @@ impl FaultLifecyclePort for LazyFsFaultHandle {
         Ok(())
     }
 
+    fn wait_after_workload_trigger(
+        &self,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>>> {
+        Some(Box::pin(self.guard.wait_for_trigger_async()))
+    }
+
     fn delete(&mut self, timeout: Duration) -> Result<()> {
         self.guard.cleanup_with_timeout(timeout)
     }
