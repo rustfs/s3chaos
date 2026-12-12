@@ -1052,6 +1052,9 @@ fn export_fault_single_run_verdict(
         "failure-summary.json",
         "workload-summary.json",
         "target-proof.json",
+        "lazyfs-plan.json",
+        "lazyfs-active.json",
+        "lazyfs-post-cleanup.json",
     ] {
         let candidate_path = case_dir.join(artifact);
         if candidate_path.is_file() {
@@ -1143,15 +1146,20 @@ fn export_fault_single_run_verdict(
                         Value::String(summary.classification.clone()),
                     );
                 }
-                let is_no_signal = failure_summary.as_ref().is_some_and(|summary| {
-                    summary.classification == "no_signal"
-                        && summary.scenario == scenario
-                        && summary
-                            .run_id
-                            .as_deref()
-                            .is_none_or(|id| id == run_spec.metadata.run_id)
-                });
-                if is_no_signal {
+                let claimed_no_signal = failure_summary
+                    .as_ref()
+                    .is_some_and(|summary| summary.classification == "no_signal");
+                let no_signal_validation = if claimed_no_signal {
+                    Some(validate_no_signal_failure_summary(
+                        &case_dir,
+                        &scenario,
+                        &run_spec.metadata.run_id,
+                        &case_name,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(Ok(_)) = no_signal_validation {
                     Ok(CertVerdict {
                         schema_version: CERT_VERDICT_SCHEMA_VERSION,
                         gate_id,
@@ -1172,19 +1180,25 @@ fn export_fault_single_run_verdict(
                         evidence_refs: evidence_refs.into_iter().collect(),
                     })
                 } else {
-                    let reason = failure_summary
-                        .map(|summary| {
-                            format!(
-                                "fault scenario {scenario} failed ({}): {}",
-                                summary.classification, summary.message
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            format!(
-                                "fault scenario {scenario} failed at terminal stage {}",
-                                report.terminal_stage
-                            )
-                        });
+                    let reason = if let Some(Err(error)) = no_signal_validation {
+                        format!(
+                            "fault scenario {scenario} claimed no_signal but failure-summary.json verification failed: {error:#}"
+                        )
+                    } else {
+                        failure_summary
+                            .map(|summary| {
+                                format!(
+                                    "fault scenario {scenario} failed ({}): {}",
+                                    summary.classification, summary.message
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "fault scenario {scenario} failed at terminal stage {}",
+                                    report.terminal_stage
+                                )
+                            })
+                    };
                     Ok(CertVerdict {
                         schema_version: CERT_VERDICT_SCHEMA_VERSION,
                         gate_id,
@@ -1342,6 +1356,62 @@ fn validate_suite_expected_failure_attempt(
     Ok(refs)
 }
 
+fn validate_no_signal_failure_summary(
+    case_dir: &Path,
+    expected_scenario: &str,
+    expected_run_id: &str,
+    expected_case_name: &str,
+) -> Result<PathBuf> {
+    let canonical_case_dir = fs::canonicalize(case_dir).with_context(|| {
+        format!(
+            "canonicalize no_signal case directory {}",
+            case_dir.display()
+        )
+    })?;
+    let failure_path = fs::canonicalize(canonical_case_dir.join("failure-summary.json"))
+        .with_context(|| {
+            format!(
+                "missing or unreadable failure-summary.json under {}",
+                canonical_case_dir.display()
+            )
+        })?;
+    ensure!(
+        failure_path.parent() == Some(canonical_case_dir.as_path()),
+        "no_signal failure-summary.json {} escapes case directory {}",
+        failure_path.display(),
+        canonical_case_dir.display()
+    );
+    let summary = read_json::<FailureSummary>(&failure_path)?;
+    summary.validate_classification_projection()?;
+    ensure!(
+        summary.scenario == expected_scenario,
+        "failure-summary.json scenario {:?} does not match expected scenario {:?}",
+        summary.scenario,
+        expected_scenario
+    );
+    ensure!(
+        summary.classification == "no_signal",
+        "failure-summary.json classification {:?} does not match claimed no_signal",
+        summary.classification
+    );
+    ensure!(
+        summary.run_id.as_deref() == Some(expected_run_id),
+        "failure-summary.json run_id {:?} does not match expected runId {:?}",
+        summary.run_id,
+        expected_run_id
+    );
+    ensure!(
+        summary
+            .case_name
+            .as_deref()
+            .is_none_or(|case_name| case_name == expected_case_name),
+        "failure-summary.json case_name {:?} does not match expected case_name {:?}",
+        summary.case_name,
+        expected_case_name
+    );
+    Ok(failure_path)
+}
+
 fn validate_suite_no_signal_attempt(
     canonical_suite_root: &Path,
     recorded_plan_root: &str,
@@ -1369,47 +1439,12 @@ fn validate_suite_no_signal_attempt(
         case_dir.display(),
         attempt_root.display()
     );
-    let failure_path =
-        fs::canonicalize(case_dir.join("failure-summary.json")).with_context(|| {
-            format!(
-                "missing or unreadable failure-summary.json under {}",
-                case_dir.display()
-            )
-        })?;
-    ensure!(
-        failure_path.parent() == Some(case_dir.as_path()),
-        "no_signal failure-summary.json {} escapes case directory {}",
-        failure_path.display(),
-        case_dir.display()
-    );
-    let summary = read_json::<FailureSummary>(&failure_path)?;
-    summary.validate_classification_projection()?;
-    ensure!(
-        summary.scenario == planned.scenario,
-        "failure-summary.json scenario {:?} does not match planned scenario {:?}",
-        summary.scenario,
-        planned.scenario
-    );
-    ensure!(
-        summary.classification == "no_signal",
-        "failure-summary.json classification {:?} does not match claimed no_signal",
-        summary.classification
-    );
-    ensure!(
-        summary.run_id.as_deref() == Some(planned_run_id),
-        "failure-summary.json run_id {:?} does not match planned runId {:?}",
-        summary.run_id,
-        planned_run_id
-    );
-    ensure!(
-        summary
-            .case_name
-            .as_deref()
-            .is_none_or(|case_name| case_name == planned.case_name),
-        "failure-summary.json case_name {:?} does not match planned case_name {:?}",
-        summary.case_name,
-        planned.case_name
-    );
+    let failure_path = validate_no_signal_failure_summary(
+        &case_dir,
+        &planned.scenario,
+        planned_run_id,
+        &planned.case_name,
+    )?;
     let rel = failure_path
         .strip_prefix(canonical_suite_root)
         .context("failure-summary.json is outside suite artifact root")?;
@@ -1651,7 +1686,8 @@ mod tests {
     };
     use crate::fault::{
         artifact_validation::{
-            write_success_artifacts_for_test, write_success_artifacts_with_run_id_for_test,
+            write_lazyfs_success_artifacts_for_test, write_success_artifacts_for_test,
+            write_success_artifacts_with_run_id_for_test,
         },
         config::FaultTestConfig,
         events::{RunEvent, RunEventStatus},
@@ -3025,5 +3061,211 @@ scenarios:
         let failed_running_verdict =
             export_fault_cert_verdict(&suite_root, None, &options).expect("failed running verdict");
         assert_eq!(failed_running_verdict.status, CertVerdictStatus::Fail);
+    }
+
+    #[test]
+    fn fault_cert_verdict_single_run_no_signal_enforces_identity_and_projection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_success_artifacts_for_test(dir.path(), "io-eio");
+        let case_name = "fault_io_eio_preserves_committed_objects";
+        let case_dir = dir.path().join(case_name);
+        let run_spec: FaultRunSpec = serde_json::from_str(
+            &fs::read_to_string(case_dir.join("run-spec.json")).expect("run-spec"),
+        )
+        .expect("parse run-spec");
+        let run_id = run_spec.metadata.run_id.clone();
+
+        // Turn the run into an authenticated failed run at stage `fault-apply` (before workload).
+        let events = [
+            RunEvent {
+                at_ms: 1,
+                run_id: run_id.clone(),
+                scenario: "io-eio".to_string(),
+                stage: "run".to_string(),
+                status: RunEventStatus::Started,
+                message: "started".to_string(),
+                details: None,
+            },
+            RunEvent {
+                at_ms: 5,
+                run_id: run_id.clone(),
+                scenario: "io-eio".to_string(),
+                stage: "fault-apply".to_string(),
+                status: RunEventStatus::Failed,
+                message: "no signal".to_string(),
+                details: None,
+            },
+            RunEvent {
+                at_ms: 6,
+                run_id: run_id.clone(),
+                scenario: "io-eio".to_string(),
+                stage: "run".to_string(),
+                status: RunEventStatus::Failed,
+                message: "failed".to_string(),
+                details: None,
+            },
+        ];
+        fs::write(
+            case_dir.join("run-events.jsonl"),
+            events
+                .iter()
+                .map(|event| serde_json::to_string(event).expect("event"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write failed events");
+        for file in [
+            "checker-report.json",
+            "checker-pre-recommit-report.json",
+            "recommit-report.json",
+            "recovery-stability-report.json",
+            "recovery-health-report.json",
+            "post-recovery-write-report.json",
+            "post-recovery-write-history.jsonl",
+            "workload-summary.json",
+            "fault-evidence.json",
+        ] {
+            let _ = fs::remove_file(case_dir.join(file));
+        }
+
+        let options = CertVerdictOptions::for_fault();
+
+        // 1. Valid matching single-run `no_signal` -> INCONCLUSIVE.
+        let valid_no_signal =
+            FailureSummary::new("io-eio", "fault-apply", "no_signal", "fault did not inject")
+                .expect("no_signal")
+                .with_run_id(&run_id)
+                .with_case_name(case_name);
+        fs::write(
+            case_dir.join("failure-summary.json"),
+            serde_json::to_string_pretty(&valid_no_signal).expect("json"),
+        )
+        .expect("write valid no_signal");
+        let valid = export_fault_cert_verdict(dir.path(), None, &options).expect("valid no_signal");
+        assert_eq!(
+            valid.status,
+            CertVerdictStatus::Inconclusive,
+            "{:?}",
+            valid.failures
+        );
+
+        // 2. Missing `run_id` on single-run `no_signal` -> FAIL (fail-closed, aligned with suite).
+        let missing_run_id =
+            FailureSummary::new("io-eio", "fault-apply", "no_signal", "fault did not inject")
+                .expect("no_signal")
+                .with_case_name(case_name);
+        fs::write(
+            case_dir.join("failure-summary.json"),
+            serde_json::to_string_pretty(&missing_run_id).expect("json"),
+        )
+        .expect("write missing run_id");
+        let missing_verdict =
+            export_fault_cert_verdict(dir.path(), None, &options).expect("missing run_id");
+        assert_eq!(missing_verdict.status, CertVerdictStatus::Fail);
+
+        // 3. Mismatched `case_name` on single-run `no_signal` -> FAIL.
+        let mut wrong_case = valid_no_signal.clone();
+        wrong_case.case_name = Some("wrong_case_name".to_string());
+        fs::write(
+            case_dir.join("failure-summary.json"),
+            serde_json::to_string_pretty(&wrong_case).expect("json"),
+        )
+        .expect("write wrong case_name");
+        let wrong_case_verdict =
+            export_fault_cert_verdict(dir.path(), None, &options).expect("wrong case_name");
+        assert_eq!(wrong_case_verdict.status, CertVerdictStatus::Fail);
+
+        // 4. Invalid classification projection (`s3_model_classification` set on `no_signal`) -> FAIL.
+        let mut bad_projection = serde_json::to_value(&valid_no_signal).expect("json value");
+        bad_projection["s3_model_classification"] = serde_json::json!("no_signal");
+        fs::write(
+            case_dir.join("failure-summary.json"),
+            serde_json::to_string_pretty(&bad_projection).expect("bad projection json"),
+        )
+        .expect("write bad projection");
+        let bad_proj_verdict =
+            export_fault_cert_verdict(dir.path(), None, &options).expect("bad projection");
+        assert_eq!(bad_proj_verdict.status, CertVerdictStatus::Fail);
+    }
+
+    #[test]
+    fn fault_cert_verdict_single_run_validates_lazyfs_powerloss_artifacts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_lazyfs_success_artifacts_for_test(dir.path());
+        let options = CertVerdictOptions::for_fault();
+
+        let pass =
+            export_fault_cert_verdict(dir.path(), None, &options).expect("lazyfs cert verdict");
+        assert_eq!(pass.status, CertVerdictStatus::Pass, "{:?}", pass.failures);
+        assert_eq!(pass.summary.passed, 1);
+        assert_eq!(pass.summary.failed, 0);
+        assert!(
+            pass.evidence_refs
+                .iter()
+                .any(|entry| entry.ends_with("lazyfs-plan.json")),
+            "{:?}",
+            pass.evidence_refs
+        );
+        assert!(
+            pass.evidence_refs
+                .iter()
+                .any(|entry| entry.ends_with("lazyfs-active.json")),
+            "{:?}",
+            pass.evidence_refs
+        );
+        assert!(
+            pass.evidence_refs
+                .iter()
+                .any(|entry| entry.ends_with("lazyfs-post-cleanup.json")),
+            "{:?}",
+            pass.evidence_refs
+        );
+
+        let catalog = crate::fault::scenarios::scenario_spec(
+            crate::fault::scenarios::LAZYFS_POWERLOSS_SCENARIO,
+        )
+        .expect("lazyfs spec");
+        let case_dir = dir.path().join(catalog.case_name);
+
+        // Tampering fault-evidence.json `chaos_status` must fail closed as FAIL.
+        let evidence_path = case_dir.join("fault-evidence.json");
+        let evidence_backup = fs::read_to_string(&evidence_path).expect("read fault-evidence");
+        let mut tampered_evidence: serde_json::Value =
+            serde_json::from_str(&evidence_backup).expect("parse fault-evidence");
+        tampered_evidence["workload_snapshots"][0]["chaos_status"]["crashTriggered"] =
+            serde_json::json!(false);
+        fs::write(
+            &evidence_path,
+            serde_json::to_string_pretty(&tampered_evidence).expect("serialize fault-evidence"),
+        )
+        .expect("write tampered fault-evidence");
+        let tampered_evidence_verdict = export_fault_cert_verdict(dir.path(), None, &options)
+            .expect("tampered chaos_status cert verdict");
+        assert_eq!(tampered_evidence_verdict.status, CertVerdictStatus::Fail);
+        fs::write(&evidence_path, &evidence_backup).expect("restore fault-evidence");
+
+        // Tampering lazyfs-plan.json `mountCommand` must fail closed as FAIL.
+        let plan_path = case_dir.join("lazyfs-plan.json");
+        let plan_backup = fs::read_to_string(&plan_path).expect("read lazyfs-plan");
+        let mut tampered_plan: serde_json::Value =
+            serde_json::from_str(&plan_backup).expect("parse lazyfs-plan");
+        tampered_plan["mountCommand"] = serde_json::json!(["/bin/true"]);
+        fs::write(
+            &plan_path,
+            serde_json::to_string_pretty(&tampered_plan).expect("serialize lazyfs-plan"),
+        )
+        .expect("write tampered lazyfs-plan");
+        let tampered_plan_verdict = export_fault_cert_verdict(dir.path(), None, &options)
+            .expect("tampered plan cert verdict");
+        assert_eq!(tampered_plan_verdict.status, CertVerdictStatus::Fail);
+        fs::write(&plan_path, &plan_backup).expect("restore lazyfs-plan");
+
+        // Removing lazyfs-post-cleanup.json must fail closed as FAIL.
+        fs::remove_file(case_dir.join("lazyfs-post-cleanup.json"))
+            .expect("remove cleanup artifact");
+        let fail = export_fault_cert_verdict(dir.path(), None, &options)
+            .expect("lazyfs tampered cert verdict");
+        assert_eq!(fail.status, CertVerdictStatus::Fail);
+        assert_eq!(fail.summary.failed, 1);
     }
 }
