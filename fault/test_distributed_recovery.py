@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,3 +88,10 @@ class DistributedRecoveryTests(unittest.TestCase):
                    for n in range(1, 5)]
         with self.assertRaises(ValueError):
             runner.check_view({'deployment_id': 'id', 'members': members}, nodes, None, None)
+
+    def test_admin_deadline_interrupts_a_stalled_response(self):
+        with patch.object(runner, 'cluster_view', side_effect=lambda *_: time.sleep(5)):
+            start = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, 'membership'):
+                runner.wait_members('http://node1', [], None, None, 0.05)
+            self.assertLess(time.monotonic() - start, 2)

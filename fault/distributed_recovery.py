@@ -58,7 +58,7 @@ def cluster_view(endpoint):
     S3SigV4Auth(credentials, 's3', os.environ.get('AWS_DEFAULT_REGION') or 'us-east-1').add_auth(request)
     with requests.Session() as session:
         session.trust_env = False
-        with session.get(request.url, headers=dict(request.headers), timeout=(2, 6), allow_redirects=False) as response:
+        with session.get(request.url, headers=dict(request.headers), timeout=(3, 20), allow_redirects=False) as response:
             if response.status_code != 200:
                 raise RuntimeError(f'cluster information returned HTTP {response.status_code}')
             info = response.json()['info']
@@ -102,15 +102,30 @@ def check_view(view, endpoints, offline, baseline):
 
 def wait_members(endpoint, endpoints, offline, baseline, timeout):
     deadline = time.monotonic() + timeout
-    while True:
-        try:
-            view = cluster_view(endpoint)
-            return check_view(view, endpoints, offline, baseline)
-        except Exception as exc:
-            if time.monotonic() >= deadline:
-                reason = str(exc) if type(exc) in (ValueError, RuntimeError) else type(exc).__name__
-                raise RuntimeError(f'could not confirm cluster membership: {reason}') from None
-        time.sleep(0.5)
+    def expired(*_):
+        raise TimeoutError('cluster membership deadline elapsed')
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        while True:
+            # Bound credential lookup and a slowly streamed response, as well as the socket reads.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError('cluster membership deadline elapsed')
+            signal.setitimer(signal.ITIMER_REAL, remaining)
+            try:
+                view = cluster_view(endpoint)
+                return check_view(view, endpoints, offline, baseline)
+            except Exception as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    reason = str(exc) if type(exc) in (ValueError, RuntimeError) else type(exc).__name__
+                    raise RuntimeError(f'could not confirm cluster membership: {reason}') from None
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            time.sleep(min(0.5, remaining))
+    finally:
+        signal.signal(signal.SIGALRM, previous)
 
 
 class ObserveWindow:
