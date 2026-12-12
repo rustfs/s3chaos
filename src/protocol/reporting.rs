@@ -78,6 +78,86 @@ pub enum ProtocolAssertionClass {
     HarnessError,
 }
 
+impl ProtocolAssertionClass {
+    pub fn from_s3_error_code(error_code: &str) -> Self {
+        match error_code {
+            "AccessDenied" | "Forbidden" => Self::AccessDenied,
+            "PreconditionFailed" => Self::PreconditionFailed,
+            "InvalidRequest" | "InvalidArgument" => Self::InvalidRequest,
+            "BadDigest" | "InvalidDigest" => Self::BadDigest,
+            "NotImplemented" => Self::NotImplemented,
+            "NoSuchBucket" => Self::NoSuchBucket,
+            "NoSuchBucketPolicy" => Self::NoSuchBucketPolicy,
+            "NoSuchPublicAccessBlockConfiguration" => Self::NoSuchPublicAccessBlockConfiguration,
+            "NoSuchKey" | "NotFound" => Self::NoSuchKey,
+            "MalformedPolicy" => Self::MalformedPolicy,
+            "ExpiredToken" => Self::ExpiredToken,
+            "InvalidToken" | "InvalidClientTokenId" => Self::InvalidToken,
+            _ => Self::HarnessError,
+        }
+    }
+
+    /// Multi-Object `DeleteObjects` (`POST /?delete`) returns HTTP 200 with per-key
+    /// `<Error><Code>AccessDenied</Code>` entries in `<DeleteResult>`, or HTTP 403 when rejected
+    /// before per-key evaluation. STS `InvalidClientTokenId` uses 403 while S3 `InvalidToken` uses 400.
+    pub fn allows_http_status(
+        self,
+        operation: &str,
+        raw_error_code: Option<&str>,
+        status: Option<u16>,
+    ) -> bool {
+        match self {
+            Self::Ok => status.is_none_or(|code| (200..300).contains(&code)),
+            Self::AccessDenied if operation.starts_with("delete-objects") => {
+                matches!(status, Some(200 | 403))
+            }
+            Self::AccessDenied => status == Some(403),
+            Self::NoSuchBucket
+            | Self::NoSuchBucketPolicy
+            | Self::NoSuchKey
+            | Self::NoSuchPublicAccessBlockConfiguration => status == Some(404),
+            Self::InvalidRequest | Self::BadDigest | Self::MalformedPolicy | Self::ExpiredToken => {
+                status == Some(400)
+            }
+            Self::PreconditionFailed => status == Some(412),
+            Self::NotImplemented => status == Some(501),
+            Self::InvalidToken => match raw_error_code {
+                Some("InvalidClientTokenId") => status == Some(403),
+                Some(_) => status == Some(400),
+                None => matches!(status, Some(400 | 403)),
+            },
+            Self::HarnessError => false,
+        }
+    }
+
+    pub fn expected_http_status_description(
+        self,
+        operation: &str,
+        raw_error_code: Option<&str>,
+    ) -> &'static str {
+        match self {
+            Self::Ok => "2xx (or omitted on SDK success)",
+            Self::AccessDenied if operation.starts_with("delete-objects") => "200 or 403",
+            Self::AccessDenied => "403",
+            Self::NoSuchBucket
+            | Self::NoSuchBucketPolicy
+            | Self::NoSuchKey
+            | Self::NoSuchPublicAccessBlockConfiguration => "404",
+            Self::InvalidRequest | Self::BadDigest | Self::MalformedPolicy | Self::ExpiredToken => {
+                "400"
+            }
+            Self::PreconditionFailed => "412",
+            Self::NotImplemented => "501",
+            Self::InvalidToken => match raw_error_code {
+                Some("InvalidClientTokenId") => "403",
+                Some(_) => "400",
+                None => "400 or 403",
+            },
+            Self::HarnessError => "none (harness error)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProtocolAssertion {

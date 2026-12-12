@@ -17,6 +17,8 @@ use std::{collections::BTreeSet, fmt, sync::OnceLock};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::reporting::ProtocolAssertionClass;
+
 mod authorization_descriptors;
 mod bucket_config_descriptors;
 mod canned_policy_descriptors;
@@ -55,6 +57,14 @@ pub const STS_ASSUME_ROLE_BASIC: &str = "sts-assume-role-basic";
 pub const STS_EXPIRED_TOKEN_DENIED: &str = "sts-expired-token-denied";
 pub const STS_SESSION_POLICY_DENY_PUT: &str = "sts-session-policy-deny-put";
 pub const STS_SESSION_POLICY_NARROWS_ROLE: &str = "sts-session-policy-narrows-role";
+
+pub(crate) const UPLOAD_PART_MISSING_DECLARED_CHECKSUM: &str =
+    "upload-part-missing-declared-checksum";
+pub(crate) const UPLOAD_PART_MISMATCHED_CHECKSUM_ALGORITHM: &str =
+    "upload-part-mismatched-checksum-algorithm";
+pub(crate) const UPLOAD_PART_CORRUPTED_SHA256_CHECKSUM: &str =
+    "upload-part-corrupted-sha256-checksum";
+pub(crate) const MULTIPART_CHECKSUM_ERROR_CODES: &[&str] = &["InvalidRequest", "BadDigest"];
 
 pub const DEFAULT_PROTOCOL_VARIANT: &str = "default";
 
@@ -351,7 +361,7 @@ const MALFORMED_POLICY_VARIANTS: &[ProtocolVariant] = &[ProtocolVariant {
 const EXPIRED_TOKEN_VARIANTS: &[ProtocolVariant] = &[ProtocolVariant {
     id: ProtocolVariantId::new(DEFAULT_PROTOCOL_VARIANT),
     expected: ProtocolExpectedOutcome::S3Error {
-        http_status: 403,
+        http_status: 400,
         error_code: "ExpiredToken",
     },
 }];
@@ -874,6 +884,18 @@ fn validate_expected_outcome(case_id: ProtocolCaseId, variant: &ProtocolVariant)
                 !error_code.trim().is_empty(),
                 "S3 error code must not be empty"
             );
+            let class = ProtocolAssertionClass::from_s3_error_code(error_code);
+            ensure!(
+                class != ProtocolAssertionClass::HarnessError,
+                "protocol case {case_id} variant {} declares unmapped S3 error code {error_code}",
+                variant.id
+            );
+            ensure!(
+                class.allows_http_status("", Some(error_code), Some(http_status)),
+                "protocol case {case_id} variant {} declares HTTP status {http_status} for {error_code} (expected {})",
+                variant.id,
+                class.expected_http_status_description("", Some(error_code))
+            );
             Ok(())
         }
         ProtocolExpectedOutcome::Transport { outcome } => {
@@ -1328,5 +1350,54 @@ mod tests {
         );
         assert_eq!(case["executor"], "bucket-policy");
         assert_eq!(case["variants"][0]["id"], "default");
+    }
+
+    #[test]
+    fn s3_error_variant_requires_canonical_http_status_for_known_codes() {
+        let wrong_expired = super::ProtocolVariant {
+            id: super::ProtocolVariantId::new("default"),
+            expected: super::ProtocolExpectedOutcome::S3Error {
+                http_status: 403,
+                error_code: "ExpiredToken",
+            },
+        };
+        assert!(
+            super::validate_expected_outcome(super::ProtocolCaseId::new("case"), &wrong_expired)
+                .is_err()
+        );
+
+        let wrong_pab = super::ProtocolVariant {
+            id: super::ProtocolVariantId::new("default"),
+            expected: super::ProtocolExpectedOutcome::S3Error {
+                http_status: 500,
+                error_code: "NoSuchPublicAccessBlockConfiguration",
+            },
+        };
+        assert!(
+            super::validate_expected_outcome(super::ProtocolCaseId::new("case"), &wrong_pab)
+                .is_err()
+        );
+
+        let unmapped = super::ProtocolVariant {
+            id: super::ProtocolVariantId::new("default"),
+            expected: super::ProtocolExpectedOutcome::S3Error {
+                http_status: 400,
+                error_code: "UnmappedCustomError",
+            },
+        };
+        assert!(
+            super::validate_expected_outcome(super::ProtocolCaseId::new("case"), &unmapped)
+                .is_err()
+        );
+
+        let valid_expired = super::ProtocolVariant {
+            id: super::ProtocolVariantId::new("default"),
+            expected: super::ProtocolExpectedOutcome::S3Error {
+                http_status: 400,
+                error_code: "ExpiredToken",
+            },
+        };
+        super::validate_expected_outcome(super::ProtocolCaseId::new("case"), &valid_expired)
+            .expect("canonical 400 for ExpiredToken");
     }
 }
