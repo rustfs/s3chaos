@@ -1314,6 +1314,7 @@ struct LazyFsTriggerInner {
 
 struct LazyFsTriggerController {
     inner: Mutex<LazyFsTriggerInner>,
+    // Workload checks can subscribe after the trigger has reached its terminal phase.
     phase_tx: tokio::sync::watch::Sender<LazyFsTriggerPhase>,
     cancel_tx: tokio::sync::watch::Sender<bool>,
     condvar: Condvar,
@@ -1350,7 +1351,7 @@ impl LazyFsTriggerController {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(inner.phase, LazyFsTriggerPhase::Armed) {
             inner.phase = LazyFsTriggerPhase::Cancelled;
-            let _ = self.phase_tx.send(LazyFsTriggerPhase::Cancelled);
+            self.phase_tx.send_replace(LazyFsTriggerPhase::Cancelled);
         }
         let _ = self.cancel_tx.send(true);
         self.condvar.notify_all();
@@ -1364,7 +1365,7 @@ impl LazyFsTriggerController {
         inner.cleanup_started = true;
         if matches!(inner.phase, LazyFsTriggerPhase::Armed) {
             inner.phase = LazyFsTriggerPhase::Cancelled;
-            let _ = self.phase_tx.send(LazyFsTriggerPhase::Cancelled);
+            self.phase_tx.send_replace(LazyFsTriggerPhase::Cancelled);
         }
         // `Armed` and `Cancelled` both guarantee the trigger never entered `Firing`,
         // so aborting a Tokio trigger task immediately cannot strand an in-flight
@@ -1390,14 +1391,14 @@ impl LazyFsTriggerController {
         if inner.cleanup_started || !matches!(inner.phase, LazyFsTriggerPhase::Armed) {
             if matches!(inner.phase, LazyFsTriggerPhase::Armed) {
                 inner.phase = LazyFsTriggerPhase::Cancelled;
-                let _ = self.phase_tx.send(LazyFsTriggerPhase::Cancelled);
+                self.phase_tx.send_replace(LazyFsTriggerPhase::Cancelled);
             }
             inner.worker_exited = true;
             self.condvar.notify_all();
             return false;
         }
         inner.phase = LazyFsTriggerPhase::Firing;
-        let _ = self.phase_tx.send(LazyFsTriggerPhase::Firing);
+        self.phase_tx.send_replace(LazyFsTriggerPhase::Firing);
         true
     }
 
@@ -1408,7 +1409,7 @@ impl LazyFsTriggerController {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(inner.phase, LazyFsTriggerPhase::Armed) {
             inner.phase = LazyFsTriggerPhase::Cancelled;
-            let _ = self.phase_tx.send(LazyFsTriggerPhase::Cancelled);
+            self.phase_tx.send_replace(LazyFsTriggerPhase::Cancelled);
         }
         inner.worker_exited = true;
         self.condvar.notify_all();
@@ -1445,7 +1446,7 @@ impl LazyFsTriggerController {
         };
         inner.phase = next_phase.clone();
         inner.worker_exited = true;
-        let _ = self.phase_tx.send(next_phase);
+        self.phase_tx.send_replace(next_phase);
         self.condvar.notify_all();
     }
 
@@ -1835,7 +1836,9 @@ impl LazyFsGuard {
                             {
                                 if matches!(inner.phase, LazyFsTriggerPhase::Armed) {
                                     inner.phase = LazyFsTriggerPhase::Cancelled;
-                                    let _ = controller.phase_tx.send(LazyFsTriggerPhase::Cancelled);
+                                    controller
+                                        .phase_tx
+                                        .send_replace(LazyFsTriggerPhase::Cancelled);
                                 }
                                 inner.worker_exited = true;
                                 controller.condvar.notify_all();
@@ -6491,7 +6494,7 @@ mod tests {
         /// Default (`None`) returns `("fuse.lazyfs", "lazyfs")` when `fuse_mounted` is true
         /// and `("xfs", "/dev/nvme1n1")` when `fuse_mounted` is false.
         forced_container_mount: Option<(String, String)>,
-        trigger_delay: Option<std::time::Duration>,
+        trigger_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         unmount_delay: Option<std::time::Duration>,
         observed_cleanup_timeouts: Vec<std::time::Duration>,
         observed_helper_delete_timeouts: Vec<std::time::Duration>,
@@ -6610,7 +6613,7 @@ mod tests {
             args: &[String],
             timeout: std::time::Duration,
         ) -> Result<CommandOutput> {
-            let (trigger_delay, unmount_delay) = {
+            let (trigger_gate, unmount_delay) = {
                 let mut state = self.state.lock().expect("state");
                 state.commands.push(args.to_vec());
                 state.observed_cleanup_timeouts.push(timeout);
@@ -6633,8 +6636,8 @@ mod tests {
                             bail!("injected FIFO write failure");
                         }
                         anyhow::ensure!(state.fifo_exists, "FIFO missing on trigger");
-                        if let Some(delay) = state.trigger_delay {
-                            (Some(delay), None)
+                        if let Some(gate) = state.trigger_gate.take() {
+                            (Some(gate), None)
                         } else {
                             state.crash_triggered = true;
                             (None, None)
@@ -6667,8 +6670,9 @@ mod tests {
                     _ => (None, None),
                 }
             };
-            if let Some(delay) = trigger_delay {
-                std::thread::sleep(delay);
+            if let Some((entered, release)) = trigger_gate {
+                entered.send(())?;
+                release.recv_timeout(timeout)?;
                 self.state.lock().expect("state").crash_triggered = true;
             }
             if let Some(delay) = unmount_delay {
@@ -6747,8 +6751,9 @@ mod tests {
 
     #[tokio::test]
     async fn lazyfs_guard_rebinds_pod_verifies_container_mount_and_defers_trigger() {
+        use futures::FutureExt;
         use std::sync::{Arc, Mutex};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         // 1. Target RustFS Pod/PVC binding mismatch fails closed BEFORE creating any helper pod.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6892,11 +6897,17 @@ mod tests {
             serde_json::json!("pod-uid-lazyfs-1")
         );
 
-        // Await delayed crash trigger asynchronously (non-blocking).
+        // A workload may finish after the FIFO command, before any phase receiver subscribes.
+        let controller = Arc::clone(&guard.trigger_controller);
+        tokio::task::spawn_blocking(move || controller.wait_worker_exited(Duration::from_secs(10)))
+            .await
+            .expect("join worker-exit wait")
+            .expect("delayed trigger must finish");
         guard
             .wait_for_trigger_async()
-            .await
-            .expect("async delayed trigger wait");
+            .now_or_never()
+            .expect("late workload waiter must observe the completed trigger immediately")
+            .expect("delayed trigger succeeded");
         let after_workload = guard
             .ensure_active("after-workload")
             .expect("ensure active after async trigger wait");
@@ -6943,8 +6954,7 @@ mod tests {
             serde_json::json!(true)
         );
 
-        // 5. Async cancellation: dropping wait_for_trigger_async() before trigger_after_ms
-        //    returns immediately (< 50ms) and cancels `lazyfs::clear-cache` so it never fires!
+        // 5. Dropping a pending wait cancels the trigger before the executor can fire it.
         let (cancel_cfg, cancel_inj, cancel_scen, cancel_col, _) =
             test_lazyfs_fixture(dir.path(), "lazyfs-async-cancel", 5_000);
         let cancel_state = Arc::new(Mutex::new(MockLazyFsState::default()));
@@ -6959,29 +6969,28 @@ mod tests {
             }),
         )
         .expect("apply for async cancel test");
-        let cancel_started = Instant::now();
-        let wait_fut = cancel_guard.wait_for_trigger_async();
-        tokio::select! {
-            _ = wait_fut => panic!("5s trigger should not complete before 10ms cancellation"),
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        {
+            let mut wait = std::pin::pin!(cancel_guard.wait_for_trigger_async());
+            assert!(futures::poll!(&mut wait).is_pending());
         }
-        assert!(
-            cancel_started.elapsed() < Duration::from_millis(50),
-            "cancelling wait_for_trigger_async must return immediately (< 50ms), took {:?}",
-            cancel_started.elapsed()
+        assert_eq!(
+            cancel_guard.trigger_controller.current_phase(),
+            super::LazyFsTriggerPhase::Cancelled
         );
-        // Clean up IMMEDIATELY without an intervening `.await` on the single-threaded
-        // Tokio test runtime to prove cleanup cannot deadlock waiting for a cancelled task.
-        let immediate_cleanup_started = Instant::now();
+        let cancelled = cancel_guard
+            .wait_for_trigger_async()
+            .now_or_never()
+            .expect("late workload waiter must observe cancellation immediately")
+            .expect_err("cancelled trigger must report an error");
+        assert!(cancelled.to_string().contains("cancelled before firing"));
+        // Synchronous cleanup on this current-thread runtime must finish without polling the worker.
         cancel_guard
             .cleanup_with_timeout(Duration::from_secs(5))
             .expect("immediate cleanup after async cancel");
-        assert!(
-            immediate_cleanup_started.elapsed() < Duration::from_millis(200),
-            "cleanup after async cancel should not stall on current_thread runtime, took {:?}",
-            immediate_cleanup_started.elapsed()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel_guard
+            .trigger_controller
+            .wait_worker_exited(Duration::ZERO)
+            .expect("cancelled worker must be accounted for before cleanup returns");
         assert!(
             !cancel_state.lock().expect("state").crash_triggered,
             "dropping wait_for_trigger_async must cancel lazyfs::clear-cache"
@@ -7038,7 +7047,7 @@ mod tests {
 
     #[test]
     fn lazyfs_guard_cleanup_isolates_budgets_is_drop_idempotent_and_avoids_write_race() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::{Arc, Mutex, mpsc};
         use std::time::Duration;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7116,8 +7125,10 @@ mod tests {
         //    NOT overwrite `lazyfs-active.json` asynchronously after cleanup starts!
         let (race_cfg, race_inj, race_scen, race_col, _) =
             test_lazyfs_fixture(dir.path(), "lazyfs-budget-race", 100);
+        let (entered, trigger_entered) = mpsc::channel();
+        let (release_trigger, release) = mpsc::channel();
         let race_state = Arc::new(Mutex::new(MockLazyFsState {
-            trigger_delay: Some(Duration::from_millis(220)),
+            trigger_gate: Some((entered, release)),
             ..MockLazyFsState::default()
         }));
         let mut race_guard = super::LazyFsGuard::apply_with_executor(
@@ -7131,8 +7142,9 @@ mod tests {
             }),
         )
         .expect("apply for stuck trigger budget test");
-        // Wait until the trigger worker has entered the slow in-flight FIFO write.
-        std::thread::sleep(Duration::from_millis(130));
+        trigger_entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("trigger worker must enter the FIFO write before cleanup");
         let active_path = race_col
             .case_dir(race_scen.case_name)
             .join("lazyfs-active.json");
@@ -7164,8 +7176,12 @@ mod tests {
                 "helper delete must receive dedicated non-starvable reserve slice"
             );
         }
-        // Wait for the slow trigger thread to finish and prove it NEVER overwrote `lazyfs-active.json`!
-        std::thread::sleep(Duration::from_millis(250));
+        release_trigger.send(()).expect("release FIFO write");
+        race_guard
+            .trigger_controller
+            .wait_worker_exited(Duration::from_secs(10))
+            .expect("trigger worker must finish after the FIFO write");
+        assert!(race_state.lock().expect("state").crash_triggered);
         let active_after_slow_trigger =
             std::fs::read_to_string(&active_path).expect("read active after trigger exit");
         assert_eq!(
