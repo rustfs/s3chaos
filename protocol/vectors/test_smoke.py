@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from protocol.vectors.smoke import (
     VectorMismatch, check_listing, check_query, check_status, check_vectors, expect_error, failure,
-    run, run_bucket, run_index, vector,
+    listing_pages, run, run_bucket, run_index, vector,
 )
 
 
@@ -138,30 +138,56 @@ def add_bucket_operations(client):
 def client_with_vectors(rank_by_distance=True):
     client = add_bucket_operations(client_with_index())
     stored = {}
+    continuations = {}
 
     def put_vectors(indexName, vectors, **target):
+        if any(len(row["data"]["float32"]) != 2 for row in vectors):
+            raise ValidationException()
         stored.setdefault(indexName, {}).update((row["key"], row) for row in vectors)
         return ok()
 
-    def list_vectors(indexName, nextToken="0", **target):
-        rows = list(stored[indexName].values())
-        index = int(nextToken)
-        page = ok(vectors=rows[index:index + 1])
-        if index + 1 < len(rows):
-            page["nextToken"] = str(index + 1)
+    def get_vectors(indexName, keys, returnData=False, returnMetadata=False, **target):
+        rows = []
+        for key in keys:
+            if key in stored[indexName]:
+                record = stored[indexName][key]
+                row = {"key": key}
+                if returnData:
+                    row["data"] = record["data"]
+                if returnMetadata:
+                    row["metadata"] = record["metadata"]
+                rows.append(row)
+        return ok(vectors=rows)
+
+    def list_vectors(indexName, maxResults, nextToken=None, **target):
+        rows = list(stored[indexName].values()) if nextToken is None else continuations[indexName, nextToken]
+        page = ok(vectors=rows[:maxResults])
+        if len(rows) > maxResults:
+            token = f"page-{len(continuations)}"
+            continuations[indexName, token] = rows[maxResults:]
+            page["nextToken"] = token
         return page
 
     def delete_vectors(indexName, keys, **target):
         for key in keys:
-            del stored[indexName][key]
+            stored[indexName].pop(key, None)
         return ok()
+
+    def matches(condition, metadata):
+        field, operators = next(iter(condition.items()))
+        value = metadata.get(field)
+        if "$gte" in operators:
+            return value is not None and value >= operators["$gte"]
+        if "$eq" in operators:
+            return value == operators["$eq"]
+        return value not in operators["$nin"]
 
     def query_vectors(indexName, queryVector, topK, filter, returnDistance, returnMetadata, **target):
         metric = client.get_index(indexName=indexName, **target)["index"]["distanceMetric"]
         point = queryVector["float32"]
         neighbors = []
         for row in stored[indexName].values():
-            if row["metadata"]["group"] != filter["group"]["$eq"]:
+            if not all(matches(condition, row["metadata"]) for condition in filter.get("$and", [filter])):
                 continue
             values = row["data"]["float32"]
             if metric == "cosine":
@@ -178,8 +204,7 @@ def client_with_vectors(rank_by_distance=True):
         ])
 
     client.put_vectors.side_effect = put_vectors
-    client.get_vectors.side_effect = lambda indexName, keys, **target: ok(
-        vectors=[stored[indexName][key] for key in keys if key in stored[indexName]])
+    client.get_vectors.side_effect = get_vectors
     client.list_vectors.side_effect = list_vectors
     client.delete_vectors.side_effect = delete_vectors
     client.query_vectors.side_effect = query_vectors
@@ -298,14 +323,16 @@ class VectorSmokeTests(unittest.TestCase):
             ok(vectors=[far], nextToken="second"),
             ok(vectors=[near]),
         ]
-        check_listing(client, {}, {"near": near, "far": far})
-        self.assertEqual(client.list_vectors.call_args.kwargs["nextToken"], "second")
+        check_listing(listing_pages(client, {}), {"near": near, "far": far})
+        request = {"maxResults": 1, "returnData": True, "returnMetadata": True}
+        self.assertEqual([call.kwargs for call in client.list_vectors.call_args_list],
+                         [request, request | {"nextToken": "second"}])
 
     def test_list_rejects_repeated_token(self):
         client = Mock()
         client.list_vectors.return_value = ok(vectors=[], nextToken="same")
         with self.assertRaisesRegex(ValueError, "repeated"):
-            check_listing(client, {}, {})
+            check_listing(listing_pages(client, {}), {})
         self.assertEqual(client.list_vectors.call_count, 2)
 
     def test_query_checks_ranking_filter_metadata_and_distances(self):
@@ -366,15 +393,164 @@ class VectorSmokeTests(unittest.TestCase):
             self.assertEqual(result["checks"]["index_list_pages"], 1)
             queries = [call.kwargs for call in client.query_vectors.call_args_list
                        if call.kwargs["indexName"] == result["index"]]
-            self.assertEqual(queries, [{
-                "queryVector": {"float32": [1.0, 0.0]}, "topK": 2, "filter": {"group": {"$eq": group}},
+            base = {
+                "queryVector": {"float32": [1.0, 0.0]}, "topK": 2,
                 "returnDistance": True, "returnMetadata": True, "vectorBucketName": "test-bucket",
                 "indexName": result["index"],
-            } for group in ("sample", "old", "sample")])
+            }
+            self.assertEqual(queries, [
+                *(base | {"filter": {"group": {"$eq": group}}} for group in ("sample", "old", "sample")),
+                base | {"topK": 3, "filter": {"group": {"$nin": ["sample", "excluded"]}}},
+                base | {"queryVector": {"float32": [499.0, 1.0]},
+                        "filter": {"$and": [{"number": {"$gte": 498}}, {"even": {"$eq": True}}]}},
+            ])
             self.assertEqual(result["checks"]["old_group_query"], [])
             survivor, = result["checks"]["delete_query"]
             self.assertEqual(survivor["key"], "far")
             self.assertAlmostEqual(survivor["distance"], 0.29289322 if metric == "cosine" else 1.0)
+            self.assertEqual(result["checks"]["snapshot_list_pages"], 3)
+            self.assertEqual(result["checks"]["fresh_list_pages"], 3)
+            self.assertEqual(result["checks"]["snapshot_mutations"],
+                             {"updated_key": "near", "deleted_key": "other", "inserted_key": "inserted"})
+            fresh = result["checks"]["fresh_query"]
+            self.assertEqual([row["key"] for row in fresh], ["inserted", "near"])
+            self.assertAlmostEqual(fresh[1]["distance"], 1.0 if metric == "cosine" else math.sqrt(2))
+            checks = result["checks"]
+            self.assertEqual(checks["invalid_dimension_status"], 400)
+            self.assertEqual((checks["batch_put_count"], checks["batch_readback_count"], checks["batch_delete_count"]),
+                             (500, 500, 500))
+            self.assertEqual(checks["get_projections"], ["keys", "data", "metadata"])
+            self.assertEqual(checks["compound_query"][0]["key"], "bulk-498")
+            reads = [call.kwargs["keys"] for call in client.get_vectors.call_args_list
+                     if call.kwargs["indexName"] == result["index"] and len(call.kwargs["keys"]) == 100]
+            self.assertEqual([key for chunk in reads for key in chunk], [f"bulk-{i:03}" for i in range(500)])
+
+    def test_snapshot_and_fresh_listing_reject_mixed_versions(self):
+        for defect in ("updated_data", "updated_metadata", "missing_deleted", "added_insert", "stale_fresh"):
+            with self.subTest(defect=defect):
+                client = client_with_vectors()
+                original = client.list_vectors.side_effect
+                fresh = False
+
+                def list_mixed(**params):
+                    nonlocal fresh
+                    page = original(**params)
+                    if client.delete_vectors.call_count < 2:
+                        return page
+                    fresh |= "nextToken" not in params
+                    updated, inserted = client.put_vectors.call_args.kwargs["vectors"]
+                    deleted, = client.delete_vectors.call_args.kwargs["keys"]
+                    row, = page["vectors"]
+                    if not fresh and row["key"] == updated["key"] and defect in ("updated_data", "updated_metadata"):
+                        field = defect.removeprefix("updated_")
+                        page["vectors"] = [row | {field: updated[field]}]
+                    if not fresh and row["key"] == deleted and defect in ("missing_deleted", "added_insert"):
+                        page["vectors"] = [inserted] if defect == "added_insert" else []
+                    if fresh and row["key"] == inserted["key"] and defect == "stale_fresh":
+                        page["vectors"] = []
+                    return page
+
+                client.list_vectors.side_effect = list_mixed
+                report = run_index(client, "test-bucket", "cosine")
+                phase = "on a fresh snapshot" if defect == "stale_fresh" else "continuing the original snapshot"
+                self.assertEqual(report["failure"]["phase"], "ListVectors " + phase)
+                self.assertEqual(report["cleanup"], "passed")
+
+    def test_query_after_snapshot_writes_rejects_an_ignored_nin_filter(self):
+        client = client_with_vectors()
+        query = client.query_vectors.side_effect
+
+        def ignore_nin(**params):
+            if "$nin" in params["filter"]["group"]:
+                params["filter"] = {"group": {"$nin": []}}
+            return query(**params)
+
+        client.query_vectors.side_effect = ignore_nin
+        report = run_index(client, "test-bucket", "cosine")
+        self.assertEqual(report["failure"]["phase"], "QueryVectors after snapshot mutations")
+        self.assertEqual(report["cleanup"], "passed")
+
+    def test_invalid_dimension_must_reject_the_entire_batch(self):
+        for defect in ("accepted", "wrong_error", "replaced_existing", "inserted_prefix"):
+            with self.subTest(defect=defect):
+                client = client_with_vectors()
+                put = client.put_vectors.side_effect
+
+                def partial_write(**params):
+                    rows = params["vectors"]
+                    if rows[-1]["key"] != "wrong-dimension":
+                        return put(**params)
+                    if defect == "accepted":
+                        return ok()
+                    if defect == "wrong_error":
+                        raise AccessDeniedException()
+                    position = 0 if defect == "replaced_existing" else 1
+                    put(**(params | {"vectors": [rows[position]]}))
+                    raise ValidationException()
+
+                client.put_vectors.side_effect = partial_write
+                report = run_index(client, "test-bucket", "cosine")
+                phase = ("PutVectors mixed batch with invalid dimension" if defect in ("accepted", "wrong_error")
+                         else "GetVectors after rejected batch")
+                self.assertEqual(report["failure"]["phase"], phase)
+                self.assertEqual(report["cleanup"], "passed")
+
+    def test_projection_detects_exposed_or_omitted_fields(self):
+        for extra in (True, False):
+            with self.subTest(extra=extra):
+                client = client_with_vectors()
+                get = client.get_vectors.side_effect
+
+                def incorrect_projection(**params):
+                    if params.get("returnMetadata") and not params.get("returnData"):
+                        params["returnData"] = extra
+                        params["returnMetadata"] = extra
+                    return get(**params)
+
+                client.get_vectors.side_effect = incorrect_projection
+                report = run_index(client, "test-bucket", "cosine")
+                self.assertEqual(report["failure"]["phase"], "GetVectors field projections")
+                self.assertEqual(report["cleanup"], "passed")
+
+    def test_compound_filter_requires_both_predicates(self):
+        for position in (0, 1):
+            with self.subTest(position=position):
+                client = client_with_vectors()
+                query = client.query_vectors.side_effect
+
+                def drops_predicate(**params):
+                    if "$and" in params["filter"]:
+                        params["filter"] = params["filter"]["$and"][position]
+                    return query(**params)
+
+                client.query_vectors.side_effect = drops_predicate
+                report = run_index(client, "test-bucket", "euclidean")
+                self.assertEqual(report["failure"]["phase"], "QueryVectors compound metadata filter")
+                self.assertEqual(report["cleanup"], "passed")
+
+    def test_batch_delete_must_remove_every_key_and_accept_retries(self):
+        for defect in ("partial_delete", "reject_absent", "delete_unrelated"):
+            with self.subTest(defect=defect):
+                client = client_with_vectors()
+                delete = client.delete_vectors.side_effect
+
+                def bad_delete(**params):
+                    if len(params["keys"]) == 500 and defect == "partial_delete":
+                        params["keys"] = params["keys"][1:]
+                    if "absent" in params["keys"]:
+                        if defect == "reject_absent":
+                            raise NotFoundException()
+                        if defect == "delete_unrelated":
+                            params["keys"] = [*params["keys"], "inserted"]
+                    return delete(**params)
+
+                client.delete_vectors.side_effect = bad_delete
+                report = run_index(client, "test-bucket", "cosine")
+                phase = {"partial_delete": "ListVectors after maximum batch deletion",
+                         "reject_absent": "DeleteVectors repeated and missing keys",
+                         "delete_unrelated": "ListVectors after batch deletions"}[defect]
+                self.assertEqual(report["failure"]["phase"], phase)
+                self.assertEqual(report["cleanup"], "passed")
 
     def test_recovery_identifies_a_bucket_after_a_lost_create_reply(self):
         for owned in (True, False):
@@ -550,11 +726,14 @@ class VectorSmokeTests(unittest.TestCase):
 
     def test_stale_deleted_neighbor_fails_run_even_when_get_and_list_are_current(self):
         client = client_with_vectors()
-        cosine = query_result("cosine", ("near", 0), ("far", 0.29289322))
-        client.query_vectors.side_effect = [
-            cosine, query_result("cosine"), cosine,
-            query_result("euclidean", ("far", 1), ("near", 3)), query_result("euclidean"), query_result("euclidean", ("far", 1)),
-        ]
+        original = client.query_vectors.side_effect
+
+        def stale_answer(**params):
+            if client.query_vectors.call_count == 3:
+                return query_result("cosine", ("near", 0), ("far", 0.29289322))
+            return original(**params)
+
+        client.query_vectors.side_effect = stale_answer
         report = run(client, "test-bucket")
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["indexes"]["euclidean"]["status"], "passed")
