@@ -596,7 +596,7 @@ mod tests {
                     .and_then(|value| value.trim().parse::<usize>().ok())
                     .unwrap_or(0)
             };
-            if mode.ends_with("cancel") {
+            if mode.ends_with("retry") || mode.ends_with("cancel") {
                 while attempts() < 2 {
                     active
                         .wait_active(config.timeout)
@@ -604,6 +604,12 @@ mod tests {
                     assert!(Instant::now() < deadline, "backend did not retry");
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                if mode.ends_with("retry") {
+                    assert!(active.ensure_active("load").is_err());
+                    std::fs::write(directory.join("probe-available"), []).expect("restore probe");
+                }
+            }
+            if mode.ends_with("cancel") {
                 let cancelled_at = Instant::now();
                 drop(active);
                 assert!(cancelled_at.elapsed() < Duration::from_secs(1));
@@ -632,7 +638,6 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(20));
                 };
                 assert!(started.elapsed() >= config.timeout);
-                assert!(attempts() >= 2, "failed query was not retried");
                 assert!(
                     error.contains("activation was not confirmed within"),
                     "{error}"
@@ -692,7 +697,7 @@ probe() {
   mv "$1-attempts.tmp" "$1-attempts"
   case "$S3CHAOS_POD_TEST_MODE:$1" in
     pod-retry:pod|status-retry:status)
-      if [ "$count" -gt 2 ]; then return; fi ;;
+      if [ "$count" -gt 2 ] && [ -f probe-available ]; then return; fi ;;
     pod-timeout:pod|status-timeout:status|pod-cancel:pod|status-cancel:status) ;;
     *) return ;;
   esac

@@ -3313,7 +3313,25 @@ mod tests {
         context.exclusive_access.kubernetes_lease.expires_at_ms = observed_at_ms + 60_000;
         context.exclusive_access.host_flock.acquired_at_ms = observed_at_ms - 2;
         context.observed_at_ms = observed_at_ms;
+        context.volume.observed_at_ms = observed_at_ms;
         context
+    }
+
+    #[test]
+    fn new_lease_generation_refreshes_an_expired_volume_observation() {
+        let (_temporary, roots) = test_roots();
+        let mut context = context_for(&roots);
+        context.volume.observed_at_ms = context.observed_at_ms
+            - crate::fault::storage_recovery_runtime::STORAGE_RECOVERY_CONTEXT_MAX_AGE_MS
+            - 1;
+        let error = context.validate().expect_err("expired volume observation");
+        assert!(
+            error.to_string().contains("fresh volume identity"),
+            "{error:#}"
+        );
+        next_lease_generation(context)
+            .validate()
+            .expect("new lease with current volume observation");
     }
 
     fn renew_same_lease(mut context: OwnedStorageContext) -> OwnedStorageContext {
