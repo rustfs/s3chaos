@@ -46,6 +46,8 @@ where
     let started = Instant::now();
     match invoke().await {
         Err(error) if error.is_access_denied() => {
+            let raw_code = error.code.clone();
+            let status = error.status;
             record(
                 context,
                 assertion(
@@ -61,6 +63,12 @@ where
                     started.elapsed(),
                 ),
             );
+            ensure_expected_http_status(
+                operation,
+                ProtocolAssertionClass::AccessDenied,
+                Some(&raw_code),
+                status,
+            )?;
             Ok(())
         }
         Err(error) => {
@@ -200,6 +208,8 @@ where
     loop {
         match invoke().await {
             Err(error) if error.is_access_denied() => {
+                let raw_code = error.code.clone();
+                let status = error.status;
                 record_eventual(
                     context,
                     assertion(
@@ -215,6 +225,12 @@ where
                         started.elapsed(),
                     ),
                 );
+                ensure_expected_http_status(
+                    operation,
+                    ProtocolAssertionClass::AccessDenied,
+                    Some(&raw_code),
+                    status,
+                )?;
                 return Ok(());
             }
             Ok(_) if started.elapsed() < propagation_timeout() => {
@@ -278,6 +294,8 @@ where
     match invoke().await {
         Err(error) => {
             let actual = class_for_error(&error);
+            let raw_code = error.code.clone();
+            let status = error.status;
             record(
                 context,
                 assertion(
@@ -297,6 +315,7 @@ where
                 actual == expected,
                 "{operation}: received unexpected error class {actual:?}"
             );
+            ensure_expected_http_status(operation, expected, Some(&raw_code), status)?;
             Ok(())
         }
         Ok(()) => {
@@ -565,32 +584,33 @@ fn method_for_operation(operation: &str) -> &'static str {
     }
 }
 
+fn ensure_expected_http_status(
+    operation: &str,
+    expected: ProtocolAssertionClass,
+    raw_error_code: Option<&str>,
+    status: Option<u16>,
+) -> Result<()> {
+    ensure!(
+        expected.allows_http_status(operation, raw_error_code, status),
+        "{operation}: expected HTTP status {} for {expected:?}, received {}",
+        expected.expected_http_status_description(operation, raw_error_code),
+        status
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "none".to_string())
+    );
+    Ok(())
+}
+
 fn class_for_error(error: &ProtocolS3Error) -> ProtocolAssertionClass {
-    if error.is_access_denied() {
-        ProtocolAssertionClass::AccessDenied
-    } else {
-        match error.code.as_str() {
-            "PreconditionFailed" => ProtocolAssertionClass::PreconditionFailed,
-            "InvalidRequest" | "InvalidArgument" => ProtocolAssertionClass::InvalidRequest,
-            "BadDigest" | "InvalidDigest" => ProtocolAssertionClass::BadDigest,
-            "NotImplemented" => ProtocolAssertionClass::NotImplemented,
-            "NoSuchBucket" => ProtocolAssertionClass::NoSuchBucket,
-            "NoSuchBucketPolicy" => ProtocolAssertionClass::NoSuchBucketPolicy,
-            "NoSuchPublicAccessBlockConfiguration" => {
-                ProtocolAssertionClass::NoSuchPublicAccessBlockConfiguration
-            }
-            "NoSuchKey" | "NotFound" => ProtocolAssertionClass::NoSuchKey,
-            "MalformedPolicy" => ProtocolAssertionClass::MalformedPolicy,
-            "ExpiredToken" => ProtocolAssertionClass::ExpiredToken,
-            "InvalidToken" | "InvalidClientTokenId" => ProtocolAssertionClass::InvalidToken,
-            _ => ProtocolAssertionClass::HarnessError,
-        }
-    }
+    ProtocolAssertionClass::from_s3_error_code(&error.code)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{assertion, expect_access_denied, expect_eventual_ok, method_for_operation};
+    use super::{
+        assertion, expect_access_denied, expect_error_class, expect_eventual_ok,
+        method_for_operation,
+    };
     use crate::protocol::{
         authorization::{
             ProtocolActorSource, ProtocolAuthorizationDimensions, ProtocolGrantSource,
@@ -726,6 +746,118 @@ mod tests {
         assert_eq!(recorded.http_status, None);
         assert_eq!(recorded.exchange.status, None);
         assert_ne!(recorded.exchange, ProtocolExchangeSummary::default());
+    }
+
+    #[tokio::test]
+    async fn expect_error_class_rejects_mismatched_http_status_while_recording_exchange() {
+        let mut context = CaseContext::new("public-access-block-status", dimensions());
+        let err = expect_error_class(
+            &mut context,
+            "admin",
+            "get-public-access-block-after-delete",
+            "bucket",
+            ProtocolAssertionClass::NoSuchPublicAccessBlockConfiguration,
+            || async {
+                Err(ProtocolS3Error {
+                    code: "NoSuchPublicAccessBlockConfiguration".to_string(),
+                    status: Some(500),
+                    request_id: Some("req-500".to_string()),
+                })
+            },
+        )
+        .await
+        .expect_err("HTTP 500 must not satisfy a 404 S3 error expectation");
+
+        assert!(
+            err.to_string().contains(
+                "expected HTTP status 404 for NoSuchPublicAccessBlockConfiguration, received 500"
+            ),
+            "unexpected error message: {err}"
+        );
+        assert_eq!(context.assertions.len(), 1);
+        assert_eq!(context.assertions[0].http_status, Some(500));
+        assert_eq!(context.assertions[0].exchange.status, Some(500));
+
+        assert!(
+            expect_error_class(
+                &mut context,
+                "actor",
+                "get-object-invalid-token",
+                "bucket",
+                ProtocolAssertionClass::InvalidToken,
+                || async {
+                    Err(ProtocolS3Error {
+                        code: "InvalidToken".to_string(),
+                        status: Some(403),
+                        request_id: None,
+                    })
+                },
+            )
+            .await
+            .is_err(),
+            "S3 InvalidToken must require HTTP 400 rather than 403"
+        );
+    }
+
+    #[tokio::test]
+    async fn expect_access_denied_allows_200_only_for_batch_delete_objects_and_rejects_500() {
+        let mut context = CaseContext::new("access-denied-status", dimensions());
+        expect_access_denied::<(), _, _>(
+            &mut context,
+            "actor",
+            "delete-objects-with-readonly",
+            "bucket",
+            None,
+            || async {
+                Err(ProtocolS3Error {
+                    code: "AccessDenied".to_string(),
+                    status: Some(200),
+                    request_id: None,
+                })
+            },
+        )
+        .await
+        .expect("S3 DeleteObjects returns HTTP 200 with per-key AccessDenied XML entries");
+
+        assert!(
+            expect_access_denied::<(), _, _>(
+                &mut context,
+                "actor",
+                "get-object",
+                "bucket",
+                Some("key"),
+                || async {
+                    Err(ProtocolS3Error {
+                        code: "AccessDenied".to_string(),
+                        status: Some(200),
+                        request_id: None,
+                    })
+                },
+            )
+            .await
+            .is_err(),
+            "non-batch operations must require HTTP 403 for AccessDenied"
+        );
+
+        assert!(
+            expect_access_denied::<(), _, _>(
+                &mut context,
+                "actor",
+                "delete-objects-with-readonly",
+                "bucket",
+                None,
+                || async {
+                    Err(ProtocolS3Error {
+                        code: "AccessDenied".to_string(),
+                        status: Some(500),
+                        request_id: None,
+                    })
+                },
+            )
+            .await
+            .is_err(),
+            "HTTP 500 must never satisfy AccessDenied"
+        );
     }
 
     #[tokio::test]

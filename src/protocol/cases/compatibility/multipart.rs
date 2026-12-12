@@ -21,6 +21,10 @@ use crate::protocol::{
         CaseContext,
         authz::{expect_eventual_ok, expect_eventual_value, expect_s3_error},
     },
+    catalog::{
+        MULTIPART_CHECKSUM_ERROR_CODES, UPLOAD_PART_CORRUPTED_SHA256_CHECKSUM,
+        UPLOAD_PART_MISMATCHED_CHECKSUM_ALGORITHM, UPLOAD_PART_MISSING_DECLARED_CHECKSUM,
+    },
     fixture::{
         naming::ProtocolResourceNamer,
         registry::ResourceRegistry,
@@ -156,12 +160,12 @@ pub(super) async fn run_checksum_enforcement(
     expect_s3_error(
         context,
         "admin",
-        "upload-part-missing-declared-checksum",
+        UPLOAD_PART_MISSING_DECLARED_CHECKSUM,
         &bucket,
         Some(&key),
         400,
         ProtocolAssertionClass::InvalidRequest,
-        &["InvalidRequest", "BadDigest"],
+        MULTIPART_CHECKSUM_ERROR_CODES,
         || {
             s3.upload_part_with_explicit_checksum(
                 &bucket,
@@ -179,12 +183,12 @@ pub(super) async fn run_checksum_enforcement(
     expect_s3_error(
         context,
         "admin",
-        "upload-part-mismatched-checksum-algorithm",
+        UPLOAD_PART_MISMATCHED_CHECKSUM_ALGORITHM,
         &bucket,
         Some(&key),
         400,
         ProtocolAssertionClass::InvalidRequest,
-        &["InvalidRequest", "BadDigest"],
+        MULTIPART_CHECKSUM_ERROR_CODES,
         || {
             s3.upload_part_with_explicit_checksum(
                 &bucket,
@@ -202,12 +206,12 @@ pub(super) async fn run_checksum_enforcement(
     expect_s3_error(
         context,
         "admin",
-        "upload-part-corrupted-sha256-checksum",
+        UPLOAD_PART_CORRUPTED_SHA256_CHECKSUM,
         &bucket,
         Some(&key),
         400,
         ProtocolAssertionClass::BadDigest,
-        &["BadDigest", "InvalidRequest"],
+        MULTIPART_CHECKSUM_ERROR_CODES,
         || {
             s3.upload_part_with_explicit_checksum(
                 &bucket,
