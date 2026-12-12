@@ -38,6 +38,7 @@ pub const RESOURCE_REGISTRY_FILE: &str = "resource-registry.json";
 pub enum ResourceState {
     Planned,
     Creating,
+    NotCreated,
     Created,
     CleanupAttempted,
     Cleaned,
@@ -110,6 +111,8 @@ pub struct ResourceHandle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_scope: Option<ProtocolCleanupScope>,
     pub state: ResourceState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) bucket_creation_confirmed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,6 +219,21 @@ impl ResourceRegistry {
             .with_context(|| format!("read resource registry {}", path.display()))?;
         let mut registry: Self = serde_json::from_str(&raw)
             .with_context(|| format!("parse resource registry {}", path.display()))?;
+        // Older registries recorded rejected bucket creations as ordinary failed mutations.
+        for resource in &mut registry.resources {
+            if resource.kind == ResourceKind::Bucket && resource.state == ResourceState::Created {
+                resource.bucket_creation_confirmed = true;
+            }
+            if resource.kind == ResourceKind::Bucket
+                && resource.state == ResourceState::Failed
+                && resource
+                    .last_error
+                    .as_deref()
+                    .is_some_and(legacy_bucket_create_conflict)
+            {
+                resource.state = ResourceState::NotCreated;
+            }
+        }
         registry.path = path;
         Ok(registry)
     }
@@ -321,6 +339,7 @@ impl ResourceRegistry {
             ownership,
             cleanup_scope,
             state: ResourceState::Planned,
+            bucket_creation_confirmed: false,
             depends_on: plan.depends_on,
             bucket: plan.bucket,
             key_prefix: plan.key_prefix,
@@ -338,7 +357,10 @@ impl ResourceRegistry {
             !self.resources.iter().any(|resource| {
                 resource.kind == handle.kind
                     && resource.name == handle.name
-                    && resource.state != ResourceState::Cleaned
+                    && !matches!(
+                        resource.state,
+                        ResourceState::Cleaned | ResourceState::NotCreated
+                    )
             }),
             "active {:?} resource {} is already registered",
             handle.kind,
@@ -653,13 +675,21 @@ impl ResourceRegistry {
             .find(|resource| resource.id == resource_id)
             .with_context(|| format!("unknown resource handle {resource_id}"))?;
         ensure!(
-            valid_transition(resource.state, state),
+            valid_transition(resource.kind, resource.state, state),
             "invalid resource transition {:?} -> {:?} for {resource_id}",
             resource.state,
             state
         );
         let previous_state = resource.state;
         let previous_error = resource.last_error.clone();
+        let previous_bucket_creation_confirmed = resource.bucket_creation_confirmed;
+        if resource.kind == ResourceKind::Bucket {
+            if state == ResourceState::Creating {
+                resource.bucket_creation_confirmed = false;
+            } else if state == ResourceState::Created {
+                resource.bucket_creation_confirmed = true;
+            }
+        }
         resource.state = state;
         resource.last_error = last_error;
         if let Err(error) = self.persist() {
@@ -670,6 +700,7 @@ impl ResourceRegistry {
                 .expect("resource remains present after persist failure");
             resource.state = previous_state;
             resource.last_error = previous_error;
+            resource.bucket_creation_confirmed = previous_bucket_creation_confirmed;
             return Err(error);
         }
         Ok(())
@@ -908,7 +939,34 @@ fn validate_dynamic_resource(
     ))
 }
 
-fn valid_transition(from: ResourceState, to: ResourceState) -> bool {
+fn legacy_bucket_create_conflict(message: &str) -> bool {
+    let Some((action, detail)) = message.split_once(" failed: ") else {
+        return false;
+    };
+    if !matches!(
+        action,
+        "create bucket" | "create OIDC target bucket" | "create OIDC isolation bucket"
+    ) {
+        return false;
+    }
+    let code = detail
+        .strip_prefix("S3 request failed: code=")
+        .and_then(|rest| rest.split_once(" status=409 request_id="))
+        .or_else(|| {
+            detail
+                .strip_prefix("code=")
+                .and_then(|rest| rest.split_once(" status=Some(409) request_id="))
+        });
+    matches!(
+        code,
+        Some(("BucketAlreadyExists" | "BucketAlreadyOwnedByYou", _))
+    )
+}
+
+fn valid_transition(kind: ResourceKind, from: ResourceState, to: ResourceState) -> bool {
+    if to == ResourceState::NotCreated {
+        return kind == ResourceKind::Bucket && from == ResourceState::Creating;
+    }
     matches!(
         (from, to),
         (ResourceState::Planned, ResourceState::Creating)

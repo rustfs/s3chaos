@@ -17,7 +17,9 @@ use anyhow::{Result, ensure};
 use crate::protocol::{
     cases::{
         CaseContext,
-        authz::{expect_eventual_ok, expect_eventual_value, expect_s3_error},
+        authz::{
+            expect_eventual_ok, expect_eventual_value, expect_observed_s3_value, expect_s3_error,
+        },
     },
     fixture::{
         naming::ProtocolResourceNamer,
@@ -25,8 +27,8 @@ use crate::protocol::{
         resources::{create_s3_bucket, mark_object_prefix_created, plan_object_prefix},
     },
     ports::{
-        ProtocolBucketPort, ProtocolCompatibilityRegressionPort, ProtocolListingPort,
-        ProtocolObjectPort, UnsupportedBucketSubresource,
+        BucketSubresource, ProtocolBucketNotifications, ProtocolBucketPort,
+        ProtocolCompatibilityRegressionPort, ProtocolListingPort, ProtocolObjectPort,
     },
     reporting::ProtocolAssertionClass,
 };
@@ -98,10 +100,7 @@ pub(super) async fn run_list_create_delete(
     Ok(())
 }
 
-/// Regression guard for `rustfs/backlog#3473`:
-/// `DELETE` on unsupported bucket subresources (`accelerate`, `requestPayment`, `logging`,
-/// `notification`) must return `501 NotImplemented` rather than `204 No Content`, and must
-/// leave the bucket and its objects intact.
+/// Checks configuration-only DELETE extensions and unsupported operations from rustfs/backlog#3473.
 pub(super) async fn run_unsupported_subresource_delete(
     case_id: &str,
     namer: &ProtocolResourceNamer,
@@ -110,6 +109,8 @@ pub(super) async fn run_unsupported_subresource_delete(
     context: &mut CaseContext,
 ) -> Result<()> {
     let bucket = namer.bucket(case_id, 0)?;
+    let log_target = namer.bucket(case_id, 1)?;
+    let log_bucket_fixture = create_s3_bucket(case_id, &log_target, registry, s3).await?;
     let bucket_fixture = create_s3_bucket(case_id, &bucket, registry, s3).await?;
     let key = format!("cases/{case_id}/sentinel");
     let object_fixture = plan_object_prefix(case_id, &bucket, &bucket_fixture, registry)?;
@@ -126,11 +127,41 @@ pub(super) async fn run_unsupported_subresource_delete(
     .await?;
     mark_object_prefix_created(registry, &object_fixture)?;
 
+    let log_fixture = plan_object_prefix(case_id, &log_target, &log_bucket_fixture, registry)?;
+    let log_settings = (log_target, format!("cases/{case_id}/access/"));
+    let enable_logging = || s3.enable_bucket_logging(&bucket, &log_settings.0, &log_settings.1);
+    expect_observed_s3_value(
+        context,
+        "admin",
+        "put-bucket-logging",
+        &bucket,
+        200,
+        enable_logging,
+    )
+    .await?;
+    mark_object_prefix_created(registry, &log_fixture)?;
+    expect_observed_s3_value(
+        context,
+        "admin",
+        "put-bucket-event-bridge",
+        &bucket,
+        200,
+        || s3.enable_bucket_event_bridge(&bucket),
+    )
+    .await?;
+    check_bucket_configs(
+        context,
+        s3,
+        &bucket,
+        "before-delete",
+        Some(&log_settings),
+        true,
+    )
+    .await?;
+
     for subresource in [
-        UnsupportedBucketSubresource::Accelerate,
-        UnsupportedBucketSubresource::RequestPayment,
-        UnsupportedBucketSubresource::Logging,
-        UnsupportedBucketSubresource::Notification,
+        BucketSubresource::Accelerate,
+        BucketSubresource::RequestPayment,
     ] {
         let operation = format!("delete-bucket-subresource-{}", subresource.query_key());
         expect_s3_error(
@@ -145,7 +176,85 @@ pub(super) async fn run_unsupported_subresource_delete(
             || s3.delete_bucket_subresource(&bucket, subresource),
         )
         .await?;
+        check_bucket_configs(
+            context,
+            s3,
+            &bucket,
+            &format!("after-delete-{}", subresource.query_key()),
+            Some(&log_settings),
+            true,
+        )
+        .await?;
     }
+
+    for operation in ["logging", "logging-repeat"] {
+        delete_config(context, s3, &bucket, BucketSubresource::Logging, operation).await?;
+        check_bucket_configs(
+            context,
+            s3,
+            &bucket,
+            &format!("after-delete-{operation}"),
+            None,
+            true,
+        )
+        .await?;
+    }
+
+    expect_observed_s3_value(
+        context,
+        "admin",
+        "put-bucket-logging-again",
+        &bucket,
+        200,
+        enable_logging,
+    )
+    .await?;
+    check_bucket_configs(
+        context,
+        s3,
+        &bucket,
+        "before-delete-notification",
+        Some(&log_settings),
+        true,
+    )
+    .await?;
+    for operation in ["notification", "notification-repeat"] {
+        delete_config(
+            context,
+            s3,
+            &bucket,
+            BucketSubresource::Notification,
+            operation,
+        )
+        .await?;
+        check_bucket_configs(
+            context,
+            s3,
+            &bucket,
+            &format!("after-delete-{operation}"),
+            Some(&log_settings),
+            false,
+        )
+        .await?;
+    }
+
+    delete_config(
+        context,
+        s3,
+        &bucket,
+        BucketSubresource::Logging,
+        "logging-final",
+    )
+    .await?;
+    check_bucket_configs(
+        context,
+        s3,
+        &bucket,
+        "after-final-delete-logging",
+        None,
+        false,
+    )
+    .await?;
 
     expect_eventual_ok(
         context,
@@ -168,6 +277,65 @@ pub(super) async fn run_unsupported_subresource_delete(
     ensure!(
         sentinel == b"bucket-intact",
         "unsupported bucket subresource DELETE altered bucket contents"
+    );
+    Ok(())
+}
+
+async fn delete_config(
+    context: &mut CaseContext,
+    s3: &impl ProtocolCompatibilityRegressionPort,
+    bucket: &str,
+    subresource: BucketSubresource,
+    operation: &str,
+) -> Result<()> {
+    expect_observed_s3_value(
+        context,
+        "admin",
+        &format!("delete-bucket-subresource-{operation}"),
+        bucket,
+        204,
+        || s3.delete_bucket_subresource(bucket, subresource),
+    )
+    .await
+}
+
+async fn check_bucket_configs(
+    context: &mut CaseContext,
+    s3: &impl ProtocolCompatibilityRegressionPort,
+    bucket: &str,
+    stage: &str,
+    expected_logging: Option<&(String, String)>,
+    event_bridge: bool,
+) -> Result<()> {
+    let logging = expect_observed_s3_value(
+        context,
+        "admin",
+        &format!("get-bucket-logging-{stage}"),
+        bucket,
+        200,
+        || s3.get_bucket_logging(bucket),
+    )
+    .await?;
+    ensure!(
+        logging.as_ref() == expected_logging,
+        "{stage}: expected logging {expected_logging:?}, received {logging:?}"
+    );
+    let notifications = expect_observed_s3_value(
+        context,
+        "admin",
+        &format!("get-bucket-notifications-{stage}"),
+        bucket,
+        200,
+        || s3.get_bucket_notifications(bucket),
+    )
+    .await?;
+    let expected = ProtocolBucketNotifications {
+        event_bridge,
+        other_destinations: 0,
+    };
+    ensure!(
+        notifications == expected,
+        "{stage}: expected notifications {expected:?}, received {notifications:?}"
     );
     Ok(())
 }

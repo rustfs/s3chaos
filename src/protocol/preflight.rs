@@ -26,6 +26,7 @@ use crate::protocol::{
         cleanup::cleanup_registered_resources,
         naming::ProtocolResourceNamer,
         registry::{ResourceKind, ResourceRegistry, ResourceState},
+        resources::create_registered_s3_bucket,
     },
     ports::{
         ProtocolAdminCleanupPort, ProtocolAdminRuntimePorts, ProtocolAssumeRoleRequest,
@@ -467,9 +468,7 @@ async fn run_probe_resources(
         Vec::new(),
         "preflight",
     )?;
-    registry.transition(&bucket_handle.id, ResourceState::Creating, None)?;
-    s3.create_bucket(&bucket).await?;
-    registry.transition(&bucket_handle.id, ResourceState::Created, None)?;
+    create_registered_s3_bucket(registry, &bucket_handle, s3).await?;
 
     if capabilities.versioning {
         s3.put_bucket_versioning(&bucket, true).await?;
@@ -1220,11 +1219,15 @@ mod tests {
         }
 
         async fn create_bucket(&self, bucket: &str) -> std::result::Result<(), ProtocolS3Error> {
-            self.0
-                .lock()
-                .expect("state")
-                .buckets
-                .push(bucket.to_string());
+            let mut state = self.0.lock().expect("state");
+            if state.buckets.iter().any(|name| name == bucket) {
+                return Err(ProtocolS3Error {
+                    code: "BucketAlreadyOwnedByYou".into(),
+                    status: Some(409),
+                    request_id: None,
+                });
+            }
+            state.buckets.push(bucket.to_string());
             Ok(())
         }
 
@@ -1576,6 +1579,9 @@ mod tests {
 
     #[async_trait]
     impl ProtocolS3CleanupPort for FakeS3 {
+        async fn cleanup_head_bucket(&self, bucket: &str) -> Result<(), ProtocolS3Error> {
+            ProtocolBucketPort::head_bucket(self, bucket).await
+        }
         async fn cleanup_bucket_names(&self, prefix: &str) -> Result<Vec<String>, ProtocolS3Error> {
             FakeS3::list_buckets_with_prefix(self, prefix).await
         }
@@ -1744,6 +1750,48 @@ mod tests {
         assert!(state.iam_memberships.is_empty());
         assert_eq!(state.versioning_enable_count, 1);
         assert!(state.public_access_block.is_none());
+    }
+
+    #[tokio::test]
+    async fn preflight_bucket_conflict_preserves_existing_object_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            ResourceRegistry::create(dir.path(), "run", fingerprint()).expect("registry");
+        let namer = ProtocolResourceNamer::new("s3c", "s3chaos", "run").expect("namer");
+        let bucket = namer
+            .bucket("preflight-permission-probe", 0)
+            .expect("bucket");
+        let state = Arc::new(Mutex::new(State {
+            buckets: vec![bucket.clone()],
+            versions: vec![ProtocolObjectVersion {
+                key: "sentinel".into(),
+                version_id: "v1".into(),
+                delete_marker: false,
+            }],
+            ..State::default()
+        }));
+        let execution = run_mutating_permission_probe(
+            &namer,
+            &mut registry,
+            &FakeAdmin(state.clone()),
+            &FakeS3(state.clone()),
+            None,
+            ProtocolProbeCapabilities {
+                versioning: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            execution.summary.status,
+            ProtocolMutatingProbeStatus::Failed
+        );
+        assert!(execution.cleanup.succeeded && execution.cleanup.attempts.is_empty());
+        assert_eq!(registry.resources[0].owner_phase, "preflight");
+        assert_eq!(registry.resources[0].state, ResourceState::NotCreated);
+        let state = state.lock().expect("state");
+        assert_eq!(state.buckets, [bucket]);
+        assert_eq!(state.versions[0].key, "sentinel");
     }
 
     #[tokio::test]

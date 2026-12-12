@@ -81,14 +81,42 @@ pub(crate) async fn cleanup_registered_resources_with_external(
     let versioned_cleanup = registry.versioned_cleanup;
 
     for resource in resources {
+        let unconfirmed_bucket =
+            unconfirmed_bucket_for_cleanup(&resource, registry).map(str::to_owned);
+        let retained_error = unconfirmed_bucket.as_ref().and(resource.last_error.clone());
         let start_result = if resource.state == ResourceState::CleanupAttempted {
             Ok(())
         } else {
-            registry.transition(&resource.id, ResourceState::CleanupAttempted, None)
+            registry.transition(
+                &resource.id,
+                ResourceState::CleanupAttempted,
+                retained_error.clone(),
+            )
         };
-        let cleanup_result =
+        let cleanup_result = if let Some(bucket) = unconfirmed_bucket {
+            match s3.cleanup_head_bucket(&bucket).await {
+                Err(error) if error.is_head_bucket_not_found() => Ok(CleanupSuccess {
+                    retry_count: 0,
+                    retry_history: Vec::new(),
+                }),
+                result => {
+                    let observation = match result {
+                        Ok(()) => "bucket exists".to_string(),
+                        Err(error) => error.to_string(),
+                    };
+                    Err(CleanupFailure {
+                        retry_count: 0,
+                        retry_history: Vec::new(),
+                        error: CleanupError::Contract(format!(
+                            "bucket {bucket} has no confirmed ownership for cleanup; HEAD: {observation}"
+                        )),
+                    })
+                }
+            }
+        } else {
             cleanup_resource_with_retry(&resource, admin, s3, external_identity, versioned_cleanup)
-                .await;
+                .await
+        };
         let state = if cleanup_result.is_ok() {
             ResourceState::Cleaned
         } else {
@@ -99,7 +127,11 @@ pub(crate) async fn cleanup_registered_resources_with_external(
             .err()
             .map(|failure| failure.error.to_string());
         let finish_result = if start_result.is_ok() {
-            registry.transition(&resource.id, state, cleanup_error.clone())
+            registry.transition(
+                &resource.id,
+                state,
+                retained_error.or_else(|| cleanup_error.clone()),
+            )
         } else {
             Ok(())
         };
@@ -144,6 +176,30 @@ pub(crate) async fn cleanup_registered_resources_with_external(
         succeeded: leftovers.is_empty(),
         leftovers,
     }
+}
+
+fn unconfirmed_bucket_for_cleanup<'a>(
+    resource: &'a ResourceHandle,
+    registry: &'a ResourceRegistry,
+) -> Option<&'a str> {
+    if resource.kind == ResourceKind::Bucket {
+        return (!resource.bucket_creation_confirmed).then_some(resource.name.as_str());
+    }
+    let bucket = match resource.kind {
+        ResourceKind::BucketPolicy | ResourceKind::PublicAccessBlock => resource.name.as_str(),
+        ResourceKind::ObjectPrefix | ResourceKind::MultipartUpload => resource.bucket.as_deref()?,
+        _ => return None,
+    };
+    let mut matching = registry
+        .resources
+        .iter()
+        .rev()
+        .filter(|parent| parent.kind == ResourceKind::Bucket && parent.name == bucket);
+    let parent = matching
+        .clone()
+        .find(|parent| resource.depends_on.contains(&parent.id))
+        .or_else(|| matching.next())?;
+    (!parent.bucket_creation_confirmed || parent.state == ResourceState::Cleaned).then_some(bucket)
 }
 
 const CLEANUP_MUTATION_MAX_ATTEMPTS: usize =
@@ -739,10 +795,13 @@ mod tests {
     use super::{cleanup_registered_resources, cleanup_registered_resources_with_external};
     use crate::protocol::{
         credentials::{ExternalIdentityCredential, WebIdentityToken},
-        fixture::registry::{ResourceKind, ResourceRegistry, ResourceState},
+        fixture::{
+            registry::{RESOURCE_REGISTRY_FILE, ResourceKind, ResourceRegistry, ResourceState},
+            resources::create_s3_bucket,
+        },
         ports::{
             ExclusiveBucketOwnership, ProtocolAdminCleanupPort, ProtocolAdminError,
-            ProtocolExternalIdentityCoordinates, ProtocolExternalIdentityError,
+            ProtocolBucketPort, ProtocolExternalIdentityCoordinates, ProtocolExternalIdentityError,
             ProtocolExternalIdentityPort, ProtocolExternalIdentityProviderInfo,
             ProtocolObjectVersion, ProtocolS3CleanupPort, ProtocolS3Error,
         },
@@ -770,6 +829,9 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeS3 {
         calls: Arc<Mutex<Vec<String>>>,
+        bucket_create_error: Option<ProtocolS3Error>,
+        head_bucket_error: Option<ProtocolS3Error>,
+        buckets: Arc<Mutex<BTreeSet<String>>>,
         policy_failures: Arc<AtomicUsize>,
         policy_readback_error: Arc<Mutex<Option<ProtocolS3Error>>>,
         bucket_visibility: Arc<AtomicUsize>,
@@ -1034,7 +1096,48 @@ mod tests {
     }
 
     #[async_trait]
+    impl ProtocolBucketPort for FakeS3 {
+        async fn create_bucket(&self, bucket: &str) -> Result<(), ProtocolS3Error> {
+            if let Some(error) = &self.bucket_create_error {
+                return Err(error.clone());
+            }
+            self.buckets.lock().expect("buckets").insert(bucket.into());
+            Ok(())
+        }
+
+        async fn list_buckets_with_prefix(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<String>, ProtocolS3Error> {
+            self.cleanup_bucket_names(prefix).await
+        }
+
+        async fn head_bucket(&self, bucket: &str) -> Result<(), ProtocolS3Error> {
+            if let Some(error) = &self.head_bucket_error {
+                return Err(error.clone());
+            }
+            self.buckets
+                .lock()
+                .expect("buckets")
+                .contains(bucket)
+                .then_some(())
+                .ok_or_else(|| ProtocolS3Error {
+                    code: "NoSuchBucket".into(),
+                    status: Some(404),
+                    request_id: None,
+                })
+        }
+
+        async fn delete_bucket(&self, _bucket: &str) -> Result<(), ProtocolS3Error> {
+            unreachable!()
+        }
+    }
+
+    #[async_trait]
     impl ProtocolS3CleanupPort for FakeS3 {
+        async fn cleanup_head_bucket(&self, bucket: &str) -> Result<(), ProtocolS3Error> {
+            self.head_bucket(bucket).await
+        }
         async fn cleanup_bucket_names(
             &self,
             prefix: &str,
@@ -1057,6 +1160,10 @@ mod tests {
             ownership: ExclusiveBucketOwnership<'_>,
             include_versions: bool,
         ) -> std::result::Result<(), ProtocolS3Error> {
+            self.buckets
+                .lock()
+                .expect("buckets")
+                .remove(ownership.bucket());
             if include_versions {
                 let versions = self.versions.lock().expect("versions").clone();
                 for version in versions {
@@ -1254,6 +1361,230 @@ mod tests {
             None,
         )
         .expect("fingerprint")
+    }
+
+    #[tokio::test]
+    async fn bucket_create_conflict_keeps_existing_bucket_and_contents_during_replay() {
+        for code in ["BucketAlreadyExists", "BucketAlreadyOwnedByYou"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut registry =
+                ResourceRegistry::create(dir.path(), "run", fingerprint()).expect("registry");
+            let s3 = FakeS3 {
+                bucket_create_error: Some(ProtocolS3Error {
+                    code: code.to_string(),
+                    status: Some(409),
+                    request_id: None,
+                }),
+                buckets: Arc::new(Mutex::new(BTreeSet::from(["existing-bucket".into()]))),
+                objects: Arc::new(Mutex::new(vec!["sentinel".into()])),
+                ..FakeS3::default()
+            };
+            let error = create_s3_bucket("case", "existing-bucket", &mut registry, &s3)
+                .await
+                .err()
+                .expect("create collision");
+            assert!(error.to_string().contains(code));
+            assert_eq!(registry.resources[0].state, ResourceState::NotCreated);
+            let path = dir.path().join(RESOURCE_REGISTRY_FILE);
+            for legacy_error in [
+                None,
+                Some(format!(
+                    "create bucket failed: S3 request failed: code={code} status=409 request_id=unknown"
+                )),
+                Some(format!(
+                    "create bucket failed: code={code} status=Some(409) request_id=None"
+                )),
+                Some(format!(
+                    "create OIDC target bucket failed: S3 request failed: code={code} status=409 request_id=unknown"
+                )),
+                Some(format!(
+                    "create OIDC isolation bucket failed: S3 request failed: code={code} status=409 request_id=unknown"
+                )),
+            ] {
+                if let Some(message) = legacy_error {
+                    registry.resources[0].state = ResourceState::Failed;
+                    registry.resources[0].last_error = Some(message);
+                    std::fs::write(
+                        &path,
+                        serde_json::to_vec(&registry).expect("legacy registry"),
+                    )
+                    .expect("write legacy registry");
+                }
+                let mut replay = ResourceRegistry::load(dir.path()).expect("reload");
+                let report = cleanup_registered_resources(&mut replay, &FakeAdmin, &s3).await;
+                assert!(report.succeeded && report.attempts.is_empty());
+            }
+            assert!(s3.calls.lock().expect("calls").is_empty());
+            assert_eq!(*s3.objects.lock().expect("objects"), ["sentinel"]);
+            s3.head_bucket("existing-bucket")
+                .await
+                .expect("existing bucket");
+        }
+    }
+
+    #[tokio::test]
+    async fn bucket_create_errors_without_confirmed_name_conflict_remain_pending() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            ResourceRegistry::create(dir.path(), "run", fingerprint()).expect("registry");
+        for (bucket, code, status) in [
+            ("uncertain-bucket", "Timeout", None),
+            ("other-conflict", "OperationAborted", Some(409)),
+            ("wrong-status", "BucketAlreadyExists", Some(500)),
+        ] {
+            let s3 = FakeS3 {
+                bucket_create_error: Some(ProtocolS3Error {
+                    code: code.into(),
+                    status,
+                    request_id: None,
+                }),
+                ..FakeS3::default()
+            };
+            assert!(
+                create_s3_bucket("case", bucket, &mut registry, &s3)
+                    .await
+                    .is_err()
+            );
+        }
+        let replay = ResourceRegistry::load(dir.path()).expect("reload");
+        assert_eq!(replay.pending_cleanup().count(), 3);
+        assert!(
+            replay
+                .pending_cleanup()
+                .all(|resource| resource.state == ResourceState::Failed)
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_of_unconfirmed_buckets_and_their_contents_is_read_only_across_replay() {
+        for interruption in [
+            "planned",
+            "timeout",
+            "before-created-write",
+            "legacy-cleanup",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut registry =
+                ResourceRegistry::create(dir.path(), "run", fingerprint()).expect("registry");
+            let bucket = "unconfirmed";
+            let mut s3 = FakeS3 {
+                objects: Arc::new(Mutex::new(vec!["cases/test/sentinel".into()])),
+                ..FakeS3::default()
+            };
+            if interruption == "timeout" {
+                s3.bucket_create_error = Some(ProtocolS3Error {
+                    code: "Timeout".into(),
+                    status: None,
+                    request_id: None,
+                });
+                assert!(
+                    create_s3_bucket("case", bucket, &mut registry, &s3)
+                        .await
+                        .is_err()
+                );
+            } else {
+                let handle = registry
+                    .plan(ResourceKind::Bucket, bucket, "case", vec![])
+                    .expect("plan");
+                if interruption != "planned" {
+                    registry
+                        .transition(&handle.id, ResourceState::Creating, None)
+                        .expect("creating");
+                    s3.create_bucket(bucket).await.expect("remote creation");
+                }
+                if interruption == "legacy-cleanup" {
+                    registry
+                        .transition(&handle.id, ResourceState::CleanupAttempted, None)
+                        .expect("old interrupted cleanup");
+                }
+            }
+            let id = registry.resources[0].id.clone();
+            if interruption == "timeout" || interruption == "planned" {
+                s3.buckets.lock().expect("buckets").insert(bucket.into());
+            }
+            registry
+                .plan_object_prefix(bucket, "cases/test/", "case", vec![id.clone()])
+                .expect("dependent prefix");
+            let mut first_reason = registry.resources[0].last_error.clone();
+            for _ in 0..2 {
+                let mut replay = ResourceRegistry::load(dir.path()).expect("reload registry");
+                let report = cleanup_registered_resources(&mut replay, &FakeAdmin, &s3).await;
+                assert!(
+                    !report.succeeded && report.leftovers.len() == 2,
+                    "{interruption}"
+                );
+                let reason = replay.resources[0]
+                    .last_error
+                    .as_ref()
+                    .expect("unresolved reason");
+                assert_eq!(first_reason.get_or_insert_with(|| reason.clone()), reason);
+                assert!(s3.calls.lock().expect("calls").is_empty());
+                assert_eq!(
+                    *s3.objects.lock().expect("objects"),
+                    ["cases/test/sentinel"]
+                );
+                s3.head_bucket(bucket).await.expect("bucket preserved");
+            }
+            s3.buckets.lock().expect("buckets").remove(bucket);
+            s3.head_bucket_error = Some(ProtocolS3Error {
+                code: "AccessDenied".into(),
+                status: Some(403),
+                request_id: None,
+            });
+            let mut replay = ResourceRegistry::load(dir.path()).expect("reload registry");
+            let denied = cleanup_registered_resources(&mut replay, &FakeAdmin, &s3).await;
+            assert!(!denied.succeeded);
+            assert_eq!(replay.resources[0].last_error, first_reason);
+            s3.head_bucket_error = None;
+            let resolved = cleanup_registered_resources(&mut replay, &FakeAdmin, &s3).await;
+            assert!(resolved.succeeded && resolved.leftovers.is_empty());
+            assert!(s3.calls.lock().expect("calls").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_bucket_ownership_survives_replayed_cleanup_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            ResourceRegistry::create(dir.path(), "run", fingerprint()).expect("registry");
+        let s3 = FakeS3::default();
+        create_s3_bucket("case", "owned", &mut registry, &s3)
+            .await
+            .expect("create");
+        s3.objects
+            .lock()
+            .expect("objects")
+            .push("owned-object".into());
+        let path = dir.path().join(RESOURCE_REGISTRY_FILE);
+        let mut legacy = serde_json::to_value(&registry).expect("serialize registry");
+        legacy["resources"][0]
+            .as_object_mut()
+            .expect("resource")
+            .remove("bucketCreationConfirmed");
+        std::fs::write(&path, serde_json::to_vec(&legacy).expect("legacy JSON"))
+            .expect("write old Created registry");
+        let mut replay = ResourceRegistry::load(dir.path()).expect("reload old registry");
+        let id = replay.resources[0].id.clone();
+        replay
+            .transition(&id, ResourceState::CleanupAttempted, None)
+            .expect("begin cleanup");
+        replay
+            .transition(
+                &id,
+                ResourceState::Failed,
+                Some("transient deletion failure".into()),
+            )
+            .expect("record failure");
+        let mut replay = ResourceRegistry::load(dir.path()).expect("reload failed cleanup");
+        let report = cleanup_registered_resources(&mut replay, &FakeAdmin, &s3).await;
+        assert!(report.succeeded);
+        assert!(s3.objects.lock().expect("objects").is_empty());
+        assert!(
+            s3.head_bucket("owned")
+                .await
+                .expect_err("bucket deleted")
+                .is_head_bucket_not_found()
+        );
     }
 
     #[tokio::test]

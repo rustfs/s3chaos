@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use crate::protocol::{
     authorization::ProtocolAuthorizationDimensions,
     cases::CaseContext,
-    ports::ProtocolS3Error,
+    ports::{ProtocolS3Error, ProtocolS3Response},
     reporting::{
         ProtocolAssertion, ProtocolAssertionClass, ProtocolEventualConsistencyObservation,
         ProtocolExchangeSummary,
@@ -422,6 +422,62 @@ where
     expect_eventual_value(context, actor_id, operation, bucket, object_key, invoke).await
 }
 
+pub(crate) async fn expect_observed_s3_value<T, F, Fut>(
+    context: &mut CaseContext,
+    actor_id: &str,
+    operation: &str,
+    bucket: &str,
+    expected_status: u16,
+    invoke: F,
+) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<ProtocolS3Response<T>, ProtocolS3Error>>,
+{
+    let started = Instant::now();
+    let response = invoke().await;
+    let observed = response.as_ref().err();
+    let mut entry = assertion(
+        context.dimensions,
+        actor_id,
+        operation,
+        bucket,
+        None,
+        ProtocolAssertionClass::Ok,
+        observed.map_or(ProtocolAssertionClass::Ok, class_for_error),
+        observed.cloned(),
+        0,
+        started.elapsed(),
+    );
+    entry.expected_http_status = Some(expected_status);
+    if let Ok(reply) = &response {
+        entry.http_status = Some(reply.status);
+        entry.exchange.status = entry.http_status;
+        entry.request_id.clone_from(&reply.request_id);
+        entry.exchange.request_id.clone_from(&reply.request_id);
+        if let Some(request_id) = &reply.request_id {
+            entry
+                .exchange
+                .allowed_response_headers
+                .insert("x-amz-request-id".to_string(), request_id.clone());
+        }
+    }
+    record(context, entry);
+    let reply = response.map_err(|err| {
+        anyhow::anyhow!(
+            "{operation}: expected HTTP {expected_status}, received {:?} ({})",
+            err.status,
+            err.code
+        )
+    })?;
+    ensure!(
+        reply.status == expected_status,
+        "{operation}: expected HTTP {expected_status}, received {}",
+        reply.status
+    );
+    Ok(reply.value)
+}
+
 pub(crate) async fn expect_eventual_value<T, F, Fut>(
     context: &mut CaseContext,
     actor_id: &str,
@@ -547,6 +603,7 @@ fn assertion(
         expected,
         actual,
         raw_error_code: raw_error_code.clone(),
+        expected_http_status: None,
         http_status,
         request_id: request_id.clone(),
         retry_count,
@@ -630,6 +687,35 @@ mod tests {
             actor_source: ProtocolActorSource::IamUser,
             grant_source: ProtocolGrantSource::BucketPolicy,
             policy_effect: ProtocolPolicyEffect::Allow,
+        }
+    }
+
+    #[tokio::test]
+    async fn records_exact_success_status_and_request_id_for_configuration_requests() {
+        for status in [204, 202] {
+            let mut context = CaseContext::new("config", dimensions());
+            let result = super::expect_observed_s3_value(
+                &mut context,
+                "admin",
+                "delete-bucket-subresource-logging",
+                "source",
+                204,
+                || async {
+                    Ok(super::ProtocolS3Response {
+                        value: (),
+                        status,
+                        request_id: Some("req-7".into()),
+                    })
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), status == 204);
+            let entry = &context.assertions[0];
+            assert_eq!(entry.expected_http_status, Some(204));
+            assert_eq!(entry.http_status, Some(status));
+            assert_eq!(entry.exchange.status, Some(status));
+            assert_eq!(entry.request_id.as_deref(), Some("req-7"));
+            assert_eq!(entry.exchange.request_id, entry.request_id);
         }
     }
 

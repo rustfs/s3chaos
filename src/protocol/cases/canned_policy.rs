@@ -1602,6 +1602,10 @@ mod tests {
 
     #[async_trait]
     impl ProtocolS3CleanupPort for FakeS3 {
+        async fn cleanup_head_bucket(&self, bucket: &str) -> Result<(), ProtocolS3Error> {
+            ProtocolBucketPort::head_bucket(self, bucket).await
+        }
+
         async fn cleanup_bucket_names(&self, prefix: &str) -> Result<Vec<String>, ProtocolS3Error> {
             self.list_buckets_with_prefix(prefix).await
         }

@@ -25,6 +25,8 @@ pub struct ProtocolServerInfo {
     pub region: Option<String>,
 }
 
+pub(crate) const MISSING_S3_ERROR_CODE: &str = "MissingS3ErrorCode";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProtocolS3Error {
@@ -35,6 +37,15 @@ pub struct ProtocolS3Error {
 }
 
 impl ProtocolS3Error {
+    /// HeadBucket can return HTTP 404 without an S3 error body.
+    pub fn is_head_bucket_not_found(&self) -> bool {
+        self.status == Some(404)
+            && matches!(
+                self.code.as_str(),
+                "NotFound" | "NoSuchBucket" | "404" | MISSING_S3_ERROR_CODE
+            )
+    }
+
     pub fn is_access_denied(&self) -> bool {
         matches!(self.code.as_str(), "AccessDenied" | "Forbidden")
     }
@@ -180,14 +191,14 @@ impl ProtocolChecksumAlgorithm {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnsupportedBucketSubresource {
+pub enum BucketSubresource {
     Accelerate,
     RequestPayment,
     Logging,
     Notification,
 }
 
-impl UnsupportedBucketSubresource {
+impl BucketSubresource {
     pub const fn query_key(self) -> &'static str {
         match self {
             Self::Accelerate => "accelerate",
@@ -196,6 +207,19 @@ impl UnsupportedBucketSubresource {
             Self::Notification => "notification",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolS3Response<T> {
+    pub value: T,
+    pub status: u16,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProtocolBucketNotifications {
+    pub event_bridge: bool,
+    pub other_destinations: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,7 +504,7 @@ pub trait ProtocolBucketConfigPort: Send + Sync {
 }
 
 /// Targeted compatibility regression probes covering conditional writes (`If-None-Match` /
-/// `If-Match`), declared multipart checksum enforcement (`rustfs/backlog#3434`), and unsupported
+/// `If-Match`), declared multipart checksum enforcement (`rustfs/backlog#3434`), and
 /// bucket subresource `DELETE` (`rustfs/backlog#3473`).
 #[async_trait]
 pub trait ProtocolCompatibilityRegressionPort: Send + Sync {
@@ -521,14 +545,31 @@ pub trait ProtocolCompatibilityRegressionPort: Send + Sync {
         checksum: Option<(ProtocolChecksumAlgorithm, &str)>,
     ) -> Result<String, ProtocolS3Error>;
 
-    /// Sends `DELETE /<bucket>?<subresource>` using a raw SigV4 request so unsupported bucket
-    /// subresource responses (`501 NotImplemented` vs regressed `204 No Content`) are observed
-    /// directly.
+    async fn enable_bucket_logging(
+        &self,
+        bucket: &str,
+        target: &str,
+        prefix: &str,
+    ) -> Result<ProtocolS3Response<()>, ProtocolS3Error>;
+    async fn get_bucket_logging(
+        &self,
+        bucket: &str,
+    ) -> Result<ProtocolS3Response<Option<(String, String)>>, ProtocolS3Error>;
+    async fn enable_bucket_event_bridge(
+        &self,
+        bucket: &str,
+    ) -> Result<ProtocolS3Response<()>, ProtocolS3Error>;
+    async fn get_bucket_notifications(
+        &self,
+        bucket: &str,
+    ) -> Result<ProtocolS3Response<ProtocolBucketNotifications>, ProtocolS3Error>;
+
+    /// Sends a signed DELETE and requires HTTP 204 for success.
     async fn delete_bucket_subresource(
         &self,
         bucket: &str,
-        subresource: UnsupportedBucketSubresource,
-    ) -> Result<(), ProtocolS3Error>;
+        subresource: BucketSubresource,
+    ) -> Result<ProtocolS3Response<()>, ProtocolS3Error>;
 }
 
 #[async_trait]
@@ -561,6 +602,7 @@ impl<'a> ExclusiveBucketOwnership<'a> {
 /// whole-bucket deletion requires [`ExclusiveBucketOwnership`].
 #[async_trait]
 pub trait ProtocolS3CleanupPort: Send + Sync {
+    async fn cleanup_head_bucket(&self, bucket: &str) -> Result<(), ProtocolS3Error>;
     async fn cleanup_bucket_names(&self, prefix: &str) -> Result<Vec<String>, ProtocolS3Error>;
     async fn cleanup_exclusive_bucket(
         &self,

@@ -51,8 +51,35 @@ pub(crate) async fn create_s3_bucket(
     s3: &impl ProtocolBucketPort,
 ) -> Result<S3BucketFixture> {
     let handle = registry.plan(ResourceKind::Bucket, bucket, case_id, Vec::new())?;
-    transition_external(registry, &handle, "create bucket", s3.create_bucket(bucket)).await?;
+    create_registered_s3_bucket(registry, &handle, s3).await?;
     Ok(S3BucketFixture { handle })
+}
+
+pub(crate) async fn create_registered_s3_bucket(
+    registry: &mut ResourceRegistry,
+    handle: &ResourceHandle,
+    s3: &impl ProtocolBucketPort,
+) -> Result<()> {
+    anyhow::ensure!(
+        handle.kind == ResourceKind::Bucket,
+        "bucket creation requires a registered bucket"
+    );
+    registry.transition(&handle.id, ResourceState::Creating, None)?;
+    if let Err(error) = s3.create_bucket(&handle.name).await {
+        let message = format!("create bucket failed: {error}");
+        let state = if error.status == Some(409)
+            && matches!(
+                error.code.as_str(),
+                "BucketAlreadyExists" | "BucketAlreadyOwnedByYou"
+            ) {
+            ResourceState::NotCreated
+        } else {
+            ResourceState::Failed
+        };
+        registry.transition(&handle.id, state, Some(message.clone()))?;
+        return Err(anyhow!(message));
+    }
+    registry.transition(&handle.id, ResourceState::Created, None)
 }
 
 pub(crate) fn plan_object_prefix(
@@ -235,17 +262,10 @@ where
     let actor_s3 = actor_clients.for_actor(&actor).await?;
 
     let bucket = namer.bucket(case_id, 0)?;
-    let bucket_handle = registry.plan(ResourceKind::Bucket, &bucket, case_id, Vec::new())?;
-    transition_external(
-        registry,
-        &bucket_handle,
-        "create bucket",
-        admin_s3.create_bucket(&bucket),
-    )
-    .await?;
+    let bucket_fixture = create_s3_bucket(case_id, &bucket, registry, admin_s3).await?;
     Ok(IamFixture {
         user_handle_id: user_handle.id,
-        bucket_handle_id: bucket_handle.id,
+        bucket_handle_id: bucket_fixture.handle.id,
         user,
         bucket,
         actor,

@@ -182,7 +182,7 @@ mod tests {
         collections::BTreeSet,
         fs,
         sync::{
-            Arc, Mutex,
+            Mutex,
             atomic::{AtomicUsize, Ordering},
         },
     };
@@ -280,21 +280,34 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct CleanupS3(
-        Arc<Mutex<BTreeSet<String>>>,
-        Arc<AtomicUsize>,
-        Option<usize>,
-    );
+    #[derive(Default)]
+    struct CleanupS3 {
+        buckets: Mutex<BTreeSet<String>>,
+        bucket_policies: Mutex<BTreeSet<String>>,
+        policy_deletions: AtomicUsize,
+        late_policy_on_call: Option<usize>,
+    }
 
     #[async_trait]
     impl ProtocolS3CleanupPort for CleanupS3 {
+        async fn cleanup_head_bucket(&self, bucket: &str) -> Result<(), ProtocolS3Error> {
+            if self.buckets.lock().expect("buckets").contains(bucket) {
+                Ok(())
+            } else {
+                Err(ProtocolS3Error {
+                    code: "NotFound".into(),
+                    status: Some(404),
+                    request_id: None,
+                })
+            }
+        }
+
         async fn cleanup_bucket_names(
             &self,
             prefix: &str,
         ) -> std::result::Result<Vec<String>, ProtocolS3Error> {
             Ok(self
-                .0
+                .buckets
                 .lock()
                 .expect("buckets")
                 .iter()
@@ -308,14 +321,10 @@ mod tests {
             ownership: ExclusiveBucketOwnership<'_>,
             _include_versions: bool,
         ) -> Result<(), ProtocolS3Error> {
-            let call = self.1.fetch_add(1, Ordering::SeqCst) + 1;
-            if self.2 == Some(call) {
-                self.0
-                    .lock()
-                    .expect("buckets")
-                    .insert(ownership.bucket().to_string());
-            }
-            self.0.lock().expect("buckets").remove(ownership.bucket());
+            self.buckets
+                .lock()
+                .expect("buckets")
+                .remove(ownership.bucket());
             Ok(())
         }
 
@@ -355,15 +364,25 @@ mod tests {
             Ok(false)
         }
 
-        async fn cleanup_delete_bucket_policy(&self, _bucket: &str) -> Result<(), ProtocolS3Error> {
+        async fn cleanup_delete_bucket_policy(&self, bucket: &str) -> Result<(), ProtocolS3Error> {
+            let call = self.policy_deletions.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut policies = self.bucket_policies.lock().expect("policies");
+            if self.late_policy_on_call == Some(call) {
+                policies.insert(bucket.to_string());
+            }
+            policies.remove(bucket);
             Ok(())
         }
 
         async fn cleanup_bucket_policy_exists(
             &self,
-            _bucket: &str,
+            bucket: &str,
         ) -> Result<bool, ProtocolS3Error> {
-            Ok(false)
+            Ok(self
+                .bucket_policies
+                .lock()
+                .expect("policies")
+                .contains(bucket))
         }
 
         async fn cleanup_delete_public_access_block(
@@ -436,14 +455,13 @@ mod tests {
         root.transition(&root_bucket.id, ResourceState::Created, None)
             .expect("created");
 
-        let s3 = CleanupS3(
-            Arc::new(Mutex::new(BTreeSet::from([
-                "valid-bucket".to_string(),
-                "root-bucket".to_string(),
-            ]))),
-            Arc::default(),
-            None,
-        );
+        let s3 = CleanupS3 {
+            buckets: Mutex::new(BTreeSet::from([
+                "valid-bucket".into(),
+                "root-bucket".into(),
+            ])),
+            ..Default::default()
+        };
         let coordinator = ProtocolCleanupCoordinator::new(
             base.path(),
             &CleanupAdmin,
@@ -462,7 +480,7 @@ mod tests {
                 .iter()
                 .any(|attempt| attempt.resource_kind == "registry")
         );
-        assert!(s3.0.lock().expect("buckets").is_empty());
+        assert!(s3.buckets.lock().expect("buckets").is_empty());
         assert!(root.pending_cleanup().next().is_none());
         assert!(base.path().exists(), "cleanup must preserve artifact root");
     }
@@ -481,12 +499,30 @@ mod tests {
         let mut registry =
             ResourceRegistry::create(base.path(), "run", fingerprint).expect("registry");
         let bucket = registry
-            .plan(ResourceKind::Bucket, "late-bucket", "case", Vec::new())
+            .plan(ResourceKind::Bucket, "owned-bucket", "case", Vec::new())
             .expect("bucket");
         registry
             .transition(&bucket.id, ResourceState::Creating, None)
-            .expect("creating");
-        let s3 = CleanupS3(Arc::default(), Arc::default(), Some(2));
+            .expect("creating bucket");
+        registry
+            .transition(&bucket.id, ResourceState::Created, None)
+            .expect("created bucket");
+        let policy = registry
+            .plan(
+                ResourceKind::BucketPolicy,
+                &bucket.name,
+                "case",
+                vec![bucket.id],
+            )
+            .expect("policy");
+        registry
+            .transition(&policy.id, ResourceState::Creating, None)
+            .expect("creating policy");
+        let s3 = CleanupS3 {
+            buckets: Mutex::new(BTreeSet::from([bucket.name])),
+            late_policy_on_call: Some(2),
+            ..Default::default()
+        };
         let coordinator = ProtocolCleanupCoordinator::new(
             base.path(),
             &CleanupAdmin,
@@ -498,8 +534,9 @@ mod tests {
         let report = coordinator.cleanup_registry(&mut registry).await;
 
         assert!(report.succeeded);
-        assert_eq!(s3.1.load(Ordering::SeqCst), 4);
-        assert!(s3.0.lock().expect("buckets").is_empty());
+        assert_eq!(s3.policy_deletions.load(Ordering::SeqCst), 4);
+        assert!(s3.bucket_policies.lock().expect("policies").is_empty());
+        assert!(s3.buckets.lock().expect("buckets").is_empty());
         assert!(registry.pending_cleanup().next().is_none());
         assert!(
             report.attempts[0]
