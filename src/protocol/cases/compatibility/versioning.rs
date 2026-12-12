@@ -88,6 +88,7 @@ pub(super) async fn run_head_removal(
         "admin",
         "get-object-after-delete-marker",
         &bucket,
+        None,
         ProtocolAssertionClass::NoSuchKey,
         || async { s3.get_object(&bucket, &key).await.map(|_| ()) },
     )

@@ -49,8 +49,8 @@ use crate::protocol::{
         ActorS3ClientFactory, BucketSubresource, ExclusiveBucketOwnership, MISSING_S3_ERROR_CODE,
         ProtocolAuthorizationPort, ProtocolBucketConfigPort, ProtocolBucketNotifications,
         ProtocolBucketPort, ProtocolChecksumAlgorithm, ProtocolCompatibilityRegressionPort,
-        ProtocolCompletedPart, ProtocolListObjectsResult, ProtocolListingPort,
-        ProtocolMultipartPort, ProtocolObjectPort, ProtocolObjectVersion,
+        ProtocolCompletedPart, ProtocolListObjectsPage, ProtocolListObjectsResult,
+        ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort, ProtocolObjectVersion,
         ProtocolPublicAccessBlock, ProtocolRequestShape, ProtocolS3CleanupPort, ProtocolS3Error,
         ProtocolS3Response, ProtocolVersioningPort, ProtocolWritePrecondition,
     },
@@ -1265,6 +1265,49 @@ impl ProtocolBucketConfigPort for ProtocolS3Client {
 
 #[async_trait::async_trait]
 impl ProtocolCompatibilityRegressionPort for ProtocolS3Client {
+    async fn list_objects_v2_page(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: &str,
+        max_keys: i32,
+        continuation_token: Option<&str>,
+    ) -> Result<ProtocolS3Response<ProtocolListObjectsPage>, ProtocolS3Error> {
+        let capture = SdkResponseCapture::default();
+        let output = self
+            .client
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(prefix)
+            .delimiter(delimiter)
+            .max_keys(max_keys)
+            .set_continuation_token(continuation_token.map(str::to_owned))
+            .customize()
+            .interceptor(capture.clone())
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?;
+        let keys = output
+            .contents()
+            .iter()
+            .map(|object| object.key().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or_else(|| local_s3_error("MissingListObjectsV2Key"))?;
+        let common_prefixes = output
+            .common_prefixes()
+            .iter()
+            .map(|entry| entry.prefix().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or_else(|| local_s3_error("MissingListObjectsV2CommonPrefix"))?;
+        capture.response(ProtocolListObjectsPage {
+            keys,
+            common_prefixes,
+            key_count: output.key_count(),
+            is_truncated: output.is_truncated(),
+            next_continuation_token: output.next_continuation_token,
+        })
+    }
+
     async fn enable_bucket_logging(
         &self,
         bucket: &str,
@@ -1709,6 +1752,64 @@ mod tests {
             b"HTTP/1.1 204 No Content\r\nconnection: close\r\ncontent-length: 0\r\n\r\n".to_vec(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn delimited_listing_sends_opaque_token_and_reads_page_metadata() {
+        use crate::protocol::ports::ProtocolCompatibilityRegressionPort;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("address"));
+        let xml = "<ListBucketResult><KeyCount>2</KeyCount><IsTruncated>true</IsTruncated>
+            <Contents><Key>items/a</Key></Contents><CommonPrefixes><Prefix>items/b/</Prefix></CommonPrefixes>
+            <NextContinuationToken>next+/=</NextContinuationToken></ListBucketResult>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\nx-amz-request-id: page-id\r\ncontent-length: {}\r\n\r\n{xml}",
+            xml.len()
+        );
+        let capture = tokio::spawn(capture_one_request_with_response(
+            listener,
+            response.into_bytes(),
+        ));
+        let credential =
+            ActorCredential::generated("actor", "list-user", "resource-1").expect("credential");
+        let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+            .await
+            .expect("client");
+
+        let reply = client
+            .list_objects_v2_page("bucket", "items/", "/", 2, Some("first+/="))
+            .await
+            .expect("list page");
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.request_id.as_deref(), Some("page-id"));
+        assert_eq!(reply.value.keys, ["items/a"]);
+        assert_eq!(reply.value.common_prefixes, ["items/b/"]);
+        assert_eq!(reply.value.is_truncated, Some(true));
+        assert_eq!(reply.value.key_count, Some(2));
+        assert_eq!(
+            reply.value.next_continuation_token.as_deref(),
+            Some("next+/=")
+        );
+
+        let request = capture.await.expect("request");
+        let uri: http::Uri = request
+            .split_whitespace()
+            .nth(1)
+            .expect("request target")
+            .parse()
+            .expect("URI");
+        let query: std::collections::BTreeMap<String, String> =
+            serde_urlencoded::from_str(uri.query().expect("query")).expect("parameters");
+        for (name, value) in [
+            ("list-type", "2"),
+            ("prefix", "items/"),
+            ("delimiter", "/"),
+            ("max-keys", "2"),
+            ("continuation-token", "first+/="),
+        ] {
+            assert_eq!(query.get(name).map(String::as_str), Some(value), "{name}");
+        }
     }
 
     #[tokio::test]
