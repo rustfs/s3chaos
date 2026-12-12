@@ -158,6 +158,7 @@ jobs:
       deployment: false
     timeout-minutes: 20
     env:
+      RUSTFS_PROTOCOL_TEST_RUN_ROOT: target/protocol-tests/smoke-${{ github.run_id }}-${{ github.run_attempt }}
       RUSTFS_PROTOCOL_TEST_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
       RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint || secrets.RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT }}
       RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
@@ -181,7 +182,7 @@ jobs:
           key: protocol-smoke-history-${{ github.run_id }}
           restore-keys: protocol-smoke-history-
       - name: Run smoke profile
-        run: scripts/protocol-test.sh profile-run smoke protocol/examples/smoke.yaml
+        run: scripts/protocol-test.sh profile-run smoke protocol/examples/smoke.yaml --require-all
       - name: Save smoke history
         if: always()
         uses: actions/cache/save@v4
@@ -193,7 +194,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: protocol-smoke-${{ github.run_id }}
-          path: target/protocol-tests
+          path: |
+            target/protocol-tests/target-provenance.env
+            ${{ env.RUSTFS_PROTOCOL_TEST_RUN_ROOT }}
           if-no-files-found: error
 
   sdk-data:
@@ -265,6 +268,7 @@ jobs:
       deployment: false
     timeout-minutes: 60
     env:
+      RUSTFS_PROTOCOL_TEST_RUN_ROOT: target/protocol-tests/full-${{ github.run_id }}-${{ github.run_attempt }}
       RUSTFS_PROTOCOL_TEST_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
       RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint || secrets.RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT }}
       RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
@@ -293,7 +297,7 @@ jobs:
           test -n "$RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY"
           test -n "$RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY"
       - name: Run native full regression
-        run: scripts/protocol-test.sh profile-run full protocol/examples/full-regression.yaml
+        run: scripts/protocol-test.sh profile-run full protocol/examples/full-regression.yaml --require-all
       - name: Save full history
         if: always()
         uses: actions/cache/save@v4
@@ -305,7 +309,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: protocol-native-${{ github.run_id }}
-          path: target/protocol-tests
+          path: |
+            target/protocol-tests/target-provenance.env
+            ${{ env.RUSTFS_PROTOCOL_TEST_RUN_ROOT }}
           if-no-files-found: error
 
   expiration-regression:
@@ -318,6 +324,7 @@ jobs:
       deployment: false
     timeout-minutes: 30
     env:
+      RUSTFS_PROTOCOL_TEST_RUN_ROOT: target/protocol-tests/slow-${{ github.run_id }}-${{ github.run_attempt }}
       RUSTFS_PROTOCOL_TEST_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
       RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint || secrets.RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT }}
       RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
@@ -346,7 +353,7 @@ jobs:
           test -n "$RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY"
           test -n "$RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY"
       - name: Run STS expiration regression
-        run: scripts/protocol-test.sh profile-run slow protocol/examples/slow-regression.yaml
+        run: scripts/protocol-test.sh profile-run slow protocol/examples/slow-regression.yaml --require-all
       - name: Save slow history
         if: always()
         uses: actions/cache/save@v4
@@ -358,7 +365,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: protocol-expiration-${{ github.run_id }}
-          path: target/protocol-tests
+          path: |
+            target/protocol-tests/target-provenance.env
+            ${{ env.RUSTFS_PROTOCOL_TEST_RUN_ROOT }}
           if-no-files-found: error
 
   external-regression:
@@ -371,6 +380,7 @@ jobs:
       deployment: false
     timeout-minutes: 45
     env:
+      RUSTFS_PROTOCOL_TEST_RUN_ROOT: target/protocol-tests/external-${{ github.run_id }}-${{ github.run_attempt }}
       RUSTFS_PROTOCOL_TEST_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
       RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint || secrets.RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT }}
       RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
@@ -401,7 +411,7 @@ jobs:
           key: protocol-external-history-${{ github.run_id }}
           restore-keys: protocol-external-history-
       - name: Run external profile
-        run: scripts/protocol-test.sh profile-run external protocol/examples/oidc-keycloak.yaml
+        run: scripts/protocol-test.sh profile-run external protocol/examples/oidc-keycloak.yaml --require-all
       - name: Save external history
         if: always()
         uses: actions/cache/save@v4
@@ -413,7 +423,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: protocol-external-${{ github.run_id }}
-          path: target/protocol-tests
+          path: |
+            target/protocol-tests/target-provenance.env
+            ${{ env.RUSTFS_PROTOCOL_TEST_RUN_ROOT }}
           if-no-files-found: error
 
   protocol-gate:

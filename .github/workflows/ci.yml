@@ -86,6 +86,9 @@ jobs:
             scripts/fault-test.sh suite-validate "$suite"
           done
 
+      - name: Reject incomplete candidate protocol profiles
+        run: bash scripts/tests/protocol-required-profile.sh
+
       - name: Validate protocol contracts and suites
         run: |
           scripts/protocol-test.sh profile-validate smoke protocol/examples/smoke.yaml
