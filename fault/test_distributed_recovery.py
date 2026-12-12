@@ -90,7 +90,12 @@ class DistributedRecoveryTests(unittest.TestCase):
             runner.check_view({'deployment_id': 'id', 'members': members}, nodes, None, None)
 
     def test_admin_deadline_interrupts_a_stalled_response(self):
-        with patch.object(runner, 'cluster_view', side_effect=lambda *_: time.sleep(5)):
+        def retry_address(_endpoint):
+            try:
+                time.sleep(5)
+            except OSError:
+                time.sleep(5)
+        with patch.object(runner, 'cluster_view', side_effect=retry_address):
             start = time.monotonic()
             with self.assertRaisesRegex(RuntimeError, 'membership'):
                 runner.wait_members('http://node1', [], None, None, 0.05)

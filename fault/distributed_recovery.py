@@ -102,8 +102,12 @@ def check_view(view, endpoints, offline, baseline):
 
 def wait_members(endpoint, endpoints, offline, baseline, timeout):
     deadline = time.monotonic() + timeout
+    class DeadlineExpired(BaseException):
+        # Socket libraries catch OSError and may move on to another resolved address.
+        pass
+
     def expired(*_):
-        raise TimeoutError('cluster membership deadline elapsed')
+        raise DeadlineExpired
 
     previous = signal.signal(signal.SIGALRM, expired)
     try:
@@ -115,7 +119,12 @@ def wait_members(endpoint, endpoints, offline, baseline, timeout):
             signal.setitimer(signal.ITIMER_REAL, remaining)
             try:
                 view = cluster_view(endpoint)
-                return check_view(view, endpoints, offline, baseline)
+                result = check_view(view, endpoints, offline, baseline)
+                if time.monotonic() >= deadline:
+                    raise DeadlineExpired
+                return result
+            except DeadlineExpired:
+                raise RuntimeError('cluster membership deadline elapsed') from None
             except Exception as exc:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
