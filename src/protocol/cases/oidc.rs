@@ -30,7 +30,7 @@ use crate::protocol::{
     fixture::{
         naming::ProtocolResourceNamer,
         registry::{ResourceKind, ResourceRegistry, ResourceState},
-        resources::transition_external,
+        resources::{create_registered_s3_bucket, transition_external},
     },
     ports::{
         ActorS3ClientFactory, ProtocolBucketPort, ProtocolExternalIdentityPort,
@@ -87,24 +87,12 @@ where
     let case_id = OIDC_WEB_IDENTITY_BASIC;
     let bucket = services.namer.bucket(case_id, 0)?;
     let bucket_handle = registry.plan(ResourceKind::Bucket, &bucket, case_id, Vec::new())?;
-    transition_external(
-        registry,
-        &bucket_handle,
-        "create OIDC target bucket",
-        services.admin_s3.create_bucket(&bucket),
-    )
-    .await?;
+    create_registered_s3_bucket(registry, &bucket_handle, services.admin_s3).await?;
 
     let unrelated_bucket = services.namer.bucket(case_id, 1)?;
     let unrelated_bucket_handle =
         registry.plan(ResourceKind::Bucket, &unrelated_bucket, case_id, Vec::new())?;
-    transition_external(
-        registry,
-        &unrelated_bucket_handle,
-        "create OIDC isolation bucket",
-        services.admin_s3.create_bucket(&unrelated_bucket),
-    )
-    .await?;
+    create_registered_s3_bucket(registry, &unrelated_bucket_handle, services.admin_s3).await?;
 
     let prefix = format!("cases/{case_id}/");
     let key = format!("{prefix}seed-object");

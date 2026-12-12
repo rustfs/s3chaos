@@ -21,9 +21,9 @@ use std::path::{Component, Path};
 
 use crate::protocol::{
     catalog::{
-        COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT, MULTIPART_CHECKSUM_ERROR_CODES,
-        UPLOAD_PART_CORRUPTED_SHA256_CHECKSUM, UPLOAD_PART_MISMATCHED_CHECKSUM_ALGORITHM,
-        UPLOAD_PART_MISSING_DECLARED_CHECKSUM,
+        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE, COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT,
+        MULTIPART_CHECKSUM_ERROR_CODES, UPLOAD_PART_CORRUPTED_SHA256_CHECKSUM,
+        UPLOAD_PART_MISMATCHED_CHECKSUM_ALGORITHM, UPLOAD_PART_MISSING_DECLARED_CHECKSUM,
     },
     fixture::registry::{RESOURCE_REGISTRY_FILE, ResourceRegistry},
     preflight::ProtocolPreflightSummary,
@@ -557,6 +557,143 @@ fn assertion_matches_class(
         && raw_code.is_none_or(|code| ProtocolAssertionClass::from_s3_error_code(code) == expected)
 }
 
+// Ordered requests in a completed subresource case. The three sentinel operations
+// use the generic SDK success recorder, which does not capture transport metadata.
+const SUBRESOURCE_OPERATIONS: &[(&str, Option<u16>)] = &[
+    ("put-bucket-subresource-sentinel", None),
+    ("put-bucket-logging", Some(200)),
+    ("put-bucket-event-bridge", Some(200)),
+    ("get-bucket-logging-before-delete", Some(200)),
+    ("get-bucket-notifications-before-delete", Some(200)),
+    ("delete-bucket-subresource-accelerate", Some(501)),
+    ("get-bucket-logging-after-delete-accelerate", Some(200)),
+    (
+        "get-bucket-notifications-after-delete-accelerate",
+        Some(200),
+    ),
+    ("delete-bucket-subresource-requestPayment", Some(501)),
+    ("get-bucket-logging-after-delete-requestPayment", Some(200)),
+    (
+        "get-bucket-notifications-after-delete-requestPayment",
+        Some(200),
+    ),
+    ("delete-bucket-subresource-logging", Some(204)),
+    ("get-bucket-logging-after-delete-logging", Some(200)),
+    ("get-bucket-notifications-after-delete-logging", Some(200)),
+    ("delete-bucket-subresource-logging-repeat", Some(204)),
+    ("get-bucket-logging-after-delete-logging-repeat", Some(200)),
+    (
+        "get-bucket-notifications-after-delete-logging-repeat",
+        Some(200),
+    ),
+    ("put-bucket-logging-again", Some(200)),
+    ("get-bucket-logging-before-delete-notification", Some(200)),
+    (
+        "get-bucket-notifications-before-delete-notification",
+        Some(200),
+    ),
+    ("delete-bucket-subresource-notification", Some(204)),
+    ("get-bucket-logging-after-delete-notification", Some(200)),
+    (
+        "get-bucket-notifications-after-delete-notification",
+        Some(200),
+    ),
+    ("delete-bucket-subresource-notification-repeat", Some(204)),
+    (
+        "get-bucket-logging-after-delete-notification-repeat",
+        Some(200),
+    ),
+    (
+        "get-bucket-notifications-after-delete-notification-repeat",
+        Some(200),
+    ),
+    ("delete-bucket-subresource-logging-final", Some(204)),
+    ("get-bucket-logging-after-final-delete-logging", Some(200)),
+    (
+        "get-bucket-notifications-after-final-delete-logging",
+        Some(200),
+    ),
+    ("head-bucket-after-unsupported-subresource-delete", None),
+    ("get-sentinel-after-unsupported-subresource-delete", None),
+];
+
+fn validate_subresource_operations(assertions: &[ProtocolAssertion]) -> Result<()> {
+    let mut records = assertions.iter();
+    let bucket = assertions
+        .first()
+        .map(|entry| entry.bucket.as_str())
+        .unwrap_or_default();
+    let sentinel = format!("cases/{COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE}/sentinel");
+    for &(operation, status) in SUBRESOURCE_OPERATIONS {
+        let entry = records
+            .next()
+            .with_context(|| format!("missing required operation {operation}"))?;
+        ensure!(
+            entry.operation == operation,
+            "expected {operation}, recorded {}",
+            entry.operation
+        );
+        let key = operation.contains("sentinel").then_some(sentinel.as_str());
+        ensure!(
+            !bucket.is_empty() && entry.bucket == bucket && entry.object_key.as_deref() == key,
+            "{operation} recorded an incorrect bucket or object key"
+        );
+
+        let resource = if let Some(key) = key {
+            format!("/{bucket}/{key}")
+        } else {
+            format!("/{bucket}")
+        };
+        let method = operation.split('-').next().expect("operation has a method");
+        ensure!(
+            entry.exchange.method.eq_ignore_ascii_case(method)
+                && entry.exchange.resource == resource,
+            "{operation} recorded an incorrect HTTP method or resource"
+        );
+
+        let (class, code) = if status == Some(501) {
+            (
+                ProtocolAssertionClass::NotImplemented,
+                Some("NotImplemented"),
+            )
+        } else {
+            (ProtocolAssertionClass::Ok, None)
+        };
+        ensure!(
+            entry.expected == class
+                && entry.actual == class
+                && entry.raw_error_code.as_deref() == code
+                && entry.exchange.s3_error_code.as_deref() == code,
+            "{operation} must record {class:?} with S3 error code {code:?}"
+        );
+
+        if let Some(status) = status {
+            ensure!(
+                entry.http_status == Some(status),
+                "{operation} expected exact HTTP {status}, recorded {:?}",
+                entry.http_status
+            );
+            if class == ProtocolAssertionClass::Ok {
+                ensure!(
+                    entry.expected_http_status == Some(status),
+                    "{operation} must declare expected HTTP {status}"
+                );
+            }
+        } else {
+            ensure!(
+                entry.http_status.is_none_or(|s| s == 200),
+                "{operation} recorded an unexpected HTTP status {:?}",
+                entry.http_status
+            );
+        }
+    }
+    ensure!(
+        records.next().is_none(),
+        "unexpected extra subresource operation after the final sentinel read"
+    );
+    Ok(())
+}
+
 fn validate_case_assertions(
     case_id: &str,
     planned_case: &ProtocolSuitePlanCase,
@@ -578,7 +715,21 @@ fn validate_case_assertions(
         return Ok(());
     }
 
+    if case_id == COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE {
+        validate_subresource_operations(&report.assertions).map_err(|err|
+            anyhow::anyhow!("passing case {case_id} is missing valid subresource evidence: {err}; rerun this case")
+        )?;
+    }
+
     for assertion in &report.assertions {
+        if let Some(expected_status) = assertion.expected_http_status {
+            ensure!(
+                assertion.http_status == Some(expected_status),
+                "passing case {case_id} assertion {} expected exact HTTP {expected_status}, recorded {:?}",
+                assertion.operation,
+                assertion.http_status
+            );
+        }
         ensure!(
             assertion_matches_class(case_id, assertion, assertion.expected),
             "passing case {case_id} assertion {} recorded error code {:?} and class {:?} (expected {:?})",
@@ -874,6 +1025,7 @@ mod tests {
                 expected: actual,
                 actual,
                 raw_error_code: Some(raw_code.to_string()),
+                expected_http_status: None,
                 http_status: Some(http_status),
                 request_id: Some("req-1".to_string()),
                 retry_count: 0,
@@ -900,6 +1052,125 @@ mod tests {
         };
 
         (planned_case, report)
+    }
+
+    fn passing_subresource_case() -> (ProtocolSuitePlanCase, ProtocolCaseReport) {
+        let case_id = COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE;
+        let (plan, mut report) = passing_error_case(
+            case_id,
+            "delete-bucket-subresource-accelerate",
+            "NotImplemented",
+            501,
+        );
+        let base = report.assertions.remove(0);
+        for &(operation, status) in SUBRESOURCE_OPERATIONS {
+            let mut entry = base.clone();
+            entry.operation = operation.to_string();
+            entry.object_key = operation
+                .contains("sentinel")
+                .then(|| format!("cases/{case_id}/sentinel"));
+            entry.exchange.method = operation.split('-').next().unwrap().to_ascii_uppercase();
+            entry.exchange.resource = match &entry.object_key {
+                Some(key) => format!("/{}/{key}", entry.bucket),
+                None => format!("/{}", entry.bucket),
+            };
+            if status != Some(501) {
+                entry.expected = ProtocolAssertionClass::Ok;
+                entry.actual = ProtocolAssertionClass::Ok;
+                entry.raw_error_code = None;
+                entry.exchange.s3_error_code = None;
+                entry.expected_http_status = status;
+            }
+            entry.http_status = status;
+            entry.exchange.status = status;
+            report.assertions.push(entry);
+        }
+        (plan, report)
+    }
+
+    #[test]
+    fn subresource_pass_requires_every_operation_in_sequence() {
+        let (plan, report) = passing_subresource_case();
+        let case_id = report.case_id.as_str();
+        validate_case_assertions(case_id, &plan, "default", &report).expect("complete evidence");
+        for i in 0..report.assertions.len() {
+            let mut missing = report.clone();
+            missing.assertions.remove(i);
+            assert!(validate_case_assertions(case_id, &plan, "default", &missing).is_err());
+            let mut duplicate = report.clone();
+            duplicate.assertions[i] = report.assertions[(i + 1) % report.assertions.len()].clone();
+            assert!(validate_case_assertions(case_id, &plan, "default", &duplicate).is_err());
+        }
+        let mut incorrect_key = report.clone();
+        incorrect_key.assertions.last_mut().unwrap().object_key = Some("different-object".into());
+        assert!(validate_case_assertions(case_id, &plan, "default", &incorrect_key).is_err());
+    }
+
+    #[test]
+    fn subresource_statuses_are_checked_independently_of_reported_expectations() {
+        let (plan, report) = passing_subresource_case();
+        for operation in [
+            "get-bucket-logging-before-delete",
+            "delete-bucket-subresource-notification-repeat",
+            "delete-bucket-subresource-requestPayment",
+        ] {
+            for claimed in [None, Some(202)] {
+                let mut changed = report.clone();
+                let entry = changed
+                    .assertions
+                    .iter_mut()
+                    .find(|entry| entry.operation == operation)
+                    .unwrap();
+                entry.expected_http_status = claimed;
+                entry.http_status = Some(202);
+                entry.exchange.status = Some(202);
+                let err = validate_case_assertions(&changed.case_id, &plan, "default", &changed)
+                    .expect_err("202");
+                assert!(err.to_string().contains(operation));
+            }
+        }
+        let mut absent_expectation = report.clone();
+        absent_expectation
+            .assertions
+            .iter_mut()
+            .find(|entry| entry.operation == "put-bucket-logging")
+            .unwrap()
+            .expected_http_status = None;
+        assert!(
+            validate_case_assertions(&report.case_id, &plan, "default", &absent_expectation)
+                .is_err()
+        );
+        let mut missing_code = report.clone();
+        let error = missing_code
+            .assertions
+            .iter_mut()
+            .find(|entry| entry.operation == "delete-bucket-subresource-accelerate")
+            .unwrap();
+        error.raw_error_code = None;
+        error.exchange.s3_error_code = None;
+        assert!(
+            validate_case_assertions(&report.case_id, &plan, "default", &missing_code).is_err()
+        );
+    }
+
+    #[test]
+    fn historical_subresource_report_deserializes_and_explains_how_to_qualify_again() {
+        let (plan, report) = passing_error_case(
+            COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE,
+            "delete-bucket-subresource-accelerate",
+            "NotImplemented",
+            501,
+        );
+        let saved = serde_json::to_string(&report).expect("serialize");
+        let mut old: ProtocolCaseReport =
+            serde_json::from_str(&saved).expect("read historical report");
+        let error = validate_case_assertions(&old.case_id, &plan, "default", &old)
+            .expect_err("historical evidence");
+        assert!(error.to_string().contains("rerun this case"));
+        old.status = ProtocolCaseStatus::Failed;
+        old.outcome = ProtocolCaseOutcome::Failed;
+        validate_case_assertions(&old.case_id, &plan, "default", &old)
+            .expect("failed evidence remains readable");
     }
 
     #[test]

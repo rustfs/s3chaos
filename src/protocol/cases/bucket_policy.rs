@@ -36,6 +36,7 @@ use crate::protocol::{
     fixture::{
         naming::ProtocolResourceNamer,
         registry::{ResourceKind, ResourceRegistry, ResourceState},
+        resources::create_registered_s3_bucket,
     },
     ports::{
         ActorS3ClientFactory, ProtocolAuthorizationPort, ProtocolBucketPort,
@@ -162,19 +163,7 @@ where
     context.add_actor(unrelated);
 
     let bucket_handle = registry.plan(ResourceKind::Bucket, &bucket, case_id, Vec::new())?;
-    registry.transition(&bucket_handle.id, ResourceState::Creating, None)?;
-    match admin_s3.create_bucket(&bucket).await {
-        Ok(()) => registry.transition(&bucket_handle.id, ResourceState::Created, None)?,
-        Err(error) => {
-            let message = format_s3_error("create bucket", &error);
-            registry.transition(
-                &bucket_handle.id,
-                ResourceState::Failed,
-                Some(message.clone()),
-            )?;
-            bail!(message);
-        }
-    }
+    create_registered_s3_bucket(registry, &bucket_handle, admin_s3).await?;
 
     let actor_s3 = actor_clients.for_actor(&context.actors[0]).await?;
     let unrelated_s3 = actor_clients.for_actor(&context.actors[1]).await?;
@@ -311,7 +300,7 @@ where
 
     let bucket = namer.bucket(case_id, 0)?;
     let bucket_handle = registry.plan(ResourceKind::Bucket, &bucket, case_id, Vec::new())?;
-    create_bucket(registry, &bucket_handle.id, admin_s3, &bucket).await?;
+    create_registered_s3_bucket(registry, &bucket_handle, admin_s3).await?;
     Ok(SingleActorFixture {
         actor_handle_id: actor_handle.id,
         bucket_handle_id: bucket_handle.id,
@@ -626,23 +615,6 @@ where
     .await
 }
 
-async fn create_bucket(
-    registry: &mut ResourceRegistry,
-    handle_id: &str,
-    s3: &impl ProtocolBucketPort,
-    bucket: &str,
-) -> Result<()> {
-    registry.transition(handle_id, ResourceState::Creating, None)?;
-    match s3.create_bucket(bucket).await {
-        Ok(()) => registry.transition(handle_id, ResourceState::Created, None),
-        Err(error) => {
-            let message = format_s3_error("create bucket", &error);
-            registry.transition(handle_id, ResourceState::Failed, Some(message.clone()))?;
-            Err(anyhow!(message))
-        }
-    }
-}
-
 async fn put_registered_policy<C>(
     case_id: &str,
     registry: &mut ResourceRegistry,
@@ -890,7 +862,10 @@ mod tests {
                 .buckets
                 .contains(bucket)
                 .then_some(())
-                .ok_or_else(not_found)
+                .ok_or_else(|| ProtocolS3Error {
+                    code: "NoSuchBucket".into(),
+                    ..not_found()
+                })
         }
     }
 
@@ -1134,6 +1109,9 @@ mod tests {
 
     #[async_trait]
     impl ProtocolS3CleanupPort for FakeS3 {
+        async fn cleanup_head_bucket(&self, bucket: &str) -> Result<(), ProtocolS3Error> {
+            ProtocolBucketPort::head_bucket(self, bucket).await
+        }
         async fn cleanup_bucket_names(&self, prefix: &str) -> Result<Vec<String>, ProtocolS3Error> {
             ProtocolBucketPort::list_buckets_with_prefix(self, prefix).await
         }

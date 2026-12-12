@@ -15,9 +15,23 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  protocol-data:
+    name: SDK data check tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: protocol/requirements-data.txt
+      - run: python -m pip install -r protocol/requirements-data.txt
+      - run: make protocol-data-test PYTHON=python
+
   macos:
     name: macOS compilation
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +85,9 @@ jobs:
           for suite in fault/examples/*.yaml; do
             scripts/fault-test.sh suite-validate "$suite"
           done
+
+      - name: Reject incomplete candidate protocol profiles
+        run: bash scripts/tests/protocol-required-profile.sh
 
       - name: Validate protocol contracts and suites
         run: |

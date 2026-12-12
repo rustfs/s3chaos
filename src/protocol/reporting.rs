@@ -173,6 +173,8 @@ pub struct ProtocolAssertion {
     pub actual: ProtocolAssertionClass,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -917,6 +919,7 @@ mod tests {
             expected: ProtocolAssertionClass::Ok,
             actual: ProtocolAssertionClass::Ok,
             raw_error_code: None,
+            expected_http_status: None,
             http_status: Some(200),
             request_id: Some("request".to_string()),
             retry_count: 0,

@@ -16,12 +16,12 @@ use crate::protocol::{
         registry::ResourceRegistry,
     },
     ports::{
-        ExclusiveBucketOwnership, ProtocolAdminCleanupPort, ProtocolAdminError,
-        ProtocolBucketConfigPort, ProtocolBucketPort, ProtocolChecksumAlgorithm,
-        ProtocolCompatibilityRegressionPort, ProtocolCompletedPart, ProtocolListObjectsResult,
-        ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort, ProtocolObjectVersion,
-        ProtocolPublicAccessBlock, ProtocolS3CleanupPort, ProtocolS3Error, ProtocolVersioningPort,
-        ProtocolWritePrecondition, UnsupportedBucketSubresource,
+        BucketSubresource, ExclusiveBucketOwnership, ProtocolAdminCleanupPort, ProtocolAdminError,
+        ProtocolBucketConfigPort, ProtocolBucketNotifications, ProtocolBucketPort,
+        ProtocolChecksumAlgorithm, ProtocolCompatibilityRegressionPort, ProtocolCompletedPart,
+        ProtocolListObjectsResult, ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort,
+        ProtocolObjectVersion, ProtocolPublicAccessBlock, ProtocolS3CleanupPort, ProtocolS3Error,
+        ProtocolS3Response, ProtocolVersioningPort, ProtocolWritePrecondition,
     },
     reporting::ProtocolCaseStatus,
     suite_plan::TargetFingerprint,
@@ -51,7 +51,13 @@ struct State {
     multipart_checksum_500_on_missing: bool,
     multipart_checksum_500_on_wrong_algo: bool,
     multipart_checksum_accept_corrupted: bool,
-    unsupported_subresource_delete_204: bool,
+    bucket_logging: BTreeMap<String, (String, String)>,
+    event_bridge_buckets: BTreeSet<String>,
+    unsupported_subresource_delete_204: Option<BucketSubresource>,
+    preserve_deleted_config: Option<BucketSubresource>,
+    clear_both_configs_on_delete: Option<BucketSubresource>,
+    reject_repeat_delete: Option<BucketSubresource>,
+    skip_config_install: Option<BucketSubresource>,
     next_id: usize,
 }
 
@@ -173,6 +179,8 @@ impl FakeS3 {
         state.buckets.remove(bucket);
         state.versioned_buckets.remove(bucket);
         state.public_access_blocks.remove(bucket);
+        state.bucket_logging.remove(bucket);
+        state.event_bridge_buckets.remove(bucket);
         state
             .multipart_uploads
             .retain(|(upload_bucket, _, _), _| upload_bucket != bucket);
@@ -685,8 +693,82 @@ impl ProtocolBucketConfigPort for FakeS3 {
     }
 }
 
+fn observed<T>(status: u16, value: T) -> ProtocolS3Response<T> {
+    ProtocolS3Response {
+        value,
+        status,
+        request_id: Some(format!("fake-{status}")),
+    }
+}
+
 #[async_trait]
 impl ProtocolCompatibilityRegressionPort for FakeS3 {
+    async fn enable_bucket_logging(
+        &self,
+        bucket: &str,
+        target: &str,
+        prefix: &str,
+    ) -> Result<ProtocolS3Response<()>, ProtocolS3Error> {
+        let mut state = self.0.lock().expect("state");
+        assert!(
+            state.buckets.contains(bucket) && state.buckets.contains(target) && bucket != target
+        );
+        if state.skip_config_install != Some(BucketSubresource::Logging) {
+            state
+                .bucket_logging
+                .insert(bucket.to_string(), (target.to_string(), prefix.to_string()));
+            state.objects.insert(
+                (target.to_string(), format!("{prefix}access-log")),
+                b"log entry".to_vec(),
+            );
+        }
+        Ok(observed(200, ()))
+    }
+
+    async fn get_bucket_logging(
+        &self,
+        bucket: &str,
+    ) -> Result<ProtocolS3Response<Option<(String, String)>>, ProtocolS3Error> {
+        Ok(observed(
+            200,
+            self.0
+                .lock()
+                .expect("state")
+                .bucket_logging
+                .get(bucket)
+                .cloned(),
+        ))
+    }
+
+    async fn enable_bucket_event_bridge(
+        &self,
+        bucket: &str,
+    ) -> Result<ProtocolS3Response<()>, ProtocolS3Error> {
+        let mut state = self.0.lock().expect("state");
+        if state.skip_config_install != Some(BucketSubresource::Notification) {
+            state.event_bridge_buckets.insert(bucket.to_string());
+        }
+        Ok(observed(200, ()))
+    }
+
+    async fn get_bucket_notifications(
+        &self,
+        bucket: &str,
+    ) -> Result<ProtocolS3Response<ProtocolBucketNotifications>, ProtocolS3Error> {
+        Ok(observed(
+            200,
+            ProtocolBucketNotifications {
+                event_bridge: self
+                    .0
+                    .lock()
+                    .expect("state")
+                    .event_bridge_buckets
+                    .contains(bucket),
+                other_destinations: 0,
+            },
+        ))
+    }
+
     async fn put_object_conditional(
         &self,
         bucket: &str,
@@ -853,9 +935,9 @@ impl ProtocolCompatibilityRegressionPort for FakeS3 {
     async fn delete_bucket_subresource(
         &self,
         bucket: &str,
-        _subresource: UnsupportedBucketSubresource,
-    ) -> Result<(), ProtocolS3Error> {
-        let state = self.0.lock().expect("state");
+        subresource: BucketSubresource,
+    ) -> Result<ProtocolS3Response<()>, ProtocolS3Error> {
+        let mut state = self.0.lock().expect("state");
         if !state.buckets.contains(bucket) {
             return Err(ProtocolS3Error {
                 code: "NoSuchBucket".to_string(),
@@ -863,14 +945,43 @@ impl ProtocolCompatibilityRegressionPort for FakeS3 {
                 request_id: Some("fake".to_string()),
             });
         }
-        if state.unsupported_subresource_delete_204 {
-            return Ok(());
+        if state.reject_repeat_delete == Some(subresource)
+            && match subresource {
+                BucketSubresource::Logging => !state.bucket_logging.contains_key(bucket),
+                BucketSubresource::Notification => !state.event_bridge_buckets.contains(bucket),
+                _ => false,
+            }
+        {
+            return Err(ProtocolS3Error {
+                code: "NoSuchConfiguration".to_string(),
+                status: Some(404),
+                request_id: Some("fake-404".to_string()),
+            });
         }
-        Err(ProtocolS3Error {
-            code: "NotImplemented".to_string(),
-            status: Some(501),
-            request_id: Some("fake".to_string()),
-        })
+        if state.clear_both_configs_on_delete == Some(subresource) {
+            state.bucket_logging.remove(bucket);
+            state.event_bridge_buckets.remove(bucket);
+        }
+        if state.unsupported_subresource_delete_204 == Some(subresource)
+            || state.preserve_deleted_config == Some(subresource)
+        {
+            return Ok(observed(204, ()));
+        }
+        match subresource {
+            BucketSubresource::Logging => {
+                state.bucket_logging.remove(bucket);
+                Ok(observed(204, ()))
+            }
+            BucketSubresource::Notification => {
+                state.event_bridge_buckets.remove(bucket);
+                Ok(observed(204, ()))
+            }
+            _ => Err(ProtocolS3Error {
+                code: "NotImplemented".to_string(),
+                status: Some(501),
+                request_id: Some("fake".to_string()),
+            }),
+        }
     }
 }
 
@@ -881,6 +992,10 @@ fn quoted_etag(body: &[u8]) -> String {
 
 #[async_trait]
 impl ProtocolS3CleanupPort for FakeS3 {
+    async fn cleanup_head_bucket(&self, bucket: &str) -> Result<(), ProtocolS3Error> {
+        ProtocolBucketPort::head_bucket(self, bucket).await
+    }
+
     async fn cleanup_bucket_names(&self, prefix: &str) -> Result<Vec<String>, ProtocolS3Error> {
         FakeS3::list_buckets_with_prefix(self, prefix).await
     }
@@ -1042,6 +1157,18 @@ async fn every_native_compatibility_case_passes_and_cleans() {
             "{case_id}: {:?}",
             execution.report.failure
         );
+        if case_id == COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE {
+            let log_target = namer.bucket(case_id, 1).expect("log target");
+            let prefix = format!("cases/{case_id}/");
+            assert!(
+                registry
+                    .pending_cleanup()
+                    .any(
+                        |resource| resource.bucket.as_deref() == Some(log_target.as_str())
+                            && resource.key_prefix.as_deref() == Some(prefix.as_str())
+                    )
+            );
+        }
         let cleanup = cleanup_registered_resources(&mut registry, &UnusedAdmin, &s3).await;
         assert!(cleanup.succeeded, "{case_id}");
         let current = state.lock().expect("state");
@@ -1140,21 +1267,109 @@ async fn multipart_checksum_enforcement_detects_500_and_corrupted_digest_regress
 
 #[tokio::test]
 async fn unsupported_bucket_subresource_delete_detects_204_regression() {
-    let (status, failure) = run_case_with_state(
-        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE,
-        State {
-            unsupported_subresource_delete_204: true,
-            ..State::default()
-        },
-    )
-    .await;
-    assert_eq!(status, ProtocolCaseStatus::Failed);
-    assert!(
-        failure
-            .as_deref()
-            .is_some_and(|message| message.contains("501") && message.contains("succeeded")),
-        "{failure:?}"
-    );
+    for subresource in [
+        BucketSubresource::Accelerate,
+        BucketSubresource::RequestPayment,
+    ] {
+        let (status, failure) = run_case_with_state(
+            COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE,
+            State {
+                unsupported_subresource_delete_204: Some(subresource),
+                ..State::default()
+            },
+        )
+        .await;
+        assert_eq!(status, ProtocolCaseStatus::Failed);
+        assert!(
+            failure
+                .as_deref()
+                .is_some_and(|message| message.contains("501") && message.contains("succeeded")),
+            "{failure:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_delete_requires_observable_settings_before_and_after_deletion() {
+    for subresource in [BucketSubresource::Logging, BucketSubresource::Notification] {
+        for (state, expected) in [
+            (
+                State {
+                    skip_config_install: Some(subresource),
+                    ..Default::default()
+                },
+                "before-delete".to_string(),
+            ),
+            (
+                State {
+                    preserve_deleted_config: Some(subresource),
+                    ..Default::default()
+                },
+                format!("after-delete-{}", subresource.query_key()),
+            ),
+        ] {
+            let (status, failure) =
+                run_case_with_state(COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE, state).await;
+            assert_eq!(status, ProtocolCaseStatus::Failed);
+            assert!(
+                failure
+                    .as_deref()
+                    .is_some_and(|message| message.contains(&expected)),
+                "{failure:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bucket_subresource_deletes_preserve_unrelated_configurations() {
+    for (subresource, changed) in [
+        (BucketSubresource::Logging, "notifications"),
+        (BucketSubresource::Notification, "logging"),
+        (BucketSubresource::Accelerate, "logging"),
+        (BucketSubresource::RequestPayment, "logging"),
+    ] {
+        let (status, failure) = run_case_with_state(
+            COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE,
+            State {
+                clear_both_configs_on_delete: Some(subresource),
+                ..State::default()
+            },
+        )
+        .await;
+        assert_eq!(status, ProtocolCaseStatus::Failed);
+        let expected = format!(
+            "after-delete-{}: expected {changed}",
+            subresource.query_key()
+        );
+        assert!(
+            failure
+                .as_deref()
+                .is_some_and(|message| message.contains(&expected)),
+            "{failure:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn repeated_config_deletes_still_require_204() {
+    for subresource in [BucketSubresource::Logging, BucketSubresource::Notification] {
+        let (status, failure) = run_case_with_state(
+            COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE,
+            State {
+                reject_repeat_delete: Some(subresource),
+                ..State::default()
+            },
+        )
+        .await;
+        assert_eq!(status, ProtocolCaseStatus::Failed);
+        assert!(
+            failure.as_deref().is_some_and(
+                |message| message.contains(&format!("{}-repeat", subresource.query_key()))
+            ),
+            "{failure:?}"
+        );
+    }
 }
 
 #[test]

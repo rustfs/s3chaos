@@ -19,13 +19,15 @@ use aws_sdk_s3::{
     Client,
     config::{
         ConfigBag, Intercept, Region, RuntimeComponents,
-        interceptors::BeforeTransmitInterceptorContextMut, timeout::TimeoutConfig,
+        interceptors::{BeforeTransmitInterceptorContextMut, FinalizerInterceptorContextRef},
+        timeout::TimeoutConfig,
     },
     error::{BoxError, ProvideErrorMetadata, SdkError},
     primitives::ByteStream,
     types::{
-        BucketVersioningStatus, ChecksumAlgorithm as AwsChecksumAlgorithm,
-        CompletedMultipartUpload, CompletedPart as AwsCompletedPart, Delete, ObjectIdentifier,
+        BucketLoggingStatus, BucketVersioningStatus, ChecksumAlgorithm as AwsChecksumAlgorithm,
+        CompletedMultipartUpload, CompletedPart as AwsCompletedPart, Delete,
+        EventBridgeConfiguration, LoggingEnabled, NotificationConfiguration, ObjectIdentifier,
         PublicAccessBlockConfiguration,
     },
 };
@@ -36,6 +38,7 @@ use aws_sigv4::sign::v4;
 use http::{Method, Request};
 use std::{
     fmt::Debug,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -43,12 +46,13 @@ use crate::protocol::{
     clients::sts::extract_xml_tag,
     credentials::{ActorCredential, AdminCredentials},
     ports::{
-        ActorS3ClientFactory, ExclusiveBucketOwnership, ProtocolAuthorizationPort,
-        ProtocolBucketConfigPort, ProtocolBucketPort, ProtocolChecksumAlgorithm,
-        ProtocolCompatibilityRegressionPort, ProtocolCompletedPart, ProtocolListObjectsResult,
-        ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort, ProtocolObjectVersion,
+        ActorS3ClientFactory, BucketSubresource, ExclusiveBucketOwnership, MISSING_S3_ERROR_CODE,
+        ProtocolAuthorizationPort, ProtocolBucketConfigPort, ProtocolBucketNotifications,
+        ProtocolBucketPort, ProtocolChecksumAlgorithm, ProtocolCompatibilityRegressionPort,
+        ProtocolCompletedPart, ProtocolListObjectsResult, ProtocolListingPort,
+        ProtocolMultipartPort, ProtocolObjectPort, ProtocolObjectVersion,
         ProtocolPublicAccessBlock, ProtocolRequestShape, ProtocolS3CleanupPort, ProtocolS3Error,
-        ProtocolVersioningPort, ProtocolWritePrecondition, UnsupportedBucketSubresource,
+        ProtocolS3Response, ProtocolVersioningPort, ProtocolWritePrecondition,
     },
 };
 
@@ -106,6 +110,51 @@ impl Intercept for RequestShapeInterceptor {
             headers.try_insert(name.clone(), value.clone())?;
         }
         Ok(())
+    }
+}
+
+/// One capture per SDK invocation. The finalizer sees the response of the final attempt.
+#[derive(Clone, Debug, Default)]
+struct SdkResponseCapture(Arc<OnceLock<(u16, Option<String>)>>);
+
+impl Intercept for SdkResponseCapture {
+    fn name(&self) -> &'static str {
+        "S3ChaosResponseCapture"
+    }
+
+    fn read_after_execution(
+        &self,
+        context: &FinalizerInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if let Some(response) = context.response() {
+            let headers = (
+                response.status().as_u16(),
+                response
+                    .headers()
+                    .get("x-amz-request-id")
+                    .map(str::to_owned),
+            );
+            self.0
+                .set(headers)
+                .map_err(|_| "duplicate S3 SDK final response")?;
+        }
+        Ok(())
+    }
+}
+
+impl SdkResponseCapture {
+    fn response<T>(&self, value: T) -> Result<ProtocolS3Response<T>, ProtocolS3Error> {
+        let (status, request_id) = self
+            .0
+            .get()
+            .ok_or_else(|| local_s3_error("MissingSdkHttpResponse"))?;
+        Ok(ProtocolS3Response {
+            value,
+            status: *status,
+            request_id: request_id.clone(),
+        })
     }
 }
 
@@ -618,15 +667,27 @@ impl ProtocolS3Client {
     pub async fn delete_bucket_subresource(
         &self,
         bucket: &str,
-        subresource: UnsupportedBucketSubresource,
-    ) -> Result<(), ProtocolS3Error> {
+        subresource: BucketSubresource,
+    ) -> Result<ProtocolS3Response<()>, ProtocolS3Error> {
         if bucket.contains(['/', '?', '#']) {
             return Err(local_s3_error("InvalidBucketName"));
         }
         let url = format!("{}/{bucket}?{}", self.endpoint, subresource.query_key());
-        self.send_raw_signed_s3_request(Method::DELETE, &url, &[], Vec::new())
+        let response = self
+            .send_raw_signed_s3_request(Method::DELETE, &url, &[], Vec::new())
             .await?;
-        Ok(())
+        if response.status != 204 {
+            return Err(ProtocolS3Error {
+                code: "UnexpectedDeleteBucketSubresourceStatus".to_string(),
+                status: Some(response.status),
+                request_id: response.request_id,
+            });
+        }
+        Ok(ProtocolS3Response {
+            value: (),
+            status: response.status,
+            request_id: response.request_id,
+        })
     }
 
     async fn send_raw_signed_s3_request(
@@ -689,7 +750,11 @@ impl ProtocolS3Client {
                 request_id,
             });
         }
-        Ok(RawS3Response { etag })
+        Ok(RawS3Response {
+            etag,
+            status: status.as_u16(),
+            request_id,
+        })
     }
 
     fn sign_raw_s3_request(&self, request: &mut Request<Vec<u8>>) -> Result<(), ProtocolS3Error> {
@@ -1200,6 +1265,98 @@ impl ProtocolBucketConfigPort for ProtocolS3Client {
 
 #[async_trait::async_trait]
 impl ProtocolCompatibilityRegressionPort for ProtocolS3Client {
+    async fn enable_bucket_logging(
+        &self,
+        bucket: &str,
+        target: &str,
+        prefix: &str,
+    ) -> Result<ProtocolS3Response<()>, ProtocolS3Error> {
+        let logging = LoggingEnabled::builder()
+            .target_bucket(target)
+            .target_prefix(prefix)
+            .build()
+            .map_err(|_| local_s3_error("BuildBucketLogging"))?;
+        let capture = SdkResponseCapture::default();
+        self.client
+            .put_bucket_logging()
+            .bucket(bucket)
+            .bucket_logging_status(
+                BucketLoggingStatus::builder()
+                    .logging_enabled(logging)
+                    .build(),
+            )
+            .customize()
+            .interceptor(capture.clone())
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?;
+        capture.response(())
+    }
+
+    async fn get_bucket_logging(
+        &self,
+        bucket: &str,
+    ) -> Result<ProtocolS3Response<Option<(String, String)>>, ProtocolS3Error> {
+        let capture = SdkResponseCapture::default();
+        let output = self
+            .client
+            .get_bucket_logging()
+            .bucket(bucket)
+            .customize()
+            .interceptor(capture.clone())
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?;
+        capture.response(output.logging_enabled().map(|settings| {
+            (
+                settings.target_bucket().to_string(),
+                settings.target_prefix().to_string(),
+            )
+        }))
+    }
+
+    async fn enable_bucket_event_bridge(
+        &self,
+        bucket: &str,
+    ) -> Result<ProtocolS3Response<()>, ProtocolS3Error> {
+        let settings = NotificationConfiguration::builder()
+            .event_bridge_configuration(EventBridgeConfiguration::builder().build())
+            .build();
+        let capture = SdkResponseCapture::default();
+        self.client
+            .put_bucket_notification_configuration()
+            .bucket(bucket)
+            .notification_configuration(settings)
+            .customize()
+            .interceptor(capture.clone())
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?;
+        capture.response(())
+    }
+
+    async fn get_bucket_notifications(
+        &self,
+        bucket: &str,
+    ) -> Result<ProtocolS3Response<ProtocolBucketNotifications>, ProtocolS3Error> {
+        let capture = SdkResponseCapture::default();
+        let output = self
+            .client
+            .get_bucket_notification_configuration()
+            .bucket(bucket)
+            .customize()
+            .interceptor(capture.clone())
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?;
+        capture.response(ProtocolBucketNotifications {
+            event_bridge: output.event_bridge_configuration().is_some(),
+            other_destinations: output.queue_configurations().len()
+                + output.topic_configurations().len()
+                + output.lambda_function_configurations().len(),
+        })
+    }
+
     async fn put_object_conditional(
         &self,
         bucket: &str,
@@ -1262,14 +1419,18 @@ impl ProtocolCompatibilityRegressionPort for ProtocolS3Client {
     async fn delete_bucket_subresource(
         &self,
         bucket: &str,
-        subresource: UnsupportedBucketSubresource,
-    ) -> Result<(), ProtocolS3Error> {
+        subresource: BucketSubresource,
+    ) -> Result<ProtocolS3Response<()>, ProtocolS3Error> {
         ProtocolS3Client::delete_bucket_subresource(self, bucket, subresource).await
     }
 }
 
 #[async_trait::async_trait]
 impl ProtocolS3CleanupPort for ProtocolS3Client {
+    async fn cleanup_head_bucket(&self, bucket: &str) -> Result<(), ProtocolS3Error> {
+        self.head_bucket(bucket).await
+    }
+
     async fn cleanup_bucket_names(&self, prefix: &str) -> Result<Vec<String>, ProtocolS3Error> {
         ProtocolS3Client::list_buckets_with_prefix(self, prefix).await
     }
@@ -1490,9 +1651,9 @@ fn invalid_version_listing() -> ProtocolS3Error {
 
 struct RawS3Response {
     etag: Option<String>,
+    status: u16,
+    request_id: Option<String>,
 }
-
-const MISSING_S3_ERROR_CODE: &str = "MissingS3ErrorCode";
 
 fn local_s3_error(code: &str) -> ProtocolS3Error {
     ProtocolS3Error {
@@ -1508,8 +1669,8 @@ mod tests {
     use crate::protocol::{
         credentials::ActorCredential,
         ports::{
-            ProtocolChecksumAlgorithm, ProtocolRequestShape, ProtocolWritePrecondition,
-            UnsupportedBucketSubresource,
+            BucketSubresource, ProtocolChecksumAlgorithm, ProtocolRequestShape,
+            ProtocolS3CleanupPort, ProtocolWritePrecondition,
         },
     };
     use sha2::Digest;
@@ -1548,6 +1709,50 @@ mod tests {
             b"HTTP/1.1 204 No Content\r\nconnection: close\r\ncontent-length: 0\r\n\r\n".to_vec(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn cleanup_head_bucket_distinguishes_absence_from_denied_or_unknown() {
+        let credential = ActorCredential::generated("actor", "head-bucket-user", "resource-1")
+            .expect("credential");
+        for (status, expected) in [
+            ("200 OK", 200),
+            ("403 Forbidden", 403),
+            ("404 Not Found", 404),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let endpoint = format!("http://{}", listener.local_addr().expect("address"));
+            let response =
+                format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+            let capture = tokio::spawn(capture_one_request_with_response(
+                listener,
+                response.into_bytes(),
+            ));
+            let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+                .await
+                .expect("client");
+            let result = client.cleanup_head_bucket("bucket").await;
+            if expected == 200 {
+                result.expect("present bucket");
+            } else {
+                let error = result.expect_err("unsuccessful HEAD");
+                assert_eq!(error.status, Some(expected));
+                assert_eq!(error.is_head_bucket_not_found(), expected == 404, "{error}");
+            }
+            assert!(capture.await.expect("request").starts_with("HEAD /bucket"));
+        }
+        for (code, status) in [
+            ("DispatchFailure", None),
+            ("ResponseError", Some(404)),
+            ("AccessDenied", Some(404)),
+        ] {
+            let error = ProtocolS3Error {
+                code: code.into(),
+                status,
+                request_id: None,
+            };
+            assert!(!error.is_head_bucket_not_found());
+        }
     }
 
     #[tokio::test]
@@ -1795,7 +2000,7 @@ mod tests {
             .expect("client");
 
         let error = client
-            .delete_bucket_subresource("bucket", UnsupportedBucketSubresource::Notification)
+            .delete_bucket_subresource("bucket", BucketSubresource::Accelerate)
             .await
             .expect_err("501 NotImplemented expected");
         assert_eq!(error.status, Some(501));
@@ -1804,9 +2009,135 @@ mod tests {
 
         let head = capture.await.expect("capture");
         assert!(
-            head.starts_with("DELETE /bucket?notification HTTP/1.1"),
+            head.starts_with("DELETE /bucket?accelerate HTTP/1.1"),
             "{head}"
         );
+    }
+
+    #[tokio::test]
+    async fn sdk_bucket_configuration_preserves_wire_status_and_request_id() {
+        use crate::protocol::ports::{ProtocolCompatibilityRegressionPort, ProtocolS3Response};
+
+        fn check<T>(response: ProtocolS3Response<T>, status: u16, request_id: &str) -> T {
+            assert_eq!(response.status, status);
+            assert_eq!(response.request_id.as_deref(), Some(request_id));
+            response.value
+        }
+
+        let logging = "<BucketLoggingStatus><LoggingEnabled><TargetBucket>sink</TargetBucket><TargetPrefix>access/</TargetPrefix></LoggingEnabled></BucketLoggingStatus>";
+        let notification =
+            "<NotificationConfiguration><EventBridgeConfiguration/></NotificationConfiguration>";
+        let credential =
+            ActorCredential::generated("actor", "config-user", "resource-1").expect("cred");
+        for (status, phrase) in [(200, "OK"), (202, "Accepted")] {
+            for (method, kind, xml) in [
+                ("PUT", "logging", ""),
+                ("GET", "logging", logging),
+                ("PUT", "notification", ""),
+                ("GET", "notification", notification),
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+                let id = format!("req-{method}-{kind}-{status}");
+                let raw = format!(
+                    "HTTP/1.1 {status} {phrase}\r\nconnection: close\r\nx-amz-request-id: {id}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\n\r\n{xml}",
+                    xml.len()
+                );
+                let capture = tokio::spawn(capture_one_request_with_response(
+                    listener,
+                    raw.into_bytes(),
+                ));
+                let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+                    .await
+                    .expect("client");
+                match (method, kind) {
+                    ("PUT", "logging") => check(
+                        client
+                            .enable_bucket_logging("bucket", "sink", "access/")
+                            .await
+                            .expect("PUT logging"),
+                        status,
+                        &id,
+                    ),
+                    ("GET", "logging") => {
+                        let logging = check(
+                            client
+                                .get_bucket_logging("bucket")
+                                .await
+                                .expect("GET logging"),
+                            status,
+                            &id,
+                        );
+                        assert_eq!(logging, Some(("sink".to_owned(), "access/".to_owned())));
+                    }
+                    ("PUT", "notification") => check(
+                        client
+                            .enable_bucket_event_bridge("bucket")
+                            .await
+                            .expect("PUT notification"),
+                        status,
+                        &id,
+                    ),
+                    ("GET", "notification") => {
+                        let config = check(
+                            client
+                                .get_bucket_notifications("bucket")
+                                .await
+                                .expect("GET notification"),
+                            status,
+                            &id,
+                        );
+                        assert!(config.event_bridge);
+                        assert_eq!(config.other_destinations, 0);
+                    }
+                    _ => unreachable!(),
+                }
+                let head = capture.await.expect("request");
+                let line = head.lines().next().expect("request line");
+                assert!(
+                    line.starts_with(&format!("{method} /bucket/?{kind}")),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configuration_delete_requires_http_204() {
+        for (status, phrase) in [(200, "OK"), (202, "Accepted"), (204, "No Content")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+            let response = format!(
+                "HTTP/1.1 {status} {phrase}\r\nconnection: close\r\nx-amz-request-id: req-delete\r\ncontent-length: 0\r\n\r\n"
+            );
+            let capture = tokio::spawn(capture_one_request_with_response(
+                listener,
+                response.into_bytes(),
+            ));
+            let credential = ActorCredential::generated("actor", "subresource-user", "resource-1")
+                .expect("cred");
+            let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+                .await
+                .expect("client");
+            let result = client
+                .delete_bucket_subresource("bucket", BucketSubresource::Notification)
+                .await;
+            if status == 204 {
+                let response = result.expect("204 accepted");
+                assert_eq!(response.status, status);
+                assert_eq!(response.request_id.as_deref(), Some("req-delete"));
+            } else {
+                let error = result.expect_err("wrong success status");
+                assert_eq!(error.status, Some(status));
+                assert_eq!(error.request_id.as_deref(), Some("req-delete"));
+            }
+            assert!(
+                capture
+                    .await
+                    .expect("capture")
+                    .starts_with("DELETE /bucket?notification HTTP/1.1")
+            );
+        }
     }
 
     #[tokio::test]
@@ -1861,7 +2192,7 @@ mod tests {
             .expect("client 501");
 
         let error_501 = client_501
-            .delete_bucket_subresource("bucket", UnsupportedBucketSubresource::Notification)
+            .delete_bucket_subresource("bucket", BucketSubresource::Notification)
             .await
             .expect_err("empty 501 must return error");
         assert_eq!(error_501.status, Some(501));
@@ -1947,7 +2278,7 @@ mod tests {
                 .await
                 .expect("client blank 501");
         let error_blank_501 = client_blank_501
-            .delete_bucket_subresource("bucket", UnsupportedBucketSubresource::Notification)
+            .delete_bucket_subresource("bucket", BucketSubresource::Notification)
             .await
             .expect_err("blank-code 501 must return error");
         assert_eq!(error_blank_501.status, Some(501));

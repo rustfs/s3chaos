@@ -158,6 +158,7 @@ jobs:
       deployment: false
     timeout-minutes: 20
     env:
+      RUSTFS_PROTOCOL_TEST_RUN_ROOT: target/protocol-tests/smoke-${{ github.run_id }}-${{ github.run_attempt }}
       RUSTFS_PROTOCOL_TEST_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
       RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint || secrets.RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT }}
       RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
@@ -181,7 +182,7 @@ jobs:
           key: protocol-smoke-history-${{ github.run_id }}
           restore-keys: protocol-smoke-history-
       - name: Run smoke profile
-        run: scripts/protocol-test.sh profile-run smoke protocol/examples/smoke.yaml
+        run: scripts/protocol-test.sh profile-run smoke protocol/examples/smoke.yaml --require-all
       - name: Save smoke history
         if: always()
         uses: actions/cache/save@v4
@@ -193,7 +194,69 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: protocol-smoke-${{ github.run_id }}
-          path: target/protocol-tests
+          path: |
+            target/protocol-tests/target-provenance.env
+            ${{ env.RUSTFS_PROTOCOL_TEST_RUN_ROOT }}
+          if-no-files-found: error
+
+  sdk-data:
+    name: Tables, Iceberg and Vectors SDK checks
+    needs: [validate-inputs, smoke]
+    runs-on: sm-standard-4
+    environment:
+      name: rustfs-protocol-test
+      deployment: false
+    timeout-minutes: 45
+    env:
+      RUSTFS_PROTOCOL_TEST_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
+      RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint || secrets.RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT }}
+      RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
+      RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY }}
+      RUSTFS_TARGET_ENDPOINT_OVERRIDE_HOST: ${{ needs.validate-inputs.outputs.endpoint_override_host }}
+      RUSTFS_TARGET_ENDPOINT_OVERRIDE_DECISION: ${{ needs.validate-inputs.outputs.endpoint_override_decision }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record target provenance
+        run: |
+          mkdir -p target/sdk-data
+          printf 'event=%s\ns3chaos_revision=%s\nrustfs_version=%s\nrustfs_image_digest=%s\nendpoint_override_host=%s\nendpoint_override_decision=%s\n' \
+            "$GITHUB_EVENT_NAME" "$GITHUB_SHA" "$RUSTFS_TARGET_VERSION" "$RUSTFS_TARGET_IMAGE_DIGEST" \
+            "$RUSTFS_TARGET_ENDPOINT_OVERRIDE_HOST" "$RUSTFS_TARGET_ENDPOINT_OVERRIDE_DECISION" \
+            > target/sdk-data/target-provenance.env
+      - name: Verify the dedicated deployment fingerprint
+        env:
+          RUSTFS_PROTOCOL_COMPAT_REGION: us-east-1
+        run: |
+          export RUSTFS_PROTOCOL_COMPAT_SERVER_ENDPOINT="$RUSTFS_PROTOCOL_TEST_ENDPOINT"
+          case "$RUSTFS_PROTOCOL_TEST_ENDPOINT" in
+            https://*) export RUSTFS_PROTOCOL_COMPAT_ENABLE_HTTPS=1 ;;
+            http://*) export RUSTFS_PROTOCOL_COMPAT_ENABLE_HTTPS=0 ;;
+            *) exit 1 ;;
+          esac
+          cargo run --locked --quiet --bin s3chaos -- protocol-mint-verify-target \
+            > target/sdk-data/target-fingerprint.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install SDK clients
+        run: python -m pip install -r protocol/requirements-data.txt
+      - name: Check S3 Tables, Iceberg and S3 Vectors
+        env:
+          S3CHAOS_TABLE_WAREHOUSE: ${{ vars.S3CHAOS_TABLE_WAREHOUSE }}
+          S3CHAOS_VECTOR_BUCKET: ${{ vars.S3CHAOS_VECTOR_BUCKET }}
+        run: |
+          export S3CHAOS_ENDPOINT="$RUSTFS_PROTOCOL_TEST_ENDPOINT"
+          export AWS_ACCESS_KEY_ID="$RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY"
+          export AWS_SECRET_ACCESS_KEY="$RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY"
+          export AWS_DEFAULT_REGION=us-east-1
+          python protocol/data_smoke.py --output target/sdk-data
+      - name: Upload SDK data evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: protocol-sdk-data-${{ github.run_id }}
+          path: target/sdk-data
           if-no-files-found: error
 
   native-regression:
@@ -205,6 +268,7 @@ jobs:
       deployment: false
     timeout-minutes: 60
     env:
+      RUSTFS_PROTOCOL_TEST_RUN_ROOT: target/protocol-tests/full-${{ github.run_id }}-${{ github.run_attempt }}
       RUSTFS_PROTOCOL_TEST_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
       RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint || secrets.RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT }}
       RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
@@ -233,7 +297,7 @@ jobs:
           test -n "$RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY"
           test -n "$RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY"
       - name: Run native full regression
-        run: scripts/protocol-test.sh profile-run full protocol/examples/full-regression.yaml
+        run: scripts/protocol-test.sh profile-run full protocol/examples/full-regression.yaml --require-all
       - name: Save full history
         if: always()
         uses: actions/cache/save@v4
@@ -245,7 +309,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: protocol-native-${{ github.run_id }}
-          path: target/protocol-tests
+          path: |
+            target/protocol-tests/target-provenance.env
+            ${{ env.RUSTFS_PROTOCOL_TEST_RUN_ROOT }}
           if-no-files-found: error
 
   expiration-regression:
@@ -258,6 +324,7 @@ jobs:
       deployment: false
     timeout-minutes: 30
     env:
+      RUSTFS_PROTOCOL_TEST_RUN_ROOT: target/protocol-tests/slow-${{ github.run_id }}-${{ github.run_attempt }}
       RUSTFS_PROTOCOL_TEST_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
       RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint || secrets.RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT }}
       RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
@@ -286,7 +353,7 @@ jobs:
           test -n "$RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY"
           test -n "$RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY"
       - name: Run STS expiration regression
-        run: scripts/protocol-test.sh profile-run slow protocol/examples/slow-regression.yaml
+        run: scripts/protocol-test.sh profile-run slow protocol/examples/slow-regression.yaml --require-all
       - name: Save slow history
         if: always()
         uses: actions/cache/save@v4
@@ -298,7 +365,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: protocol-expiration-${{ github.run_id }}
-          path: target/protocol-tests
+          path: |
+            target/protocol-tests/target-provenance.env
+            ${{ env.RUSTFS_PROTOCOL_TEST_RUN_ROOT }}
           if-no-files-found: error
 
   external-regression:
@@ -311,6 +380,7 @@ jobs:
       deployment: false
     timeout-minutes: 45
     env:
+      RUSTFS_PROTOCOL_TEST_RUN_ROOT: target/protocol-tests/external-${{ github.run_id }}-${{ github.run_attempt }}
       RUSTFS_PROTOCOL_TEST_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
       RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint || secrets.RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT }}
       RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
@@ -341,7 +411,7 @@ jobs:
           key: protocol-external-history-${{ github.run_id }}
           restore-keys: protocol-external-history-
       - name: Run external profile
-        run: scripts/protocol-test.sh profile-run external protocol/examples/oidc-keycloak.yaml
+        run: scripts/protocol-test.sh profile-run external protocol/examples/oidc-keycloak.yaml --require-all
       - name: Save external history
         if: always()
         uses: actions/cache/save@v4
@@ -353,5 +423,41 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: protocol-external-${{ github.run_id }}
-          path: target/protocol-tests
+          path: |
+            target/protocol-tests/target-provenance.env
+            ${{ env.RUSTFS_PROTOCOL_TEST_RUN_ROOT }}
+          if-no-files-found: error
+
+  protocol-gate:
+    name: Required live protocol checks
+    if: ${{ always() }}
+    needs: [validate-inputs, smoke, sdk-data, native-regression, expiration-regression, external-regression]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Record the live protocol decision
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -n --argjson jobs "$JOB_RESULTS" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg revision "$GITHUB_SHA" --arg version "$RUSTFS_TARGET_VERSION" \
+            --arg digest "$RUSTFS_TARGET_IMAGE_DIGEST" '
+            ($jobs | with_entries(.value = .value.result)) as $results |
+            ["validate-inputs", "smoke", "sdk-data", "native-regression",
+             "expiration-regression", "external-regression"] as $required |
+            {
+              schema_version: 1, run_id: $run, run_attempt: $attempt, s3chaos_revision: $revision,
+              requested_candidate: (if $results["validate-inputs"] == "success"
+                                    then {version: $version, image_digest: $digest} else null end),
+              jobs: $results,
+              status: (if all($required[]; $results[.] == "success") then "PASS" else "FAIL" end)
+            }' > protocol-gate.json
+          jq -e '.status == "PASS"' protocol-gate.json
+      - name: Upload the live protocol decision
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: protocol-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: protocol-gate.json
           if-no-files-found: error

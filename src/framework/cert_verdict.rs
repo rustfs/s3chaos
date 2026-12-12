@@ -759,6 +759,14 @@ fn export_fault_suite_verdict(
                 }
             }
             SuiteAttemptStatus::Succeeded => {
+                if let Some(expected) = &planned.expected_failure {
+                    summary_counts.failed += 1;
+                    failures.push(format!(
+                        "attempt {} ({}) is marked succeeded but the suite plan requires expected failure {}",
+                        attempt.index, attempt.scenario, expected.classification.as_str()
+                    ));
+                    continue;
+                }
                 let attempt_root = match resolve_unique_planned_attempt_root(
                     &canonical_root,
                     &plan.artifact_root,
@@ -2833,6 +2841,28 @@ scenarios:
         let mismatched =
             export_fault_cert_verdict(&suite_root, None, &options).expect("mismatched verdict");
         assert_eq!(mismatched.status, CertVerdictStatus::Fail);
+
+        fs::remove_dir_all(case_dir).expect("clear expected-failure fixture");
+        write_bound_success_attempt(planned);
+        let mut succeeded = suite_summary;
+        let attempt = &mut succeeded.attempts[0];
+        attempt.status = SuiteAttemptStatus::Succeeded;
+        attempt.expected_failure_matched = None;
+        attempt.classification = None;
+        attempt.s3_model_classification = None;
+        fs::write(
+            suite_root.join("suite-summary.json"),
+            serde_json::to_vec(&succeeded).expect("successful attempt summary"),
+        )
+        .expect("write successful attempt summary");
+        for filter in [None, Some(planned.scenario.as_str())] {
+            let verdict = export_fault_cert_verdict(&suite_root, filter, &options)
+                .expect("export unexpected success verdict");
+            assert_eq!(verdict.status, CertVerdictStatus::Fail);
+            assert_eq!(verdict.summary.passed, 0);
+            assert_eq!(verdict.summary.failed, 1);
+            assert!(verdict.failures[0].contains("data_corruption"));
+        }
     }
 
     #[test]
