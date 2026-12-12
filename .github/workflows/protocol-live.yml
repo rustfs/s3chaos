@@ -415,3 +415,37 @@ jobs:
           name: protocol-external-${{ github.run_id }}
           path: target/protocol-tests
           if-no-files-found: error
+
+  protocol-gate:
+    name: Required live protocol checks
+    if: ${{ always() }}
+    needs: [validate-inputs, smoke, sdk-data, native-regression, expiration-regression, external-regression]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Record the live protocol decision
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -n --argjson jobs "$JOB_RESULTS" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg revision "$GITHUB_SHA" --arg version "$RUSTFS_TARGET_VERSION" \
+            --arg digest "$RUSTFS_TARGET_IMAGE_DIGEST" '
+            ($jobs | with_entries(.value = .value.result)) as $results |
+            ["validate-inputs", "smoke", "sdk-data", "native-regression",
+             "expiration-regression", "external-regression"] as $required |
+            {
+              schema_version: 1, run_id: $run, run_attempt: $attempt, s3chaos_revision: $revision,
+              requested_candidate: (if $results["validate-inputs"] == "success"
+                                    then {version: $version, image_digest: $digest} else null end),
+              jobs: $results,
+              status: (if all($required[]; $results[.] == "success") then "PASS" else "FAIL" end)
+            }' > protocol-gate.json
+          jq -e '.status == "PASS"' protocol-gate.json
+      - name: Upload the live protocol decision
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: protocol-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: protocol-gate.json
+          if-no-files-found: error

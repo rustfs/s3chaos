@@ -11,6 +11,12 @@ Record the supported APIs, configurations, client versions, upgrade paths and se
 | S3 Vectors | SDK checks for both distance metrics, upserts, filters, pagination and deletes. | Measure recall against an independent exact search on seeded larger datasets. Exercise maintenance, resource limits, persistence and updates during faults. Record tie handling and retrieval latency. |
 | Recovery | Fault catalog, backend activation proof, workload history, restoration and post-recovery checker. | Exercise each supported failure boundary on the intended erasure layout. Include process, host, disk, network, quorum, repair and rolling upgrade as applicable. Repeat domain-specific reads after the recovered member rejoins. |
 
+### Compare SDK checks with the candidate API
+
+At RustFS revision `343ae5ccd71e`, the S3 Tables bucket gateway declares four operations. The table-bucket SDK case calls all four, including paginated listing and a read after deletion. Qualifying the full table service also requires evidence for the Iceberg catalog, data files and access boundaries. [Candidate table-bucket operations](https://github.com/rustfs/rustfs/blob/343ae5ccd71e7645a8b5eb0265d00a4c74f62ae9/crates/s3tables-protocol/src/s3tables.rs)
+
+The same candidate declares 21 S3 Vectors operations. The default vector SDK case calls eight: `CreateIndex`, `GetIndex`, `DeleteIndex`, `PutVectors`, `GetVectors`, `ListVectors`, `QueryVectors` and `DeleteVectors`. It uses a pre-provisioned vector bucket. Bucket lifecycle, bucket policies, resource tags, index listing and index mode changes require separate checks. For an access policy, exercise both an allowed and a denied principal. For an index mode change, read the data and rerun filtered queries after the change. Recompute the operation inventory for each candidate. [Candidate vector operations](https://github.com/rustfs/rustfs/blob/343ae5ccd71e7645a8b5eb0265d00a4c74f62ae9/crates/s3vectors-protocol/src/lib.rs)
+
 ## Bind results to the running product
 
 Record the candidate commit, package SHA-256 or image digest, s3chaos revision, per-node build identity, deployment fingerprint, erasure set layout and storage class. Verify the running package or image on every participating node. A deployment fingerprint can remain the same across a rolling upgrade. Preserve build observations before and after the run alongside the dispatch metadata.
@@ -37,3 +43,5 @@ s3chaos fault-cert-verdict "$fault_artifacts" --strict-exit \
 ```
 
 Retain the SDK runner's exit status, `summary.json` and per-case logs. Link each required release condition to its evidence. A failure, missing result, unresolved outcome or candidate mismatch keeps that condition open. For a discrepancy, record the exact request and expected behavior, SDK version, response status and request ID when available, reproduction frequency and remaining fixtures. Remove credentials from material shared outside the test environment. Record which build and product scope the release decision covers.
+
+For the dispatched protocol workflow, require the **Required live protocol checks** job. Its `protocol-gate.json` links a GitHub run and attempt to the requested candidate and the six job results. Missing, failed, skipped and cancelled required jobs prevent a pass. The protocol decision covers the workflows named in that file. Collect fault results and independent observations of the running build for the wider release decision.
