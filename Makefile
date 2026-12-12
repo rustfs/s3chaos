@@ -158,3 +158,12 @@ protocol-cleanup:
 protocol-validate-artifacts:
 	@test -n "$(ARTIFACT_ROOT)" || (echo "ARTIFACT_ROOT is required, for example: make protocol-validate-artifacts ARTIFACT_ROOT=target/protocol-tests/..." >&2; exit 1)
 	+bash $(PROTOCOL_SCRIPT) validate-artifacts "$(ARTIFACT_ROOT)"
+
+PYTHON ?= python3
+
+.PHONY: protocol-data-smoke protocol-data-test
+protocol-data-smoke:
+	$(PYTHON) protocol/data_smoke.py
+
+protocol-data-test:
+	$(PYTHON) -m unittest protocol.test_data_smoke protocol.tables.test_buckets protocol.tables.test_smoke protocol.vectors.test_smoke

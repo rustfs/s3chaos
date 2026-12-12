@@ -196,6 +196,63 @@ jobs:
           path: target/protocol-tests
           if-no-files-found: error
 
+  sdk-data:
+    name: Tables, Iceberg and Vectors SDK checks
+    needs: [validate-inputs, smoke]
+    runs-on: sm-standard-4
+    environment:
+      name: rustfs-protocol-test
+      deployment: false
+    timeout-minutes: 45
+    env:
+      RUSTFS_PROTOCOL_TEST_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
+      RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint || secrets.RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT }}
+      RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
+      RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY }}
+      RUSTFS_TARGET_ENDPOINT_OVERRIDE_HOST: ${{ needs.validate-inputs.outputs.endpoint_override_host }}
+      RUSTFS_TARGET_ENDPOINT_OVERRIDE_DECISION: ${{ needs.validate-inputs.outputs.endpoint_override_decision }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record target provenance
+        run: |
+          mkdir -p target/sdk-data
+          printf 'event=%s\ns3chaos_revision=%s\nrustfs_version=%s\nrustfs_image_digest=%s\nendpoint_override_host=%s\nendpoint_override_decision=%s\n' \
+            "$GITHUB_EVENT_NAME" "$GITHUB_SHA" "$RUSTFS_TARGET_VERSION" "$RUSTFS_TARGET_IMAGE_DIGEST" \
+            "$RUSTFS_TARGET_ENDPOINT_OVERRIDE_HOST" "$RUSTFS_TARGET_ENDPOINT_OVERRIDE_DECISION" \
+            > target/sdk-data/target-provenance.env
+      - name: Verify the dedicated deployment fingerprint
+        run: |
+          set -o pipefail
+          scripts/protocol-test.sh suite-plan protocol/examples/smoke.yaml |
+            jq -e --arg expected "$RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT" '
+              select(.preflight.adminApiReachable == true) | .target.fingerprint |
+              select((.deploymentId | length) > 0 and (.deploymentId | startswith("s3-endpoint:") | not)) |
+              select(.sha256 == $expected)
+            ' > target/sdk-data/target.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install SDK clients
+        run: python -m pip install -r protocol/requirements-data.txt
+      - name: Check S3 Tables, Iceberg and S3 Vectors
+        env:
+          S3CHAOS_TABLE_WAREHOUSE: ${{ vars.S3CHAOS_TABLE_WAREHOUSE }}
+          S3CHAOS_VECTOR_BUCKET: ${{ vars.S3CHAOS_VECTOR_BUCKET }}
+        run: |
+          export S3CHAOS_ENDPOINT="$RUSTFS_PROTOCOL_TEST_ENDPOINT"
+          export AWS_ACCESS_KEY_ID="$RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY"
+          export AWS_SECRET_ACCESS_KEY="$RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY"
+          export AWS_DEFAULT_REGION=us-east-1
+          python protocol/data_smoke.py --output target/sdk-data
+      - name: Upload SDK data evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: protocol-sdk-data-${{ github.run_id }}
+          path: target/sdk-data
+          if-no-files-found: error
+
   native-regression:
     name: Native full regression
     needs: [validate-inputs, smoke]

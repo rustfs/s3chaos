@@ -98,6 +98,56 @@ s3chaos run protocol --target lab --suite oidc-keycloak \
 `doctor --suite` checks the chosen Protocol suite; `--case` narrows its case
 selection while retaining the suite's identity-provider configuration.
 
+### SDK checks for S3 Tables, Iceberg and S3 Vectors
+
+From the checkout, install the clients in a Python 3.12 virtual environment:
+
+```bash
+python3.12 -m venv target/sdk-clients
+target/sdk-clients/bin/python -m pip install -r protocol/requirements-data.txt
+```
+
+Set `S3CHAOS_ENDPOINT` to the root HTTP(S) URL of a dedicated RustFS
+deployment. Export its test credentials as `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY`, with `AWS_SESSION_TOKEN` for a temporary session.
+Set `AWS_DEFAULT_REGION` to the target region (default `us-east-1`).
+Provision a dedicated table bucket and vector bucket on that deployment.
+Choose bucket names outside the native suite's reserved fixture prefix (`s3c` by default).
+For example, with an AWS CLI that includes both services:
+
+```bash
+export S3CHAOS_TABLE_WAREHOUSE=sdk-table-lab
+export S3CHAOS_VECTOR_BUCKET=sdk-vector-lab
+aws --endpoint-url "$S3CHAOS_ENDPOINT" s3tables create-table-bucket --name "$S3CHAOS_TABLE_WAREHOUSE"
+aws --endpoint-url "$S3CHAOS_ENDPOINT" s3vectors create-vector-bucket --vector-bucket-name "$S3CHAOS_VECTOR_BUCKET"
+make protocol-data-smoke PYTHON=target/sdk-clients/bin/python
+```
+
+Each invocation runs three checks:
+
+| Case | Evidence required for a pass |
+| --- | --- |
+| `table-bucket-lifecycle` | Boto3 creates a separate table bucket, checks identity and creation time through get and list, deletes it and verifies the modeled HTTP 404. |
+| `iceberg-two-snapshot-readback` | PyIceberg commits two appends, reloads the table, checks snapshot ancestry and reads exact rows at the current and previous snapshot. |
+| `s3-vectors-readback` | Boto3 verifies data and metadata after an upsert, follows pagination, checks a filtered cosine ranking and distances, and reads the surviving keys after deletion. |
+
+The run prints its new evidence directory under `target/protocol-data/`.
+It contains `summary.json` and stdout/stderr for each case. A successful
+exit requires a matching success record from every case. The timeout is 300
+seconds per case. Use `python protocol/data_smoke.py --help` for the timeout
+and output directory options. A timeout or interruption can leave fixtures.
+The individual logs identify the generated resources. The Iceberg check
+drops its table registration and namespace; files retained by the catalog
+remain subject to the dedicated warehouse's retention policy.
+
+The release-candidate workflow runs a dedicated SDK job after native smoke.
+The SDK job rechecks the saved deployment fingerprint before writing fixtures. Set the `S3CHAOS_TABLE_WAREHOUSE` and
+`S3CHAOS_VECTOR_BUCKET` variables in its `rustfs-protocol-test` environment.
+The `protocol-sdk-data-<run-id>` artifact contains the results, verified
+target fingerprint and candidate provenance. Pull requests run the checkers' offline regression
+tests with `make protocol-data-test`. These three checks exercise normal
+operation; recovery qualification requires observations across a fault.
+
 ### Results, reproduction, and cleanup
 
 Use the printed run ID for subsequent operations:
