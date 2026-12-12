@@ -19,9 +19,10 @@ use crate::protocol::{
         BucketSubresource, ExclusiveBucketOwnership, ProtocolAdminCleanupPort, ProtocolAdminError,
         ProtocolBucketConfigPort, ProtocolBucketNotifications, ProtocolBucketPort,
         ProtocolChecksumAlgorithm, ProtocolCompatibilityRegressionPort, ProtocolCompletedPart,
-        ProtocolListObjectsResult, ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort,
-        ProtocolObjectVersion, ProtocolPublicAccessBlock, ProtocolS3CleanupPort, ProtocolS3Error,
-        ProtocolS3Response, ProtocolVersioningPort, ProtocolWritePrecondition,
+        ProtocolListObjectsPage, ProtocolListObjectsResult, ProtocolListingPort,
+        ProtocolMultipartPort, ProtocolObjectPort, ProtocolObjectVersion,
+        ProtocolPublicAccessBlock, ProtocolS3CleanupPort, ProtocolS3Error, ProtocolS3Response,
+        ProtocolVersioningPort, ProtocolWritePrecondition,
     },
     reporting::ProtocolCaseStatus,
     suite_plan::TargetFingerprint,
@@ -40,6 +41,9 @@ struct State {
     object_etags: BTreeMap<(String, String), String>,
     versioned_buckets: BTreeSet<String>,
     versions: BTreeMap<(String, String), Vec<StoredVersion>>,
+    hide_versions_under_marker: bool,
+    misreport_version_under_marker: bool,
+    change_versions_after_marker_removal: Option<fn(&mut [StoredVersion])>,
     public_access_blocks: BTreeMap<String, ProtocolPublicAccessBlock>,
     multipart_uploads: BTreeMap<(String, String, String), BTreeMap<i32, Vec<u8>>>,
     multipart_declared_checksums: BTreeMap<(String, String, String), ProtocolChecksumAlgorithm>,
@@ -47,6 +51,10 @@ struct State {
     fail_bucket_creation: bool,
     ignore_put_preconditions: bool,
     ignore_multipart_preconditions: bool,
+    keep_original_part: bool,
+    ignore_abort: bool,
+    publish_aborted_object: bool,
+    missing_upload_http_status: Option<u16>,
     overwrite_on_rejected_put: bool,
     multipart_checksum_500_on_missing: bool,
     multipart_checksum_500_on_wrong_algo: bool,
@@ -58,6 +66,8 @@ struct State {
     clear_both_configs_on_delete: Option<BucketSubresource>,
     reject_repeat_delete: Option<BucketSubresource>,
     skip_config_install: Option<BucketSubresource>,
+    reverse_listing_order: bool,
+    change_second_listing_page: Option<fn(&str, &mut ProtocolListObjectsPage)>,
     next_id: usize,
 }
 
@@ -339,14 +349,16 @@ impl FakeS3 {
         part_number: i32,
         body: &[u8],
     ) -> std::result::Result<String, ProtocolS3Error> {
-        self.0
-            .lock()
-            .expect("state")
+        let mut state = self.0.lock().expect("state");
+        let keep_original = state.keep_original_part;
+        let parts = state
             .multipart_uploads
             .get_mut(&(bucket.to_string(), key.to_string(), upload_id.to_string()))
-            .ok_or_else(no_such_upload)?
-            .insert(part_number, body.to_vec());
-        Ok(format!("etag-{part_number}"))
+            .ok_or_else(no_such_upload)?;
+        if !keep_original || !parts.contains_key(&part_number) {
+            parts.insert(part_number, body.to_vec());
+        }
+        Ok(quoted_etag(body))
     }
 
     async fn complete_multipart_upload(
@@ -364,7 +376,11 @@ impl FakeS3 {
         let uploaded = state
             .multipart_uploads
             .remove(&coordinates)
-            .ok_or_else(no_such_upload)?;
+            .ok_or_else(|| {
+                let mut error = no_such_upload();
+                error.status = Some(state.missing_upload_http_status.unwrap_or(404));
+                error
+            })?;
         let mut body = Vec::new();
         for part in parts {
             body.extend(uploaded.get(&part.part_number).ok_or_else(no_such_upload)?);
@@ -428,10 +444,8 @@ impl FakeS3 {
         &self,
         bucket: &str,
     ) -> std::result::Result<Vec<ProtocolObjectVersion>, ProtocolS3Error> {
-        Ok(self
-            .0
-            .lock()
-            .expect("state")
+        let mut state = self.0.lock().expect("state");
+        let mut entries: Vec<_> = state
             .versions
             .iter()
             .filter(|((version_bucket, _), _)| version_bucket == bucket)
@@ -442,7 +456,18 @@ impl FakeS3 {
                     delete_marker: version.delete_marker,
                 })
             })
-            .collect())
+            .collect();
+        if entries.iter().any(|v| v.delete_marker)
+            && std::mem::take(&mut state.misreport_version_under_marker)
+        {
+            entries
+                .iter_mut()
+                .find(|v| !v.delete_marker)
+                .expect("stored version")
+                .version_id
+                .push_str("-changed");
+        }
+        Ok(entries)
     }
 
     async fn get_object_version(
@@ -451,11 +476,14 @@ impl FakeS3 {
         key: &str,
         version_id: &str,
     ) -> std::result::Result<Vec<u8>, ProtocolS3Error> {
-        self.0
-            .lock()
-            .expect("state")
+        let state = self.0.lock().expect("state");
+        state
             .versions
             .get(&(bucket.to_string(), key.to_string()))
+            .filter(|versions| {
+                !(state.hide_versions_under_marker
+                    && versions.last().is_some_and(|version| version.delete_marker))
+            })
             .and_then(|versions| versions.iter().find(|version| version.id == version_id))
             .filter(|version| !version.delete_marker)
             .map(|version| version.body.clone())
@@ -470,9 +498,16 @@ impl FakeS3 {
     ) -> std::result::Result<(), ProtocolS3Error> {
         let coordinates = (bucket.to_string(), key.to_string());
         let mut state = self.0.lock().expect("state");
+        let change_versions = state.change_versions_after_marker_removal;
         let current = {
             let versions = state.versions.entry(coordinates.clone()).or_default();
+            let removing_marker = versions
+                .last()
+                .is_some_and(|v| v.delete_marker && v.id == version_id);
             versions.retain(|version| version.id != version_id);
+            if removing_marker && let Some(change) = change_versions {
+                change(versions);
+            }
             versions.last().cloned()
         };
         match current {
@@ -629,6 +664,17 @@ impl ProtocolMultipartPort for FakeS3 {
         key: &str,
         upload_id: &str,
     ) -> Result<(), ProtocolS3Error> {
+        {
+            let mut state = self.0.lock().expect("state");
+            if state.ignore_abort {
+                return Ok(());
+            }
+            if state.publish_aborted_object {
+                state
+                    .objects
+                    .insert((bucket.to_string(), key.to_string()), b"discarded".to_vec());
+            }
+        }
         FakeS3::abort_multipart_upload(self, bucket, key, upload_id).await
     }
     async fn list_multipart_uploads(
@@ -703,6 +749,57 @@ fn observed<T>(status: u16, value: T) -> ProtocolS3Response<T> {
 
 #[async_trait]
 impl ProtocolCompatibilityRegressionPort for FakeS3 {
+    async fn list_objects_v2_page(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: &str,
+        max_keys: i32,
+        continuation_token: Option<&str>,
+    ) -> Result<ProtocolS3Response<ProtocolListObjectsPage>, ProtocolS3Error> {
+        let mut entries = BTreeSet::new();
+        for key in self.list_objects(bucket).await? {
+            if let Some(suffix) = key.strip_prefix(prefix) {
+                match suffix.split_once(delimiter) {
+                    Some((dir, _)) => entries.insert((format!("{prefix}{dir}{delimiter}"), true)),
+                    None => entries.insert((key, false)),
+                };
+            }
+        }
+        let mut entries: Vec<_> = entries.into_iter().collect();
+        if self.0.lock().expect("state").reverse_listing_order {
+            entries.reverse();
+        }
+        let offset: usize = continuation_token.map_or(0, |token| {
+            token
+                .strip_prefix("cursor:")
+                .expect("issued token")
+                .parse()
+                .expect("offset")
+        });
+        let end = (offset + max_keys as usize).min(entries.len());
+        let mut page = ProtocolListObjectsPage {
+            keys: Vec::new(),
+            common_prefixes: Vec::new(),
+            key_count: Some((end - offset) as i32),
+            is_truncated: Some(end < entries.len()),
+            next_continuation_token: (end < entries.len()).then(|| format!("cursor:{end}")),
+        };
+        for (name, grouped) in entries.into_iter().skip(offset).take(end - offset) {
+            if grouped {
+                page.common_prefixes.push(name);
+            } else {
+                page.keys.push(name);
+            }
+        }
+        if offset == max_keys as usize
+            && let Some(change) = self.0.lock().expect("state").change_second_listing_page
+        {
+            change(prefix, &mut page);
+        }
+        Ok(observed(200, page))
+    }
+
     async fn enable_bucket_logging(
         &self,
         bucket: &str,
@@ -1157,6 +1254,23 @@ async fn every_native_compatibility_case_passes_and_cleans() {
             "{case_id}: {:?}",
             execution.report.failure
         );
+        if case_id == COMPAT_LIST_OBJECTS_BASIC {
+            let pages: Vec<_> = execution
+                .report
+                .assertions
+                .iter()
+                .filter(|entry| entry.operation.starts_with("list-objects-delimited-page-"))
+                .collect();
+            assert_eq!(pages.len(), 3);
+            for (index, entry) in pages.iter().enumerate() {
+                assert_eq!(
+                    entry.operation,
+                    format!("list-objects-delimited-page-{}", index + 1)
+                );
+                assert_eq!(entry.http_status, Some(200));
+                assert_eq!(entry.request_id.as_deref(), Some("fake-200"));
+            }
+        }
         if case_id == COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE {
             let log_target = namer.bucket(case_id, 1).expect("log target");
             let prefix = format!("cases/{case_id}/");
@@ -1200,8 +1314,110 @@ async fn run_case_with_state(case_id: &str, state: State) -> (ProtocolCaseStatus
         cleanup.succeeded,
         "cleanup must succeed even after regression failure"
     );
-    assert!(state.lock().expect("state").buckets.is_empty());
+    let current = state.lock().expect("state");
+    assert!(current.buckets.is_empty());
+    assert!(current.objects.is_empty());
+    assert!(current.versions.is_empty());
+    assert!(current.multipart_uploads.is_empty());
     (execution.report.status, execution.report.failure)
+}
+
+#[tokio::test]
+async fn versioning_detects_unreadable_history_and_incorrect_marker_removal() {
+    for (expected, state) in [
+        (
+            "unexpected version history under delete marker",
+            State {
+                misreport_version_under_marker: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "get-version-0-under-delete-marker",
+            State {
+                hide_versions_under_marker: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "did not restore the preceding version",
+            State {
+                change_versions_after_marker_removal: Some(|versions| versions.reverse()),
+                ..Default::default()
+            },
+        ),
+        (
+            "unexpected version history after marker removal",
+            State {
+                change_versions_after_marker_removal: Some(|versions| {
+                    versions[0].id.push_str("-changed")
+                }),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let (status, failure) = run_case_with_state(COMPAT_VERSIONING_HEAD_REMOVAL, state).await;
+        assert_eq!(status, ProtocolCaseStatus::Failed, "{expected}");
+        assert!(
+            failure
+                .as_deref()
+                .is_some_and(|message| message.contains(expected)),
+            "{failure:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn delimited_listing_detects_wrong_pages_and_cleans_after_failure() {
+    type ChangePage = fn(&str, &mut ProtocolListObjectsPage);
+    let regressions: &[(&str, ChangePage)] = &[
+        ("expected Contents", |prefix, page| {
+            page.keys[0] = format!("{prefix}a")
+        }),
+        ("expected CommonPrefixes", |prefix, page| {
+            page.common_prefixes[0] = format!("{prefix}b/")
+        }),
+        ("omitted entries", |_, page| page.is_truncated = Some(false)),
+        ("MaxKeys", |_, page| page.keys.push("extra".to_string())),
+        ("KeyCount", |_, page| page.key_count = Some(1)),
+        ("omitted IsTruncated", |_, page| page.is_truncated = None),
+        ("omitted NextContinuationToken", |_, page| {
+            page.next_continuation_token = None
+        }),
+        ("repeated a continuation token", |_, page| {
+            page.next_continuation_token = Some("cursor:2".to_string())
+        }),
+    ];
+    for &(expected, change) in regressions {
+        let state = State {
+            change_second_listing_page: Some(change),
+            ..State::default()
+        };
+        let (status, failure) = run_case_with_state(COMPAT_LIST_OBJECTS_BASIC, state).await;
+        assert_eq!(status, ProtocolCaseStatus::Failed, "{expected}");
+        assert!(
+            failure
+                .as_deref()
+                .is_some_and(|message| message.contains(expected)),
+            "{failure:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn delimited_listing_rejects_complete_results_in_reverse_order() {
+    let state = State {
+        reverse_listing_order: true,
+        ..State::default()
+    };
+    let (status, failure) = run_case_with_state(COMPAT_LIST_OBJECTS_BASIC, state).await;
+    assert_eq!(status, ProtocolCaseStatus::Failed);
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|message| message.contains("page-1 expected Contents")),
+        "{failure:?}"
+    );
 }
 
 #[tokio::test]
@@ -1232,6 +1448,56 @@ async fn conditional_writes_detect_ignored_preconditions_and_mutated_payloads() 
         let (status, failure) = run_case_with_state(COMPAT_OBJECT_CONDITIONAL_WRITES, state).await;
         assert_eq!(status, ProtocolCaseStatus::Failed, "{label}: {failure:?}");
     }
+}
+
+#[tokio::test]
+async fn multipart_replacement_and_abort_require_the_expected_bytes_and_errors() {
+    for (operation, state) in [
+        (
+            "replacement part",
+            State {
+                keep_original_part: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "complete-multipart-upload-after-abort",
+            State {
+                ignore_abort: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "get-object-after-multipart-abort",
+            State {
+                publish_aborted_object: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "expected HTTP status",
+            State {
+                missing_upload_http_status: Some(500),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let (status, failure) = run_case_with_state(COMPAT_MULTIPART_UPLOAD_SMALL, state).await;
+        assert_eq!(status, ProtocolCaseStatus::Failed, "{operation}");
+        assert!(
+            failure
+                .as_deref()
+                .is_some_and(|message| message.contains(operation)),
+            "{failure:?}"
+        );
+    }
+
+    let embedded = State {
+        missing_upload_http_status: Some(200),
+        ..Default::default()
+    };
+    let (status, failure) = run_case_with_state(COMPAT_MULTIPART_UPLOAD_SMALL, embedded).await;
+    assert_eq!(status, ProtocolCaseStatus::Passed, "{failure:?}");
 }
 
 #[tokio::test]

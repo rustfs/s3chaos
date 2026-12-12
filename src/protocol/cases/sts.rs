@@ -173,6 +173,7 @@ where
         "sts-session",
         "list-bucket-with-expired-token",
         &fixture.bucket,
+        None,
         ProtocolAssertionClass::ExpiredToken,
         || async { session_s3.list_objects(&fixture.bucket).await.map(|_| ()) },
     )

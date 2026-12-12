@@ -71,6 +71,7 @@ pub enum ProtocolAssertionClass {
     NoSuchBucket,
     NoSuchBucketPolicy,
     NoSuchKey,
+    NoSuchUpload,
     NoSuchPublicAccessBlockConfiguration,
     MalformedPolicy,
     ExpiredToken,
@@ -87,6 +88,7 @@ impl ProtocolAssertionClass {
             "BadDigest" | "InvalidDigest" => Self::BadDigest,
             "NotImplemented" => Self::NotImplemented,
             "NoSuchBucket" => Self::NoSuchBucket,
+            "NoSuchUpload" => Self::NoSuchUpload,
             "NoSuchBucketPolicy" => Self::NoSuchBucketPolicy,
             "NoSuchPublicAccessBlockConfiguration" => Self::NoSuchPublicAccessBlockConfiguration,
             "NoSuchKey" | "NotFound" => Self::NoSuchKey,
@@ -99,7 +101,8 @@ impl ProtocolAssertionClass {
 
     /// Multi-Object `DeleteObjects` (`POST /?delete`) returns HTTP 200 with per-key
     /// `<Error><Code>AccessDenied</Code>` entries in `<DeleteResult>`, or HTTP 403 when rejected
-    /// before per-key evaluation. STS `InvalidClientTokenId` uses 403 while S3 `InvalidToken` uses 400.
+    /// before per-key evaluation. CompleteMultipartUpload can embed an error after sending HTTP 200.
+    /// STS `InvalidClientTokenId` uses 403 while S3 `InvalidToken` uses 400.
     pub fn allows_http_status(
         self,
         operation: &str,
@@ -112,7 +115,11 @@ impl ProtocolAssertionClass {
                 matches!(status, Some(200 | 403))
             }
             Self::AccessDenied => status == Some(403),
+            Self::NoSuchUpload if operation.starts_with("complete-multipart-upload") => {
+                matches!(status, Some(200 | 404))
+            }
             Self::NoSuchBucket
+            | Self::NoSuchUpload
             | Self::NoSuchBucketPolicy
             | Self::NoSuchKey
             | Self::NoSuchPublicAccessBlockConfiguration => status == Some(404),
@@ -139,7 +146,11 @@ impl ProtocolAssertionClass {
             Self::Ok => "2xx (or omitted on SDK success)",
             Self::AccessDenied if operation.starts_with("delete-objects") => "200 or 403",
             Self::AccessDenied => "403",
+            Self::NoSuchUpload if operation.starts_with("complete-multipart-upload") => {
+                "200 or 404"
+            }
             Self::NoSuchBucket
+            | Self::NoSuchUpload
             | Self::NoSuchBucketPolicy
             | Self::NoSuchKey
             | Self::NoSuchPublicAccessBlockConfiguration => "404",

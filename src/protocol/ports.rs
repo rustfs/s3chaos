@@ -162,6 +162,15 @@ pub struct ProtocolListObjectsResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolListObjectsPage {
+    pub keys: Vec<String>,
+    pub common_prefixes: Vec<String>,
+    pub key_count: Option<i32>,
+    pub is_truncated: Option<bool>,
+    pub next_continuation_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolCompletedPart {
     pub part_number: i32,
     pub etag: String,
@@ -503,11 +512,20 @@ pub trait ProtocolBucketConfigPort: Send + Sync {
     async fn delete_public_access_block(&self, bucket: &str) -> Result<(), ProtocolS3Error>;
 }
 
-/// Targeted compatibility regression probes covering conditional writes (`If-None-Match` /
+/// Targeted compatibility regression probes covering listing pagination, conditional writes (`If-None-Match` /
 /// `If-Match`), declared multipart checksum enforcement (`rustfs/backlog#3434`), and
 /// bucket subresource `DELETE` (`rustfs/backlog#3473`).
 #[async_trait]
 pub trait ProtocolCompatibilityRegressionPort: Send + Sync {
+    async fn list_objects_v2_page(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: &str,
+        max_keys: i32,
+        continuation_token: Option<&str>,
+    ) -> Result<ProtocolS3Response<ProtocolListObjectsPage>, ProtocolS3Error>;
+
     async fn put_object_conditional(
         &self,
         bucket: &str,

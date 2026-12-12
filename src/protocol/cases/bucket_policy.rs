@@ -555,6 +555,7 @@ where
         "admin",
         "put-malformed-bucket-policy",
         &fixture.bucket,
+        None,
         ProtocolAssertionClass::MalformedPolicy,
         || async {
             admin_s3
@@ -579,6 +580,7 @@ where
         "admin",
         "get-bucket-policy-after-malformed-policy",
         &fixture.bucket,
+        None,
         ProtocolAssertionClass::NoSuchBucketPolicy,
         || async {
             admin_s3

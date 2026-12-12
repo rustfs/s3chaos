@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
 
 use crate::protocol::{
     cases::{
         CaseContext,
-        authz::{expect_error_class, expect_eventual_ok},
+        authz::{expect_error_class, expect_eventual_ok, expect_ok},
     },
     fixture::{
         naming::ProtocolResourceNamer,
@@ -65,17 +66,16 @@ pub(super) async fn run_head_removal(
         .filter(|version| version.key == key && !version.delete_marker)
         .collect::<Vec<_>>();
     ensure!(versions.len() == 5, "expected five object versions");
-    let mut latest_version_id = None;
-    for version in &versions {
-        if s3
+    let mut version_ids = BTreeMap::new();
+    for version in versions {
+        let body = s3
             .get_object_version(&bucket, &key, &version.version_id)
-            .await?
-            == b"version-4"
-        {
-            latest_version_id = Some(version.version_id.clone());
-        }
+            .await?;
+        version_ids.insert(body, version.version_id);
     }
-    let latest_version_id = latest_version_id.context("latest object version was not found")?;
+    let latest_version_id = version_ids
+        .remove(b"version-4".as_slice())
+        .context("latest object version was not found")?;
     s3.delete_object_version(&bucket, &key, &latest_version_id)
         .await?;
     ensure!(
@@ -88,26 +88,93 @@ pub(super) async fn run_head_removal(
         "admin",
         "get-object-after-delete-marker",
         &bucket,
+        Some(&key),
         ProtocolAssertionClass::NoSuchKey,
         || async { s3.get_object(&bucket, &key).await.map(|_| ()) },
     )
     .await?;
     let after_delete = s3.list_object_versions(&bucket).await?;
+    let mut reported_ids: Vec<_> = after_delete
+        .iter()
+        .filter(|version| version.key == key && !version.delete_marker)
+        .map(|version| &version.version_id)
+        .collect();
+    let mut surviving_ids: Vec<_> = version_ids.values().collect();
+    reported_ids.sort_unstable();
+    surviving_ids.sort_unstable();
     ensure!(
-        after_delete
-            .iter()
-            .filter(|version| version.key == key && !version.delete_marker)
-            .count()
-            == 4,
-        "version delete changed the remaining version count"
+        reported_ids == surviving_ids,
+        "unexpected version history under delete marker"
     );
+    let mut markers = after_delete
+        .iter()
+        .filter(|version| version.key == key && version.delete_marker);
+    let marker = markers.next().context("missing delete marker")?;
     ensure!(
-        after_delete
-            .iter()
-            .filter(|version| version.key == key && version.delete_marker)
-            .count()
-            == 1,
+        markers.next().is_none(),
         "deleting the current object did not create exactly one delete marker"
+    );
+    for index in 0..4 {
+        let expected = format!("version-{index}");
+        let version_id = version_ids
+            .get(expected.as_bytes())
+            .with_context(|| format!("missing stored version for {expected}"))?;
+        let body = expect_ok(
+            context,
+            "admin",
+            &format!("get-version-{index}-under-delete-marker"),
+            &bucket,
+            Some(&key),
+            || s3.get_object_version(&bucket, &key, version_id),
+        )
+        .await?;
+        ensure!(
+            body == expected.as_bytes(),
+            "delete marker changed the bytes returned for {expected}"
+        );
+    }
+    expect_ok(
+        context,
+        "admin",
+        "delete-current-marker-by-version-id",
+        &bucket,
+        Some(&key),
+        || s3.delete_object_version(&bucket, &key, &marker.version_id),
+    )
+    .await?;
+    let restored = expect_ok(
+        context,
+        "admin",
+        "get-object-after-marker-removal",
+        &bucket,
+        Some(&key),
+        || s3.get_object(&bucket, &key),
+    )
+    .await?;
+    ensure!(
+        restored == b"version-3",
+        "removing the delete marker did not restore the preceding version"
+    );
+    let history = expect_ok(
+        context,
+        "admin",
+        "list-object-versions-after-marker-removal",
+        &bucket,
+        None,
+        || s3.list_object_versions(&bucket),
+    )
+    .await?;
+    let mut entries: Vec<_> = history
+        .into_iter()
+        .filter(|version| version.key == key)
+        .map(|version| (version.version_id, version.delete_marker))
+        .collect();
+    let mut expected: Vec<_> = version_ids.into_values().map(|id| (id, false)).collect();
+    entries.sort_unstable();
+    expected.sort_unstable();
+    ensure!(
+        entries == expected,
+        "unexpected version history after marker removal: expected {expected:?}, received {entries:?}"
     );
     Ok(())
 }

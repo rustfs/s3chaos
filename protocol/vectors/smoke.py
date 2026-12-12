@@ -118,46 +118,55 @@ def check_inventory(list_page, collection, expected, **parameters):
     raise VectorMismatch("Inventory exceeded the smoke test's 32-page budget")
 
 
-def check_vectors(operation, rows, expected):
+def check_vectors(operation, rows, expected, fields=("data", "metadata")):
     by_key = {row["key"]: row for row in rows}
     if len(by_key) != len(rows) or set(by_key) != set(expected):
         raise VectorMismatch(f"{operation} returned duplicate, missing, or unexpected vector keys")
     for key, wanted in expected.items():
         for field in ("data", "metadata"):
-            if by_key[key].get(field) != wanted[field]:
+            if field not in fields:
+                if field in by_key[key]:
+                    raise VectorMismatch(f"{operation} returned unrequested {field} for {key}")
+            elif by_key[key].get(field) != wanted[field]:
                 raise VectorMismatch(f"{operation} returned incorrect {field} for {key}")
 
 
-def check_listing(client, target, expected):
-    rows = []
+def listing_pages(client, target):
     tokens = set()
     page_args = {}
-    for page_number in range(1, 33):
+    for _ in range(32):
         page = client.list_vectors(
             **target, maxResults=1, returnData=True, returnMetadata=True, **page_args
         )
         check_status(page)
         if len(page["vectors"]) > 1:
             raise VectorMismatch("ListVectors exceeded maxResults")
-        rows.extend(page["vectors"])
         token = page.get("nextToken")
+        if token is not None and (not isinstance(token, str) or not token or token in tokens):
+            raise VectorMismatch("ListVectors returned an invalid or repeated nextToken")
+        yield page["vectors"]
         if token is None:
-            check_vectors("ListVectors", rows, expected)
-            return page_number
-        if not token or token in tokens:
-            raise VectorMismatch("ListVectors returned an empty or repeated nextToken")
+            return
         tokens.add(token)
         page_args = {"nextToken": token}
     raise VectorMismatch("ListVectors exceeded the smoke test's 32-page budget")
 
 
-def check_query(reply, metric, expected):
+def check_listing(pages, expected):
+    pages = list(pages)
+    check_vectors("ListVectors", [row for page in pages for row in page], expected)
+    return len(pages)
+
+
+def check_query(reply, metric, expected, metadata=None):
+    if metadata is None:
+        metadata = {"group": "sample"}
     check_status(reply)
     rows = reply["vectors"]
     if reply.get("distanceMetric") != metric or [v["key"] for v in rows] != [key for key, _ in expected]:
         raise VectorMismatch("QueryVectors returned an incorrect metric, filter result, or ranking")
     for row, (key, distance) in zip(rows, expected, strict=True):
-        if row.get("metadata") != {"group": "sample"}:
+        if row.get("metadata") != metadata:
             raise VectorMismatch(f"QueryVectors returned incorrect metadata for {row['key']}")
         value = row.get("distance")
         finite = type(value) in (float, int) and -sys.float_info.max <= value <= sys.float_info.max
@@ -165,6 +174,102 @@ def check_query(reply, metric, expected):
             raise VectorMismatch(f"QueryVectors returned an incorrect distance for {key}",
                                  key=key, expected_distance=distance, actual_distance=value if finite else None)
     return [{"key": row["key"], "distance": row["distance"]} for row in rows]
+
+
+def check_snapshot(client, target, metric, near, expected, query, report):
+    checks = report["checks"]
+    try:
+        phase = "PutVectors before snapshot listing"
+        check_status(client.put_vectors(**target, vectors=[near]))
+        before = expected | {"near": near}
+        phase = "ListVectors before snapshot mutations"
+        pages = listing_pages(client, target)
+        first_page = next(pages)
+        # Choose unread keys independently of the service's listing order.
+        unread = sorted(before.keys() - {row["key"] for row in first_page})
+        updated_key, deleted_key = unread[:2]
+        updated = vector(updated_key, [0.0, 1.0], "current")
+        inserted = vector("inserted", [1.0, 0.0], "current")
+        phase = "PutVectors during snapshot listing"
+        check_status(client.put_vectors(**target, vectors=[updated, inserted]))
+        phase = "DeleteVectors during snapshot listing"
+        check_status(client.delete_vectors(**target, keys=[deleted_key]))
+        checks["snapshot_mutations"] = {
+            "updated_key": updated_key, "deleted_key": deleted_key, "inserted_key": inserted["key"],
+        }
+        phase = "ListVectors continuing the original snapshot"
+        checks["snapshot_list_pages"] = check_listing([first_page, *pages], before)
+        phase = "ListVectors on a fresh snapshot"
+        after = before | {updated_key: updated, inserted["key"]: inserted}
+        del after[deleted_key]
+        checks["fresh_list_pages"] = check_listing(listing_pages(client, target), after)
+        phase = "QueryVectors after snapshot mutations"
+        current = query | {"topK": len(after), "filter": {"group": {"$nin": ["sample", "excluded"]}}}
+        distance = 1.0 if metric == "cosine" else math.sqrt(2)
+        checks["fresh_query"] = check_query(
+            client.query_vectors(**current), metric, [(inserted["key"], 0.0), (updated_key, distance)], {"group": "current"},
+        )
+        return after
+    except Exception as exc:
+        report["failure"] = failure(phase, exc)
+        return None
+
+
+def check_batches(client, target, metric, survivors, report):
+    checks = report["checks"]
+    records = [
+        {"key": f"bulk-{n:03}", "data": {"float32": [float(n + 1), 1.0]},
+         "metadata": {"group": "bulk", "number": n, "even": n % 2 == 0}}
+        for n in range(500)
+    ]
+    keys = [row["key"] for row in records]
+    phase = "PutVectors maximum batch"
+    try:
+        check_status(client.put_vectors(**target, vectors=records))
+        checks["batch_put_count"] = len(records)
+        phase = "PutVectors mixed batch with invalid dimension"
+        invalid = [vector(keys[0], [1.0, 2.0], "replacement"), vector("new-prefix", [3.0, 4.0], "new"),
+                   vector("wrong-dimension", [1.0], "invalid")]
+        checks["invalid_dimension_status"] = expect_error(
+            client.put_vectors, client.exceptions.ValidationException, 400, **target, vectors=invalid,
+        )
+        phase = "GetVectors after rejected batch"
+        for start in range(0, len(records), 100):
+            batch = records[start:start + 100]
+            expected = {row["key"]: row for row in batch}
+            reply = client.get_vectors(**target, keys=list(expected), returnData=True, returnMetadata=True)
+            check_vectors(phase, check_status(reply)["vectors"], expected)
+        pending = [row["key"] for row in invalid[1:]]
+        reply = client.get_vectors(**target, keys=pending, returnData=True, returnMetadata=True)
+        check_vectors(phase, check_status(reply)["vectors"], {})
+        checks["batch_readback_count"] = len(records)
+
+        phase = "GetVectors field projections"
+        sample = {row["key"]: row for row in records[:2]}
+        for fields, options in (((), {}), (("data",), {"returnData": True}), (("metadata",), {"returnMetadata": True})):
+            reply = client.get_vectors(**target, keys=[*sample, "absent"], **options)
+            check_vectors(phase, check_status(reply)["vectors"], sample, fields)
+        checks["get_projections"] = ["keys", "data", "metadata"]
+
+        phase = "QueryVectors compound metadata filter"
+        winner = records[498]
+        reply = client.query_vectors(
+            **target, topK=2, queryVector=winner["data"], returnMetadata=True, returnDistance=True,
+            filter={"$and": [{"number": {"$gte": 498}}, {"even": {"$eq": True}}]},
+        )
+        checks["compound_query"] = check_query(reply, metric, [(winner["key"], 0.0)], winner["metadata"])
+
+        phase = "DeleteVectors maximum batch"
+        check_status(client.delete_vectors(**target, keys=keys))
+        phase = "ListVectors after maximum batch deletion"
+        checks["batch_delete_pages"] = check_listing(listing_pages(client, target), survivors)
+        checks["batch_delete_count"] = len(keys)
+        phase = "DeleteVectors repeated and missing keys"
+        check_status(client.delete_vectors(**target, keys=[keys[0], keys[-1], "absent"]))
+        phase = "ListVectors after batch deletions"
+        checks["post_batch_delete_pages"] = check_listing(listing_pages(client, target), survivors)
+    except Exception as exc:
+        report["failure"] = failure(phase, exc)
 
 
 def run_index(client, bucket, metric):
@@ -229,7 +334,7 @@ def run_index(client, bucket, metric):
         check_vectors(phase, check_status(client.get_vectors(**target, **read_args))["vectors"], expected)
         report["checks"]["upsert_readback_keys"] = len(expected)
         phase = "ListVectors after upsert"
-        report["checks"]["upsert_list_pages"] = check_listing(client, target, expected)
+        report["checks"]["upsert_list_pages"] = check_listing(listing_pages(client, target), expected)
         phase = "QueryVectors after upsert"
         query = {
             **target, "topK": 2, "queryVector": {"float32": [1.0, 0.0]},
@@ -247,10 +352,14 @@ def run_index(client, bucket, metric):
         check_vectors(phase, check_status(client.get_vectors(**target, **read_args))["vectors"], expected)
         report["checks"]["remaining_keys"] = len(expected)
         phase = "ListVectors after delete"
-        report["checks"]["delete_list_pages"] = check_listing(client, target, expected)
+        report["checks"]["delete_list_pages"] = check_listing(listing_pages(client, target), expected)
         phase = "QueryVectors after delete"
         survivors = [(key, distance) for key, distance in neighbors if key != "near"]
         report["checks"]["delete_query"] = check_query(client.query_vectors(**query), metric, survivors)
+
+        after = check_snapshot(client, target, metric, near, expected, query, report)
+        if after is not None:
+            check_batches(client, target, metric, after, report)
     except Exception as exc:
         report["failure"] = failure(phase, exc)
         if phase == "CreateIndex" and report["failure"].get("http_status") == 409:

@@ -72,6 +72,7 @@ pub(super) async fn run_public_access_block(
         "admin",
         "get-public-access-block-after-delete",
         &bucket,
+        None,
         ProtocolAssertionClass::NoSuchPublicAccessBlockConfiguration,
         || async { s3.get_public_access_block(&bucket).await.map(|_| ()) },
     )

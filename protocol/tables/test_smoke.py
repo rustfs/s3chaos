@@ -1,14 +1,31 @@
 import unittest
+from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from pyiceberg.exceptions import CommitFailedException
+from pyiceberg.schema import Schema
 from pyiceberg.table.locations import load_location_provider
+from pyiceberg.types import LongType, NestedField, StringType
 
 from protocol.tables.smoke import run, SmokeFailure, step
 
 
 class TablesSmokeTest(unittest.TestCase):
+    @staticmethod
+    def scan(rows):
+        scan = Mock()
+        scan.to_arrow.return_value.to_pylist.return_value = rows
+        return scan
+
+    def table(self):
+        table = Mock()
+        table.io.properties = {'s3.endpoint': self.endpoint}
+        table.location.return_value = 's3://sdk-warehouse/example'
+        table.metadata_location = 's3://sdk-warehouse/example/metadata/table.json'
+        table.location_provider.return_value = load_location_provider(table.location(), {})
+        return table
+
     def setUp(self):
         self.catalog = Mock()
         self.endpoint = 'http://localhost:9000'
@@ -16,19 +33,15 @@ class TablesSmokeTest(unittest.TestCase):
         self.catalog.uri = self.endpoint + '/iceberg'
         self.catalog.properties = {'prefix': self.warehouse, 'warehouse': self.warehouse, 's3.endpoint': self.endpoint}
         self.arrow = Mock()
+        self.arrow.Table.from_pylist.side_effect = lambda rows, schema: rows
         self.properties = {}
         self.catalog.create_namespace.side_effect = lambda namespace, properties: self.properties.update(properties)
         self.catalog.namespace_exists.return_value = False
         self.catalog.load_namespace_properties.return_value = self.properties
         self.catalog.table_exists.return_value = False
-        first, self.second = Mock(), Mock()
-        self.catalog.load_table.side_effect = [first, self.second, self.second]
-        for table in (self.catalog.create_table.return_value, first, self.second):
-            table.io.properties = {'s3.endpoint': self.endpoint}
-            table.location.return_value = 's3://sdk-warehouse/example'
-            table.metadata_location = 's3://sdk-warehouse/example/metadata/table.json'
-            table.location_provider.return_value = load_location_provider(table.location(), {})
-        self.second.properties = {}
+        self.catalog.create_table.return_value = self.table()
+        self.first, self.second = self.table(), self.table()
+        self.second.properties = {'commit.retry.num-retries': '0'}
 
         def conditional_commit(table, requirements, updates):
             self.assertEqual(requirements[0].ref, 'main')
@@ -39,16 +52,83 @@ class TablesSmokeTest(unittest.TestCase):
             cause.response = SimpleNamespace(status_code=409)
             raise CommitFailedException('snapshot conflict') from cause
         self.catalog.commit_table.side_effect = conditional_commit
-        first.current_snapshot.return_value = SimpleNamespace(snapshot_id=11)
+        self.first.current_snapshot.return_value = SimpleNamespace(snapshot_id=11)
         self.second.current_snapshot.return_value = SimpleNamespace(snapshot_id=12, parent_snapshot_id=11)
-        first_rows = [{'id': 1, 'value': 'alpha'}, {'id': 2, 'value': 'beta'}]
-        latest_rows = first_rows + [{'id': 3, 'value': 'gamma'}]
-        first.scan.return_value.to_arrow.return_value.to_pylist.return_value = first_rows
+        self.first_rows = [{'id': 1, 'value': 'alpha'}, {'id': 2, 'value': 'beta'}]
+        self.base_rows = self.first_rows + [{'id': 3, 'value': 'gamma'}]
+        self.first.scan.return_value.to_arrow.return_value.to_pylist.return_value = self.first_rows
         self.current = Mock()
         self.historical = Mock()
-        self.current.to_arrow.return_value.to_pylist.return_value = list(reversed(latest_rows))
-        self.historical.to_arrow.return_value.to_pylist.return_value = first_rows
+        self.current.to_arrow.return_value.to_pylist.return_value = list(reversed(self.base_rows))
+        self.historical.to_arrow.return_value.to_pylist.return_value = self.first_rows
         self.second.scan.side_effect = lambda snapshot_id: {None: self.current, 11: self.historical}[snapshot_id]
+        self.peer = self.enterContext(patch('protocol.tables.smoke.make_catalog')).return_value
+        self.prepare_race(winner=0)
+
+    def prepare_race(self, winner):
+        self.conflict_status = 409
+        self.outcomes = ['conflict', 'conflict']
+        self.outcomes[winner] = 'acknowledged'
+        barrier = Barrier(2, timeout=5)
+
+        def commit(i):
+            barrier.wait()
+            if self.outcomes[i] == 'conflict':
+                cause = RuntimeError()
+                cause.response = SimpleNamespace(status_code=self.conflict_status)
+                raise CommitFailedException('snapshot conflict') from cause
+
+        self.writers = [self.table(), self.table()]
+        for i, writer in enumerate(self.writers):
+            writer.current_snapshot.return_value = self.second.current_snapshot.return_value
+            writer.properties = self.second.properties
+            writer.transaction.return_value.commit_transaction.side_effect = lambda i=i: commit(i)
+
+        self.writer_rows = [{'id': 4, 'value': 'writer-a'}, {'id': 5, 'value': 'writer-b'}]
+        acknowledged = SimpleNamespace(snapshot_id=13, parent_snapshot_id=12)
+        retried = SimpleNamespace(snapshot_id=14, parent_snapshot_id=13)
+        self.intermediate = self.table()
+        self.intermediate.current_snapshot.side_effect = [acknowledged, retried]
+        winning_rows = self.base_rows + [self.writer_rows[winner]]
+        self.intermediate.scan.return_value.to_arrow.return_value.to_pylist.return_value = winning_rows
+        self.final_rows = {11: self.first_rows, 12: self.base_rows, 13: winning_rows,
+                           None: list(reversed(self.base_rows + self.writer_rows))}
+        self.final = self.table()
+        self.final.current_snapshot.return_value = retried
+        self.final.scan.side_effect = lambda snapshot_id: self.scan(self.final_rows[snapshot_id])
+        evolution = self.prepare_schema_evolution()
+        for i, catalog in enumerate((self.catalog, self.peer)):
+            sequence = [self.first, self.second, self.second] if i == 0 else []
+            sequence.append(self.writers[i])
+            if i != winner:
+                sequence.append(self.intermediate)
+            catalog.load_table.side_effect = sequence + [self.final] + (evolution if i == 0 else [])
+
+    def prepare_schema_evolution(self):
+        original = Schema(NestedField(1, 'id', LongType(), required=False),
+                          NestedField(2, 'value', StringType(), required=False), schema_id=0)
+        self.final.schema.return_value = original
+        self.added = self.table()
+        self.renamed = self.table()
+        self.evolved = self.table()
+        schemas = {0: original}
+        for index, (table, name) in enumerate(((self.added, 'source'), (self.renamed, 'origin')), 1):
+            schemas[index] = Schema(*original.fields, NestedField(3, name, StringType(), required=False), schema_id=index)
+            table.schema.return_value = schemas[index]
+        self.added.current_snapshot.return_value = SimpleNamespace(snapshot_id=15, parent_snapshot_id=14, schema_id=1)
+        self.evolved.current_snapshot.return_value = SimpleNamespace(snapshot_id=16, parent_snapshot_id=15, schema_id=2)
+        self.evolved.schemas.return_value = schemas
+        self.evolved.refs.return_value = {'before_schema_change': SimpleNamespace(snapshot_id=14, snapshot_ref_type='tag')}
+        original_rows = self.base_rows + self.writer_rows
+        self.evolved_rows = {
+            14: original_rows,
+            15: [dict(row, source=None) for row in original_rows] + [{'id': 6, 'value': 'before-rename', 'source': 'import'}],
+            None: [dict(row, origin=None) for row in original_rows] + [
+                {'id': 6, 'value': 'before-rename', 'origin': 'import'}, {'id': 7, 'value': 'after-rename', 'origin': 'stream'},
+            ],
+        }
+        self.evolved.scan.side_effect = lambda snapshot_id: self.scan(self.evolved_rows[snapshot_id])
+        return [self.final, self.added, self.renamed, self.evolved]
 
     def test_two_commits_include_exact_current_and_historical_rows(self):
         result = run(self.catalog, self.arrow, self.endpoint, self.warehouse)
@@ -58,6 +138,90 @@ class TablesSmokeTest(unittest.TestCase):
         self.assertEqual(result['stale_commit_http_status'], 409)
         self.catalog.drop_table.assert_called_once_with((result['namespace'], 'events'))
         self.catalog.drop_namespace.assert_called_once_with(result['namespace'])
+        self.peer.close.assert_called_once_with()
+        self.assertEqual(self.catalog.create_table.call_args.kwargs['properties'], {'commit.retry.num-retries': '0'})
+        self.final.manage_snapshots.return_value.create_tag.assert_called_once_with(14, 'before_schema_change')
+        self.assertEqual(result['schema_evolution']['schema_ids'], [0, 1, 2])
+        self.assertEqual(result['schema_evolution']['renamed_field_id'], 3)
+        self.assertEqual(result['schema_evolution']['current_rows'], 7)
+
+    def test_both_commit_orders_retry_only_the_conflicted_row_and_scan_all_snapshots(self):
+        for winner in (0, 1):
+            with self.subTest(winner=winner):
+                self.prepare_race(winner)
+                result = run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+                race = result['concurrent_appends']
+                self.assertGreater(race['overlap_ns'], 0)
+                self.assertEqual(race['commits'][winner]['outcome'], 'acknowledged')
+                self.assertEqual(race['commits'][1 - winner]['http_status'], 409)
+                for i, writer in enumerate(self.writers):
+                    writer.transaction.return_value.append.assert_called_once_with([self.writer_rows[i]])
+                self.intermediate.append.assert_called_once_with([self.writer_rows[1 - winner]])
+                self.assertEqual(race['retried_row_id'], self.writer_rows[1 - winner]['id'])
+                self.assertEqual(race['current_rows'], 5)
+                self.assertEqual([race['base_snapshot_id'], race['acknowledged_snapshot_id'], race['retry_snapshot_id']],
+                                 [12, 13, 14])
+                self.assertEqual([call.kwargs['snapshot_id'] for call in self.final.scan.call_args_list],
+                                 [11, 12, 13, None] * 2)
+
+    def test_two_acknowledged_commits_from_the_same_base_fail(self):
+        self.outcomes = ['acknowledged', 'acknowledged']
+        with self.assertRaisesRegex(SmokeFailure, 'one acknowledged commit'):
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+        self.intermediate.append.assert_not_called()
+        self.catalog.drop_namespace.assert_called_once()
+
+    def test_concurrent_conflict_requires_http_409(self):
+        self.conflict_status = 503
+        with self.assertRaisesRegex(SmokeFailure, 'concurrent commit conflict has no HTTP 409'):
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+        self.intermediate.append.assert_not_called()
+
+    def test_disjoint_commit_intervals_cannot_pass(self):
+        with patch('protocol.tables.smoke.monotonic_ns', return_value=1):
+            with self.assertRaisesRegex(SmokeFailure, 'did not overlap'):
+                run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+
+    def test_leaked_conflicting_rows_fail_before_retry(self):
+        self.intermediate.scan.return_value.to_arrow.return_value.to_pylist.return_value += [self.writer_rows[1]]
+        with self.assertRaisesRegex(SmokeFailure, 'row values differ'):
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+        self.intermediate.append.assert_not_called()
+
+    def test_retry_must_preserve_concurrent_snapshot(self):
+        self.final_rows[13] = self.base_rows + [self.writer_rows[1]]
+        with self.assertRaisesRegex(SmokeFailure, 'row values differ for snapshot 13'):
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+
+    def test_duplicate_after_retry_with_same_row_count_fails(self):
+        self.final_rows[None] = self.base_rows + [self.writer_rows[0]] * 2
+        with self.assertRaisesRegex(SmokeFailure, 'row values differ for snapshot current'):
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+
+    def test_renamed_column_must_retain_its_field_id(self):
+        schema = self.renamed.schema.return_value
+        self.renamed.schema.return_value = Schema(*schema.fields[:2], NestedField(4, 'origin', StringType(), required=False))
+        with self.assertRaisesRegex(SmokeFailure, 'renaming the field changed field IDs'):
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+        self.renamed.append.assert_not_called()
+
+    def test_field_value_written_before_rename_survives_under_new_name(self):
+        self.evolved_rows[None][-2]['origin'] = None
+        with self.assertRaisesRegex(SmokeFailure, 'row values differ for snapshot current') as failure:
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+        self.assertEqual(failure.exception.evidence['snapshot_ids'], [11, 12])
+        self.assertEqual(failure.exception.evidence['concurrent_appends']['current_rows'], 5)
+        self.assertNotIn('schema_evolution', failure.exception.evidence)
+        self.catalog.drop_namespace.assert_called_once()
+
+    def test_catalog_must_retain_the_original_schema_and_tag(self):
+        del self.evolved.schemas.return_value[0]
+        with self.assertRaisesRegex(SmokeFailure, 'all three schema versions'):
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+        self.prepare_race(winner=1)
+        self.evolved.refs.return_value['before_schema_change'].snapshot_id = 16
+        with self.assertRaisesRegex(SmokeFailure, 'tag did not preserve'):
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
 
     def test_catalog_override_cannot_move_the_check_to_a_different_deployment(self):
         self.catalog.uri = 'http://another-host/iceberg'
