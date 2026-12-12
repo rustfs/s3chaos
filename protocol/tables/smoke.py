@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 import json
 import os
+import re
 import sys
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -12,6 +13,24 @@ from uuid import uuid4
 
 class SmokeFailure(Exception):
     pass
+
+
+def http_observation(response):
+    if isinstance(response, dict):
+        meta = response.get('ResponseMetadata', {})
+        status = meta.get('HTTPStatusCode')
+        headers = meta.get('HTTPHeaders', {})
+        request_id = meta.get('RequestId') or headers.get('x-amz-request-id')
+        code = response.get('Error', {}).get('Code')
+    else:
+        status = getattr(response, 'status_code', None)
+        request_id = getattr(response, 'headers', {}).get('x-amz-request-id')
+        code = None
+    fields = [f'HTTP {status}'] if type(status) is int else []
+    for label, value in [('code', code), ('request_id', request_id)]:
+        if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9._:/+=-]{1,128}', value):
+            fields.append(f'{label}={value}')
+    return ', '.join(fields)
 
 
 @contextmanager
@@ -23,12 +42,10 @@ def step(name):
     except Exception as exc:
         # SDK exceptions can contain response bodies and signed request details.
         response = getattr(exc, "response", None)
-        if isinstance(response, dict):
-            status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        else:
+        if response is None:
             response = getattr(exc.__cause__, "response", None)
-            status = getattr(response, "status_code", None)
-        http = f", HTTP {status}" if type(status) is int else ""
+        observed = http_observation(response)
+        http = f", {observed}" if observed else ""
         raise SmokeFailure(f"{name} failed ({type(exc).__name__}{http})") from None
 
 

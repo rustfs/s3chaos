@@ -111,7 +111,7 @@ Set `S3CHAOS_ENDPOINT` to the root HTTP(S) URL of a dedicated RustFS
 deployment. Export its test credentials as `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY`, with `AWS_SESSION_TOKEN` for a temporary session.
 Set `AWS_DEFAULT_REGION` to the target region (default `us-east-1`).
-Provision a dedicated table bucket and vector bucket on that deployment.
+Provision a dedicated table bucket and vector bucket on that deployment. Use a test principal authorized to create temporary buckets, manage their tags and policies and exercise the index operations.
 Choose bucket names outside the native suite's reserved fixture prefix (`s3c` by default).
 For example, with an AWS CLI that includes both services:
 
@@ -129,7 +129,7 @@ Each invocation runs three checks:
 | --- | --- |
 | `table-bucket-lifecycle` | Boto3 creates two buckets with one prefix. Listing one bucket per page must return both identities exactly once, matching the individual reads. Each bucket must return the modeled HTTP 404 after deletion. |
 | `iceberg-two-snapshot-readback` | PyIceberg commits two appends and checks their parent relationship. A property update conditioned on the current snapshot must succeed. The same operation conditioned on the previous snapshot must return HTTP 409 and preserve the accepted property, current snapshot and exact rows at both snapshots. |
-| `s3-vectors-readback` | Separate cosine and Euclidean indexes must return the expected distances and rankings after an upsert. The case checks data, metadata, pagination, filters and search results after deletion. |
+| `s3-vectors-readback` | Separate cosine and Euclidean indexes must return the expected distances and rankings after an upsert. The case verifies index settings, data, metadata, pagination, filters and search results after deletion. A separate temporary bucket exercises listing, default index mode, tags and a scoped deny policy. Deleting that policy must restore access. The bucket and both indexes must return 404 after cleanup. |
 
 The run prints its new evidence directory under `target/protocol-data/`.
 It contains `summary.json` and stdout/stderr for each case. The summary
@@ -149,6 +149,12 @@ The `protocol-sdk-data-<run-id>` artifact contains the results, verified
 target fingerprint and candidate provenance. Pull requests run the checkers' offline regression
 tests with `make protocol-data-test`. These three checks exercise normal
 operation; recovery qualification requires observations across a fault.
+
+The candidate workflow runs each native profile with `profile-run PROFILE SUITE --require-all`.
+Set `RUSTFS_PROTOCOL_TEST_RUN_ROOT` to a new directory for each invocation. The runner stores
+the suite evidence in `artifacts/`. When the suite produces its summary, `required-profile.json`
+records the candidate decision and suite exit code alongside that directory. A passing profile
+requires every selected case to pass and all fixtures to be cleaned up.
 
 For release sign-off, use the [release qualification guide](docs/RELEASE_QUALIFICATION.md)
 to select cases, bind reports to the tested build, and record which product guarantees were exercised.

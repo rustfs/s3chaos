@@ -10,14 +10,15 @@ import sys
 from uuid import uuid4
 
 if __package__:
-    from .smoke import SmokeFailure, step
+    from .smoke import SmokeFailure, http_observation, step
 else:
-    from smoke import SmokeFailure, step
+    from smoke import SmokeFailure, http_observation, step
 
 
 def check_status(response, expected, operation):
     if response.get('ResponseMetadata', {}).get('HTTPStatusCode') != expected:
-        raise SmokeFailure(f'{operation} did not return HTTP {expected}')
+        observed = http_observation(response) or 'no response metadata'
+        raise SmokeFailure(f'{operation} did not return HTTP {expected} (observed {observed})')
 
 
 def check_listing(client, prefix, expected):

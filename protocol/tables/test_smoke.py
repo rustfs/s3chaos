@@ -106,6 +106,24 @@ class TablesSmokeTest(unittest.TestCase):
             with step("create namespace"):
                 raise ValueError("signed request details") from cause
 
+    def test_failed_sdk_requests_preserve_request_ids_without_response_bodies(self):
+        for response, expected in [
+            ({'ResponseMetadata': {'HTTPStatusCode': 500, 'RequestId': 'req-001'},
+              'Error': {'Code': 'InternalServerException', 'Message': 'private details'}},
+             'HTTP 500, code=InternalServerException, request_id=req-001'),
+            (SimpleNamespace(status_code=409, headers={'x-amz-request-id': 'req-002'}),
+             'HTTP 409, request_id=req-002'),
+            (SimpleNamespace(status_code=403, headers={'x-amz-request-id': 'private\nheader'}),
+             'HTTP 403'),
+        ]:
+            with self.subTest(expected=expected):
+                error = RuntimeError('private details')
+                error.response = response
+                with self.assertRaises(SmokeFailure) as observed:
+                    with step('SDK request'):
+                        raise error
+                self.assertEqual(str(observed.exception), f'SDK request failed (RuntimeError, {expected})')
+
     def test_same_length_corrupt_historical_rows_fail_and_resources_are_released(self):
         self.historical.to_arrow.return_value.to_pylist.return_value = [{'id': 1, 'value': 'alpha'}] * 2
         with self.assertRaisesRegex(SmokeFailure, 'row values differ for snapshot 11'):
