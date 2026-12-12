@@ -128,8 +128,17 @@ Each invocation runs three checks:
 | Case | Evidence required for a pass |
 | --- | --- |
 | `table-bucket-lifecycle` | Boto3 creates two buckets with one prefix. Listing one bucket per page must return both identities exactly once, matching the individual reads. Each bucket must return the modeled HTTP 404 after deletion. |
-| `iceberg-two-snapshot-readback` | PyIceberg commits two appends and checks their parent relationship. A property update conditioned on the current snapshot must succeed. The same operation conditioned on the previous snapshot must return HTTP 409 and preserve the accepted property, current snapshot and exact rows at both snapshots. |
-| `s3-vectors-readback` | Separate cosine and Euclidean indexes must return the expected distances and rankings after an upsert. The case verifies index settings, data, metadata, pagination, filters and search results after deletion. A separate temporary bucket exercises listing, default index mode, tags and a scoped deny policy. Deleting that policy must restore access. The bucket and both indexes must return 404 after cleanup. |
+| `iceberg-two-snapshot-readback` | Checks exact rows at historical and current snapshots, an accepted metadata update and a stale HTTP 409. Two independent REST clients prepare appends at one base. Exactly one commit succeeds and the other gets HTTP 409. After an explicit retry every row must occur once. A snapshot tag and an optional field survive an add and rename, with stable field identity, historical values and nulls for older rows. |
+| `s3-vectors-readback` | Checks both distance metrics, index settings, tags, policies and deletion. A live pagination session must preserve its original values through inserts, updates and deletes. The current index must expose the new values. A 500-vector batch is read in groups of 100. Mixed valid and invalid dimensions must reject the batch without applying any item. The case also checks field projection, compound filtering and deletion retries. |
+
+For cross-engine checks, provision the DuckDB v1.5.5 CLI and its matching httpfs, avro and iceberg extensions locally. The worker reads PyIceberg snapshots with DuckDB, writes through the REST catalog, and reads the result with PyIceberg. The vector recall workload builds deterministic data, computes exact neighbors independently and reports per-query latency, recall and cleanup for each temporary index:
+
+```bash
+DUCKDB_BIN=/path/to/duckdb target/sdk-clients/bin/python -m protocol.tables.duckdb_readback
+target/sdk-clients/bin/python -m protocol.vectors.recall --rows 1024 --dimension 16 --queries 8 --top-k 10 --min-recall 0.95
+```
+
+For each metric the threshold applies separately to the mean of all unfiltered queries and the mean of all filtered queries. Use `--seed` to repeat a dataset and record index build observations separately when investigating approximate search.
 
 The run prints its new evidence directory under `target/protocol-data/`.
 It contains `summary.json` and stdout/stderr for each case. The summary
@@ -275,6 +284,23 @@ The CLI builds on Linux and macOS. Host storage recovery helpers require Linux
 
 ## Fault-Injection Testing
 
+### Local process recovery across S3, Iceberg and Vectors
+
+On Linux, use the Python SDK environment described above and an executable RustFS build with the three services enabled:
+
+```bash
+make fault-process-recovery PYTHON=target/sdk-clients/bin/python RUSTFS_BINARY=/path/to/rustfs
+```
+
+Each trial uses run-owned loopback processes, four temporary storage directories and fresh test credentials. Trials cover graceful restart, abrupt termination with `SIGKILL`, a `SIGSTOP` pause long enough for a request to time out, restart after replacing one offline storage directory, and discarded successful client replies for conditional S3 PUT, Iceberg append and vector upsert. The distributed `cluster-quorum` trial verifies that four separate processes share one four-member erasure set. It checks a confirmed write through three surviving processes, rejections with two survivors, and recovery through both a restarted and a surviving process. Set `SCENARIO=cluster-quorum` to run it independently. The `kms-lifecycle` trial uses a private local KMS with two generated keys. It checks decryption of both versions after abrupt restart, removes one test key on a separate restart and verifies only its version becomes unreadable, restores the key, and observes expiration of a matching object while its control stays readable and listed. The disk-directory trial checks client-visible recovery. Device-level rebuild has its own [storage scenarios](docs/STORAGE_FAULT_SCENARIOS.md).
+
+With four deployed RustFS nodes, run the [distributed recovery workload](docs/STORAGE_TEST_COVERAGE.md#four-node-distributed-recovery) from a client with access to each direct endpoint. It compares a healthy control with an observed node outage across S3, Iceberg and Vectors.
+
+For two-site replication, run `make fault-process-recovery SCENARIO=replication-outage` with the same Python and RustFS variables. It starts two private, independent deployments, configures a versioned prefix replication rule, writes versions and delete markers with the destination online and offline, then compares the full histories and historical data after reconnection. A key outside the configured prefix must stay absent on the destination.
+
+The checker verifies historical object versions, ranged GET including 416, COPY and REPLACE metadata and tags, delete markers, legal hold and conditional-write reconciliation. It reads exact rows from both Iceberg snapshots and verifies vector coordinates, metadata, inventory and filtered ranking. Each trial writes progress before a fault and before readback. The final JSON records the binary SHA-256, injected event, confirmed data identifiers and per-trial status. The SDK client withholds a known successful response in the lost-reply trial. The RustFS process and disk trials act on the running executable. For complementary deployment tests, see the [coverage guide](docs/STORAGE_TEST_COVERAGE.md).
+
+
 The normal correctness workflow uses one foreground command for all ordinary
 Chaos Mesh scenarios and one foreground command for exactly one device-mapper
 scenario:
@@ -319,7 +345,7 @@ starting the suite. Override the canonical suite with
 Warp plans. The generic `fault-suite-*` targets remain available for custom
 non-static suites, single-attempt storage-recovery suites, and the separate Warp campaign.
 
-Runnable scenario families (44 executable entries): I/O faults (`io-eio`,
+Run `s3chaos list cases --kind fault` to see the current Kubernetes scenario inventory. Runnable families include I/O faults (`io-eio`,
 `io-eio-during-multipart`, `io-read-mistake`, `io-read-only`, `io-latency`,
 `disk-full`, `dm-flakey*`, and the five typed `dm-drop-writes-after-ack-*`
 cases, and `io-eio-same-pod-two-volumes`), network faults (`network-partition-one`,

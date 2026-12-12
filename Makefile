@@ -26,6 +26,7 @@ help:
 	  's3chaos runs                       Browse recorded runs' \
 	  's3chaos console                    Open the local run console' \
 	  'make check                         Format, Clippy, and unit tests' \
+	  'make fault-process-recovery RUSTFS_BINARY=...  Exercise stored data across local process and storage faults' \
 	  'make fault-check                   Check plus fault script and suite validation' \
 	  'make protocol-check                Check plus protocol script validation'
 
@@ -166,4 +167,9 @@ protocol-data-smoke:
 	$(PYTHON) protocol/data_smoke.py
 
 protocol-data-test:
-	$(PYTHON) -m unittest protocol.test_data_smoke protocol.tables.test_buckets protocol.tables.test_smoke protocol.vectors.test_smoke
+	$(PYTHON) -m unittest protocol.test_data_smoke protocol.test_cross_node fault.test_distributed_recovery protocol.tables.test_buckets protocol.tables.test_smoke protocol.tables.test_duckdb_readback protocol.vectors.test_smoke protocol.vectors.test_recall fault.test_local_process_recovery fault.test_local_replication
+
+.PHONY: fault-process-recovery
+fault-process-recovery:
+	@test -n "$(RUSTFS_BINARY)" || (echo "RUSTFS_BINARY must identify the local RustFS executable" >&2; exit 1)
+	$(PYTHON) -m fault.local_process_recovery --binary "$(RUSTFS_BINARY)" $(if $(SCENARIO),--scenario "$(SCENARIO)")

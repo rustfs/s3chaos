@@ -283,6 +283,7 @@ pub(crate) async fn expect_error_class<F, Fut>(
     actor_id: &str,
     operation: &str,
     bucket: &str,
+    object_key: Option<&str>,
     expected: ProtocolAssertionClass,
     mut invoke: F,
 ) -> Result<()>
@@ -303,7 +304,7 @@ where
                     actor_id,
                     operation,
                     bucket,
-                    None,
+                    object_key,
                     expected,
                     actual,
                     Some(error),
@@ -326,7 +327,7 @@ where
                     actor_id,
                     operation,
                     bucket,
-                    None,
+                    object_key,
                     expected,
                     ProtocolAssertionClass::Ok,
                     None,
@@ -842,6 +843,7 @@ mod tests {
             "admin",
             "get-public-access-block-after-delete",
             "bucket",
+            None,
             ProtocolAssertionClass::NoSuchPublicAccessBlockConfiguration,
             || async {
                 Err(ProtocolS3Error {
@@ -870,6 +872,7 @@ mod tests {
                 "actor",
                 "get-object-invalid-token",
                 "bucket",
+                None,
                 ProtocolAssertionClass::InvalidToken,
                 || async {
                     Err(ProtocolS3Error {

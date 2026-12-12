@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::protocol::{
     cases::{
         CaseContext,
-        authz::{expect_eventual_ok, expect_eventual_value, expect_s3_error},
+        authz::{expect_error_class, expect_eventual_ok, expect_eventual_value, expect_s3_error},
     },
     catalog::{
         MULTIPART_CHECKSUM_ERROR_CODES, UPLOAD_PART_CORRUPTED_SHA256_CHECKSUM,
@@ -53,14 +53,38 @@ pub(super) async fn run_upload(
     let object_fixture = plan_object_prefix(case_id, &bucket, &bucket_fixture, registry)?;
     let upload_fixture =
         create_multipart_upload(case_id, &bucket, &key, &bucket_fixture, registry, s3).await?;
-    let etag = s3
-        .upload_part(&bucket, &key, &upload_fixture.upload_id, 1, b"x")
-        .await?;
+    context.current_phase = "assertion".to_string();
+    expect_eventual_value(
+        context,
+        "admin",
+        "upload-part-original",
+        &bucket,
+        Some(&key),
+        || {
+            s3.upload_part(
+                &bucket,
+                &key,
+                &upload_fixture.upload_id,
+                1,
+                b"original part with a longer body",
+            )
+        },
+    )
+    .await?;
+    let replacement = b"replacement";
+    let etag = expect_eventual_value(
+        context,
+        "admin",
+        "upload-part-replacement",
+        &bucket,
+        Some(&key),
+        || s3.upload_part(&bucket, &key, &upload_fixture.upload_id, 1, replacement),
+    )
+    .await?;
     let parts = [ProtocolCompletedPart {
         part_number: 1,
         etag,
     }];
-    context.current_phase = "assertion".to_string();
     expect_eventual_ok(
         context,
         "admin",
@@ -91,10 +115,65 @@ pub(super) async fn run_upload(
     )
     .await?;
     ensure!(
-        body == b"x",
-        "completed multipart object body was incorrect"
+        body == replacement,
+        "completed multipart object did not contain exactly the replacement part"
     );
-    Ok(())
+
+    let aborted_key = format!("cases/{case_id}/aborted");
+    let aborted = create_multipart_upload(
+        case_id,
+        &bucket,
+        &aborted_key,
+        &bucket_fixture,
+        registry,
+        s3,
+    )
+    .await?;
+    let etag = expect_eventual_value(
+        context,
+        "admin",
+        "upload-part-before-abort",
+        &bucket,
+        Some(&aborted_key),
+        || s3.upload_part(&bucket, &aborted_key, &aborted.upload_id, 1, b"discarded"),
+    )
+    .await?;
+    let aborted_parts = [ProtocolCompletedPart {
+        part_number: 1,
+        etag,
+    }];
+    expect_eventual_ok(
+        context,
+        "admin",
+        "abort-multipart-upload",
+        &bucket,
+        Some(&aborted_key),
+        || s3.abort_multipart_upload(&bucket, &aborted_key, &aborted.upload_id),
+    )
+    .await?;
+    expect_error_class(
+        context,
+        "admin",
+        "complete-multipart-upload-after-abort",
+        &bucket,
+        Some(&aborted_key),
+        ProtocolAssertionClass::NoSuchUpload,
+        || s3.complete_multipart_upload(&bucket, &aborted_key, &aborted.upload_id, &aborted_parts),
+    )
+    .await?;
+    expect_s3_error(
+        context,
+        "admin",
+        "get-object-after-multipart-abort",
+        &bucket,
+        Some(&aborted_key),
+        404,
+        ProtocolAssertionClass::NoSuchKey,
+        &["NoSuchKey"],
+        || s3.get_object(&bucket, &aborted_key),
+    )
+    .await?;
+    mark_multipart_upload_completed(registry, &aborted)
 }
 
 pub(crate) fn sha256_checksum_base64(payload: &[u8]) -> String {
