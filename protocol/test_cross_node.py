@@ -23,13 +23,24 @@ class CrossNodeTests(unittest.TestCase):
         self.path = Path(root.name) / "fixtures.json"
         self.run_id = "d" * 32
         self.state = {
-            "schema_version": 1, "run_id": self.run_id, **cross.fixtures(self.run_id), "endpoints": ENDPOINTS,
+            "schema_version": 2, "run_id": self.run_id, **cross.fixtures(self.run_id), "endpoints": ENDPOINTS,
             "region": "us-east-1", "phase": "advanced", "warehouse": "warehouse", "vector_bucket": "vector-bucket",
             "resources": {}, "writes": [
                 {"version_id": "one", "snapshot_id": 91, "writer_node": 1, "vector_keys_written": ["left", "right", "excluded"]},
                 {"version_id": "two", "snapshot_id": 102, "writer_node": 2, "vector_keys_written": ["left"]},
             ],
         }
+
+    def test_bucket_is_outside_native_ownership_and_old_state_can_be_read(self):
+        self.assertFalse(self.state["bucket"].startswith("s3c"))
+        self.state.update(schema_version=1, bucket=f"s3chaos-cross-{self.run_id}")
+        cross.save(self.path, self.state)
+        with patch.object(cross, "verify", return_value={}):
+            self.assertEqual(cross.run("verify", self.path, nodes=[1])["status"], "passed")
+        self.state["bucket"] = "unrelated"
+        cross.save(self.path, self.state)
+        with self.assertRaisesRegex(SmokeFailure, "invalid fixture state"):
+            cross.run("verify", self.path, nodes=[1])
 
     def test_prepare_requires_distinct_origins_and_an_unused_journal(self):
         with patch.object(cross, "create") as create, patch.dict(os.environ, {

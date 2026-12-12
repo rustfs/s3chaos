@@ -89,9 +89,11 @@ def client(service, endpoint, state):
                                       s3={"addressing_style": "path"}))
 
 
-def fixtures(run_id):
+def fixtures(run_id, schema_version=2):
     require(re.fullmatch("[0-9a-f]{32}", run_id), "invalid fixture run ID")
-    return {"bucket": f"s3chaos-cross-{run_id}", "namespace": f"s3chaos_{run_id}",
+    require(type(schema_version) is int and schema_version in (1, 2), "invalid fixture state version")
+    bucket_prefix = "s3chaos-cross" if schema_version == 1 else "cross-node"
+    return {"bucket": f"{bucket_prefix}-{run_id}", "namespace": f"s3chaos_{run_id}",
             "index": f"cross-{run_id}", "data_prefix": f"s3chaos-cross-{run_id}/"}
 
 
@@ -378,7 +380,7 @@ def run(action, path, endpoints=(), nodes=()):
             for name in ("S3CHAOS_TABLE_WAREHOUSE", "S3CHAOS_VECTOR_BUCKET", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
                 require(os.environ.get(name), f"{name} is required")
             run_id = uuid4().hex
-            state = {"schema_version": 1, "run_id": run_id, **fixtures(run_id), "endpoints": urls, "writes": [], "resources": {},
+            state = {"schema_version": 2, "run_id": run_id, **fixtures(run_id), "endpoints": urls, "writes": [], "resources": {},
                      "region": os.environ.get("AWS_DEFAULT_REGION") or "us-east-1",
                      "warehouse": os.environ["S3CHAOS_TABLE_WAREHOUSE"], "vector_bucket": os.environ["S3CHAOS_VECTOR_BUCKET"],
                      "phase": "preparing"}
@@ -388,7 +390,8 @@ def run(action, path, endpoints=(), nodes=()):
             state["phase"] = "prepared"
         else:
             state = json.loads(path.read_text())
-            require(state["schema_version"] == 1 and all(state[k] == v for k, v in fixtures(state["run_id"]).items())
+            expected = fixtures(state["run_id"], state["schema_version"])
+            require(all(state[k] == v for k, v in expected.items())
                     and origins(state["endpoints"]) == state["endpoints"], "invalid fixture state")
             require(not endpoints, "endpoints are recorded at prepare time")
             if action == "advance":
