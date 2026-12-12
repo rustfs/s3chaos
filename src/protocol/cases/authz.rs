@@ -339,6 +339,74 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn expect_s3_error<T, F, Fut>(
+    context: &mut CaseContext,
+    actor_id: &str,
+    operation: &str,
+    bucket: &str,
+    object_key: Option<&str>,
+    expected_status: u16,
+    expected_class: ProtocolAssertionClass,
+    accepted_codes: &[&str],
+    mut invoke: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, ProtocolS3Error>>,
+{
+    let started = Instant::now();
+    match invoke().await {
+        Err(error) => {
+            let actual = class_for_error(&error);
+            let status_matches = error.status == Some(expected_status);
+            let code_matches = accepted_codes.contains(&error.code.as_str());
+            let observed_status = error.status;
+            let observed_code = error.code.clone();
+            record(
+                context,
+                assertion(
+                    context.dimensions,
+                    actor_id,
+                    operation,
+                    bucket,
+                    object_key,
+                    expected_class,
+                    actual,
+                    Some(error),
+                    0,
+                    started.elapsed(),
+                ),
+            );
+            ensure!(
+                status_matches && code_matches,
+                "{operation}: expected HTTP {expected_status} with error code in {accepted_codes:?}, received status={observed_status:?} code={observed_code:?} (class={actual:?})"
+            );
+            Ok(())
+        }
+        Ok(_) => {
+            record(
+                context,
+                assertion(
+                    context.dimensions,
+                    actor_id,
+                    operation,
+                    bucket,
+                    object_key,
+                    expected_class,
+                    ProtocolAssertionClass::Ok,
+                    None,
+                    0,
+                    started.elapsed(),
+                ),
+            );
+            bail!(
+                "{operation}: expected HTTP {expected_status} ({accepted_codes:?}), but operation succeeded"
+            )
+        }
+    }
+}
+
 pub(crate) async fn expect_eventual_ok<F, Fut>(
     context: &mut CaseContext,
     actor_id: &str,
@@ -534,11 +602,7 @@ fn ensure_expected_http_status(
 }
 
 fn class_for_error(error: &ProtocolS3Error) -> ProtocolAssertionClass {
-    if error.is_access_denied() {
-        ProtocolAssertionClass::AccessDenied
-    } else {
-        ProtocolAssertionClass::from_s3_error_code(&error.code)
-    }
+    ProtocolAssertionClass::from_s3_error_code(&error.code)
 }
 
 #[cfg(test)]
@@ -794,5 +858,70 @@ mod tests {
             .is_err(),
             "HTTP 500 must never satisfy AccessDenied"
         );
+    }
+
+    #[tokio::test]
+    async fn expect_s3_error_requires_both_exact_http_status_and_error_code() {
+        let mut context = CaseContext::new("expect-s3-error", dimensions());
+        super::expect_s3_error::<(), _, _>(
+            &mut context,
+            "admin",
+            "delete-bucket-subresource-notification",
+            "bucket",
+            None,
+            501,
+            ProtocolAssertionClass::NotImplemented,
+            &["NotImplemented"],
+            || async {
+                Err(ProtocolS3Error {
+                    code: "NotImplemented".to_string(),
+                    status: Some(501),
+                    request_id: Some("req-1".to_string()),
+                })
+            },
+        )
+        .await
+        .expect("matching status and code must pass");
+        assert_eq!(
+            context.assertions[0].actual,
+            ProtocolAssertionClass::NotImplemented
+        );
+        assert_eq!(context.assertions[0].http_status, Some(501));
+
+        // 500 InternalError must never satisfy a 400 InvalidRequest expectation.
+        let wrong_status = super::expect_s3_error::<(), _, _>(
+            &mut context,
+            "admin",
+            "upload-part-missing-declared-checksum",
+            "bucket",
+            Some("key"),
+            400,
+            ProtocolAssertionClass::InvalidRequest,
+            &["InvalidRequest", "BadDigest"],
+            || async {
+                Err(ProtocolS3Error {
+                    code: "InternalError".to_string(),
+                    status: Some(500),
+                    request_id: None,
+                })
+            },
+        )
+        .await;
+        assert!(wrong_status.is_err());
+
+        // Unexpected 204/200 success must fail.
+        let unexpected_ok = super::expect_s3_error::<(), _, _>(
+            &mut context,
+            "admin",
+            "delete-bucket-subresource-accelerate",
+            "bucket",
+            None,
+            501,
+            ProtocolAssertionClass::NotImplemented,
+            &["NotImplemented"],
+            || async { Ok(()) },
+        )
+        .await;
+        assert!(unexpected_ok.is_err());
     }
 }

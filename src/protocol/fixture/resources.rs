@@ -22,8 +22,8 @@ use crate::protocol::{
     },
     ports::{
         ActorS3ClientFactory, ProtocolBucketConfigPort, ProtocolBucketPort,
-        ProtocolIdentityAdminPort, ProtocolMultipartPort, ProtocolPolicyAdminPort,
-        ProtocolPublicAccessBlock,
+        ProtocolChecksumAlgorithm, ProtocolCompatibilityRegressionPort, ProtocolIdentityAdminPort,
+        ProtocolMultipartPort, ProtocolPolicyAdminPort, ProtocolPublicAccessBlock,
     },
 };
 
@@ -105,6 +105,41 @@ pub(crate) async fn create_multipart_upload(
     };
     // Persist the remote identifier before marking the resource created so replay cleanup can
     // still abort an upload if the process stops between these two registry writes.
+    registry.set_multipart_upload_id(&handle.id, &upload_id)?;
+    registry.transition(&handle.id, ResourceState::Created, None)?;
+    Ok(MultipartUploadFixture { handle, upload_id })
+}
+
+pub(crate) async fn create_multipart_upload_with_checksum(
+    case_id: &str,
+    bucket: &str,
+    key: &str,
+    algorithm: ProtocolChecksumAlgorithm,
+    bucket_fixture: &S3BucketFixture,
+    registry: &mut ResourceRegistry,
+    s3: &impl ProtocolCompatibilityRegressionPort,
+) -> Result<MultipartUploadFixture> {
+    let handle = registry.plan_multipart_upload(
+        bucket,
+        key,
+        case_id,
+        vec![bucket_fixture.handle.id.clone()],
+    )?;
+    registry.transition(&handle.id, ResourceState::Creating, None)?;
+    let upload_id = match s3
+        .create_multipart_upload_with_checksum(bucket, key, algorithm)
+        .await
+    {
+        Ok(upload_id) => upload_id,
+        Err(error) => {
+            return fail_resource(
+                registry,
+                &handle,
+                "create checksummed multipart upload",
+                error,
+            );
+        }
+    };
     registry.set_multipart_upload_id(&handle.id, &upload_id)?;
     registry.transition(&handle.id, ResourceState::Created, None)?;
     Ok(MultipartUploadFixture { handle, upload_id })

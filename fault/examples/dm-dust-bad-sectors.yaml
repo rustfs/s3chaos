@@ -1,0 +1,27 @@
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: FaultSuite
+metadata:
+  name: dm-dust-bad-sectors
+budgets:
+  maxDuration: 1h
+  stopOnFirstFailure: true
+  continueOnSeverities: []
+  recoveryStableWindowSeconds: 60
+artifacts:
+  required: strict
+scenarios:
+  - name: dm-dust
+    faultDuration: 10m
+    workload:
+      objects: 120
+      concurrency: 8
+    params:
+      kind: dmDust
+      badBlocks:
+        - 16
+        - 32
+        - 64
+        - 128
+      blockSizeBytes: 4096
+      clearOnWrite: true
+      failReadOnBadBlock: true

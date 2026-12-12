@@ -13,21 +13,31 @@
 // limitations under the License.
 
 use anyhow::{Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use sha2::{Digest, Sha256};
 
 use crate::protocol::{
     cases::{
         CaseContext,
-        authz::{expect_eventual_ok, expect_eventual_value},
+        authz::{expect_eventual_ok, expect_eventual_value, expect_s3_error},
+    },
+    catalog::{
+        MULTIPART_CHECKSUM_ERROR_CODES, UPLOAD_PART_CORRUPTED_SHA256_CHECKSUM,
+        UPLOAD_PART_MISMATCHED_CHECKSUM_ALGORITHM, UPLOAD_PART_MISSING_DECLARED_CHECKSUM,
     },
     fixture::{
         naming::ProtocolResourceNamer,
         registry::ResourceRegistry,
         resources::{
-            create_multipart_upload, create_s3_bucket, mark_multipart_upload_completed,
-            mark_object_prefix_created, plan_object_prefix,
+            create_multipart_upload, create_multipart_upload_with_checksum, create_s3_bucket,
+            mark_multipart_upload_completed, mark_object_prefix_created, plan_object_prefix,
         },
     },
-    ports::{ProtocolBucketPort, ProtocolCompletedPart, ProtocolMultipartPort, ProtocolObjectPort},
+    ports::{
+        ProtocolBucketPort, ProtocolChecksumAlgorithm, ProtocolCompatibilityRegressionPort,
+        ProtocolCompletedPart, ProtocolMultipartPort, ProtocolObjectPort,
+    },
+    reporting::ProtocolAssertionClass,
 };
 
 pub(super) async fn run_upload(
@@ -84,5 +94,171 @@ pub(super) async fn run_upload(
         body == b"x",
         "completed multipart object body was incorrect"
     );
+    Ok(())
+}
+
+pub(crate) fn sha256_checksum_base64(payload: &[u8]) -> String {
+    BASE64_STANDARD.encode(Sha256::digest(payload))
+}
+
+pub(crate) fn corrupted_sha256_checksum_base64(payload: &[u8]) -> String {
+    let mut digest = Sha256::digest(payload);
+    digest[0] ^= 0xff;
+    BASE64_STANDARD.encode(digest)
+}
+
+pub(crate) fn crc32_ieee_checksum_base64(payload: &[u8]) -> String {
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in payload {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    let checksum = !crc;
+    BASE64_STANDARD.encode(checksum.to_be_bytes())
+}
+
+/// Regression guard for `rustfs/backlog#3434`:
+/// after `CreateMultipartUpload` declares `x-amz-checksum-algorithm: SHA256`, `UploadPart`
+/// missing a checksum or presenting a different algorithm or mismatched digest must return
+/// HTTP `400 Bad Request` (`InvalidRequest`/`BadDigest`) rather than `500 InternalError`,
+/// while a valid SHA256 digest succeeds.
+pub(super) async fn run_checksum_enforcement(
+    case_id: &str,
+    namer: &ProtocolResourceNamer,
+    registry: &mut ResourceRegistry,
+    s3: &(impl ProtocolBucketPort + ProtocolMultipartPort + ProtocolCompatibilityRegressionPort),
+    context: &mut CaseContext,
+) -> Result<()> {
+    let bucket = namer.bucket(case_id, 0)?;
+    let bucket_fixture = create_s3_bucket(case_id, &bucket, registry, s3).await?;
+    let key = format!("cases/{case_id}/checksummed-multipart");
+    let upload_fixture = create_multipart_upload_with_checksum(
+        case_id,
+        &bucket,
+        &key,
+        ProtocolChecksumAlgorithm::Sha256,
+        &bucket_fixture,
+        registry,
+        s3,
+    )
+    .await?;
+
+    let part_body = b"rustfs-declared-multipart-checksum-part-1";
+    let wrong_algo_crc32 = crc32_ieee_checksum_base64(part_body);
+    let wrong_sha256 = corrupted_sha256_checksum_base64(part_body);
+    let valid_sha256 = sha256_checksum_base64(part_body);
+
+    context.current_phase = "assertion".to_string();
+
+    // 1. Missing checksum header must fail with 400 InvalidRequest/BadDigest (never 500).
+    expect_s3_error(
+        context,
+        "admin",
+        UPLOAD_PART_MISSING_DECLARED_CHECKSUM,
+        &bucket,
+        Some(&key),
+        400,
+        ProtocolAssertionClass::InvalidRequest,
+        MULTIPART_CHECKSUM_ERROR_CODES,
+        || {
+            s3.upload_part_with_explicit_checksum(
+                &bucket,
+                &key,
+                &upload_fixture.upload_id,
+                1,
+                part_body,
+                None,
+            )
+        },
+    )
+    .await?;
+
+    // 2. Wrong checksum algorithm (CRC32 when SHA256 was declared) must fail with 400 (never 500).
+    expect_s3_error(
+        context,
+        "admin",
+        UPLOAD_PART_MISMATCHED_CHECKSUM_ALGORITHM,
+        &bucket,
+        Some(&key),
+        400,
+        ProtocolAssertionClass::InvalidRequest,
+        MULTIPART_CHECKSUM_ERROR_CODES,
+        || {
+            s3.upload_part_with_explicit_checksum(
+                &bucket,
+                &key,
+                &upload_fixture.upload_id,
+                1,
+                part_body,
+                Some((ProtocolChecksumAlgorithm::Crc32, &wrong_algo_crc32)),
+            )
+        },
+    )
+    .await?;
+
+    // 3. Mismatched SHA256 digest must fail with 400 BadDigest/InvalidRequest (never 200 or 500).
+    expect_s3_error(
+        context,
+        "admin",
+        UPLOAD_PART_CORRUPTED_SHA256_CHECKSUM,
+        &bucket,
+        Some(&key),
+        400,
+        ProtocolAssertionClass::BadDigest,
+        MULTIPART_CHECKSUM_ERROR_CODES,
+        || {
+            s3.upload_part_with_explicit_checksum(
+                &bucket,
+                &key,
+                &upload_fixture.upload_id,
+                1,
+                part_body,
+                Some((ProtocolChecksumAlgorithm::Sha256, &wrong_sha256)),
+            )
+        },
+    )
+    .await?;
+
+    // 4. Matching SHA256 checksum header succeeds and returns a part ETag.
+    let etag = expect_eventual_value(
+        context,
+        "admin",
+        "upload-part-valid-sha256-checksum",
+        &bucket,
+        Some(&key),
+        || {
+            s3.upload_part_with_explicit_checksum(
+                &bucket,
+                &key,
+                &upload_fixture.upload_id,
+                1,
+                part_body,
+                Some((ProtocolChecksumAlgorithm::Sha256, &valid_sha256)),
+            )
+        },
+    )
+    .await?;
+    ensure!(
+        !etag.trim().is_empty(),
+        "valid checksummed UploadPart returned an empty ETag"
+    );
+
+    // Explicitly abort the upload and mark it cleaned in the registry.
+    expect_eventual_ok(
+        context,
+        "admin",
+        "abort-checksummed-multipart-upload",
+        &bucket,
+        Some(&key),
+        || s3.abort_multipart_upload(&bucket, &key, &upload_fixture.upload_id),
+    )
+    .await?;
+    mark_multipart_upload_completed(registry, &upload_fixture)?;
     Ok(())
 }

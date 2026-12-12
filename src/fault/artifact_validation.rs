@@ -74,7 +74,10 @@ use crate::fault::{
     host_storage::{
         DM_FILESYSTEM_CHECK_ARTIFACT, DM_FILESYSTEM_CHECK_SCHEMA_VERSION, DmFilesystemCheck,
         HOST_STORAGE_CLEANUP_ARTIFACT, HOST_STORAGE_PROOF_ARTIFACT, HostStorageMutationProof,
-        HostStoragePostCleanupObservation, normalized_dm_table_sha256,
+        HostStoragePostCleanupObservation, LAZYFS_ACTIVE_ARTIFACT, LAZYFS_CLEANUP_ARTIFACT,
+        LAZYFS_PLAN_ARTIFACT, LAZYFS_POWERLOSS_KIND, LazyFsActiveArtifact, LazyFsCommandPlan,
+        LazyFsHostTarget, LazyFsPlanArtifact, LazyFsPostCleanupArtifact, is_lazyfs_fuse_mount,
+        normalized_dm_table_sha256,
     },
     node_down::{
         NODE_DOWN_HOLD_ARTIFACT, NodeDownHoldEvidence, NodeDownTarget, untouched_prefill_keys,
@@ -2720,6 +2723,38 @@ fn validate_fault_artifacts_with_identity(
             "run-events.jsonl lacks a successful host-storage mutation preflight"
         );
     }
+    if json_spec
+        .faults
+        .iter()
+        .any(|fault| fault.backend == scenarios::FaultBackend::LazyFs.as_str())
+    {
+        let plan_path = locate_artifact(
+            &options.artifact_root,
+            scenario_spec.case_name,
+            LAZYFS_PLAN_ARTIFACT,
+        )?;
+        let active_path = locate_artifact(
+            &options.artifact_root,
+            scenario_spec.case_name,
+            LAZYFS_ACTIVE_ARTIFACT,
+        )?;
+        let cleanup_path = locate_artifact(
+            &options.artifact_root,
+            scenario_spec.case_name,
+            LAZYFS_CLEANUP_ARTIFACT,
+        )?;
+        let lazyfs_plan = read_json::<LazyFsPlanArtifact>(&plan_path)?;
+        let lazyfs_active = read_json::<LazyFsActiveArtifact>(&active_path)?;
+        let lazyfs_cleanup = read_json::<LazyFsPostCleanupArtifact>(&cleanup_path)?;
+        validate_lazyfs_artifacts(
+            &lazyfs_plan,
+            &lazyfs_active,
+            &lazyfs_cleanup,
+            &target_proof,
+            &json_spec,
+            &evidence,
+        )?;
+    }
     if fixed_volume_fault(&json_spec).is_some()
         && options.scenario != scenarios::QUORUM_P_DM_EIO_SCENARIO
     {
@@ -4384,6 +4419,24 @@ fn validate_run_spec(spec: &FaultRunSpec, options: &ArtifactValidationOptions) -
             "run-spec artifacts.required host-storage contract does not match its fault backends"
         );
     }
+    let requires_lazyfs_artifacts = spec
+        .faults
+        .iter()
+        .any(|fault| fault.backend == scenarios::FaultBackend::LazyFs.as_str());
+    for conditional in [
+        LAZYFS_PLAN_ARTIFACT,
+        LAZYFS_ACTIVE_ARTIFACT,
+        LAZYFS_CLEANUP_ARTIFACT,
+    ] {
+        ensure!(
+            spec.artifacts
+                .required
+                .iter()
+                .any(|name| name == conditional)
+                == requires_lazyfs_artifacts,
+            "run-spec artifacts.required LazyFS contract does not match its fault backends"
+        );
+    }
     let requires_filesystem_check = spec
         .faults
         .iter()
@@ -4790,7 +4843,10 @@ fn validate_target_proof(
                 "target-proof.json fault {} erasure-set evidence does not match run-spec requirements",
                 spec_fault.name
             );
-            let requires_pod_selector = spec_fault.target.kind != "dedicated-block-device";
+            let requires_pod_selector = !matches!(
+                spec_fault.target.kind.as_str(),
+                "dedicated-block-device" | "dedicated-lazyfs-mount"
+            );
             ensure!(
                 proof_fault.pod_selector.is_some() == requires_pod_selector,
                 "target-proof.json fault {} selector evidence does not match run-spec target",
@@ -5322,6 +5378,273 @@ fn validate_volume_availability_topology_evidence(
         proved == before,
         "volume-availability topology Pods do not match fault-evidence.json pods_before"
     );
+    Ok(())
+}
+
+fn validate_lazyfs_artifacts(
+    plan_artifact: &LazyFsPlanArtifact,
+    active: &LazyFsActiveArtifact,
+    cleanup: &LazyFsPostCleanupArtifact,
+    target_proof: &TargetProof,
+    spec: &FaultRunSpec,
+    evidence: &FaultEvidenceArtifact,
+) -> Result<()> {
+    let lazyfs_faults = spec
+        .faults
+        .iter()
+        .filter(|fault| fault.backend == scenarios::FaultBackend::LazyFs.as_str())
+        .collect::<Vec<_>>();
+    ensure!(
+        lazyfs_faults.len() == 1,
+        "LazyFS validation requires exactly one lazyfs fault in run-spec.json"
+    );
+    let fault = lazyfs_faults[0];
+    let plan = &plan_artifact.plan;
+    let binding = &plan_artifact.target_binding;
+
+    ensure!(
+        plan_artifact.scenario == spec.scenario.name
+            && plan.fault_kind == LAZYFS_POWERLOSS_KIND
+            && plan.run_id == spec.metadata.run_id,
+        "{LAZYFS_PLAN_ARTIFACT} identity does not match run-spec.json"
+    );
+    ensure!(
+        plan.drop_unsynced_on_crash,
+        "{LAZYFS_PLAN_ARTIFACT} must enforce dropUnsyncedOnCrash=true"
+    );
+    let FaultInjectionParameters::LazyFs {
+        cache_size_mb,
+        drop_unsynced_on_crash,
+        trigger_after_ms,
+        crash_fifo_path,
+    } = &fault.parameters
+    else {
+        bail!("run-spec.json LazyFS fault must declare typed LazyFs parameters");
+    };
+    ensure!(
+        plan.cache_size_mb == *cache_size_mb
+            && plan.drop_unsynced_on_crash == *drop_unsynced_on_crash
+            && plan.trigger_after_ms == *trigger_after_ms
+            && plan.crash_fifo_path == *crash_fifo_path,
+        "{LAZYFS_PLAN_ARTIFACT} parameters do not match run-spec.json"
+    );
+
+    // Recompute canonical LazyFsCommandPlan and enforce exact parity on config and commands.
+    let expected_plan = LazyFsCommandPlan::build(
+        &LazyFsHostTarget {
+            node: plan.node.clone(),
+            mount_path: plan.mount_path.clone(),
+            root_dir: plan.root_dir.clone(),
+            binary_path: plan.binary_path.clone(),
+        },
+        &fault.parameters,
+        &spec.metadata.run_id,
+    )
+    .context("recompute canonical LazyFsCommandPlan for parity verification")?;
+    ensure!(
+        *plan == expected_plan,
+        "{LAZYFS_PLAN_ARTIFACT} commands or config do not match canonical LazyFsCommandPlan::build"
+    );
+
+    let target_fault = target_proof
+        .faults
+        .iter()
+        .find(|candidate| candidate.name == fault.name)
+        .context("target-proof.json lacks the LazyFS fault")?;
+    let host_target = target_fault
+        .host_target
+        .as_ref()
+        .context("target-proof.json LazyFS fault lacks a host_target")?;
+    ensure!(
+        host_target.node == plan.node
+            && host_target.mount_path == plan.mount_path
+            && binding.node == plan.node
+            && binding.host_mount_path == plan.mount_path,
+        "{LAZYFS_PLAN_ARTIFACT} node/mount_path does not match target-proof.json host_target or targetBinding"
+    );
+    let pod = target_proof
+        .resolved_pods
+        .iter()
+        .find(|pod| pod.name == binding.pod && pod.uid == binding.pod_uid)
+        .context("target-proof.json lacks the LazyFS bound RustFS Pod identity")?;
+    ensure!(
+        pod.ready,
+        "LazyFS bound Pod {:?} is not Ready in target-proof.json",
+        pod.name
+    );
+    ensure!(
+        pod.node.as_deref() == Some(binding.node.as_str()),
+        "LazyFS bound Pod node does not match target-proof.json"
+    );
+    ensure!(
+        pod.persistent_volume_claims.iter().any(|claim| {
+            claim.name == binding.persistent_volume_claim
+                && claim.volume_name.as_deref() == Some(binding.persistent_volume.as_str())
+                && claim.persistent_volume.as_ref().is_some_and(|pv| {
+                    pv.name == binding.persistent_volume
+                        && pv.device_or_path.as_deref() == Some(binding.host_mount_path.as_str())
+                })
+        }),
+        "LazyFS targetBinding PVC/PV/path does not match target-proof.json"
+    );
+    ensure!(
+        pod.volume_mounts.iter().any(|mount| {
+            mount.container_name == binding.container_name
+                && mount.mount_path == binding.container_mount_path
+                && mount.volume_name == binding.volume_name
+                && mount.persistent_volume_claim.as_deref()
+                    == Some(binding.persistent_volume_claim.as_str())
+        }),
+        "LazyFS targetBinding volume_mount ({}/{}) does not match target-proof.json pod.volume_mounts",
+        binding.volume_name,
+        binding.container_mount_path
+    );
+
+    ensure!(
+        active.scenario == spec.scenario.name
+            && active.run_id == spec.metadata.run_id
+            && active.node == plan.node
+            && active.mount_path == plan.mount_path
+            && active.root_dir == plan.root_dir
+            && active.crash_fifo_path == plan.crash_fifo_path
+            && active.config_path == plan.config_path
+            && active.cache_size_mb == plan.cache_size_mb
+            && active.drop_unsynced_on_crash == plan.drop_unsynced_on_crash
+            && active.trigger_after_ms == plan.trigger_after_ms
+            && active.target_binding == *binding,
+        "{LAZYFS_ACTIVE_ARTIFACT} does not match {LAZYFS_PLAN_ARTIFACT}"
+    );
+    ensure!(
+        active.fstype.to_ascii_lowercase().starts_with("fuse"),
+        "{LAZYFS_ACTIVE_ARTIFACT} fstype {:?} is not a FUSE mount",
+        active.fstype
+    );
+
+    // Verify container-side LazyFS bind-mount proof (recreated Pod + fuse.lazyfs in mountinfo).
+    let mount_proof = &active.container_mount_proof;
+    ensure!(
+        mount_proof.pod == binding.pod
+            && mount_proof.original_pod_uid == binding.pod_uid
+            && !mount_proof.rebound_pod_uid.trim().is_empty()
+            && mount_proof.rebound_pod_uid != mount_proof.original_pod_uid
+            && mount_proof.container_name == binding.container_name
+            && mount_proof.container_mount_path == binding.container_mount_path
+            && is_lazyfs_fuse_mount(&mount_proof.fstype, &mount_proof.mount_source),
+        "{LAZYFS_ACTIVE_ARTIFACT} containerMountProof does not prove rebound Pod traverses LazyFS FUSE"
+    );
+
+    // Enforce trigger timing bounds within [fault_apply_started_at_ms, fault_delete_started_at_ms].
+    let fault_apply_started_at_ms = evidence
+        .fault_apply_started_at_ms
+        .context("fault-evidence.json lacks fault_apply_started_at_ms for LazyFS timing check")?;
+    let fault_delete_started_at_ms = evidence
+        .fault_delete_started_at_ms
+        .context("fault-evidence.json lacks fault_delete_started_at_ms for LazyFS timing check")?;
+    ensure!(
+        mount_proof.verified_at_ms >= fault_apply_started_at_ms
+            && mount_proof.verified_at_ms <= active.armed_at_ms,
+        "{LAZYFS_ACTIVE_ARTIFACT} containerMountProof verifiedAtMs {} is outside apply-to-arm window {}..={}",
+        mount_proof.verified_at_ms,
+        fault_apply_started_at_ms,
+        active.armed_at_ms
+    );
+    let triggered_at_ms = active
+        .triggered_at_ms
+        .filter(|_| active.crash_triggered)
+        .context("{LAZYFS_ACTIVE_ARTIFACT} does not prove delayed crash trigger fired")?;
+    ensure!(
+        active.armed_at_ms >= fault_apply_started_at_ms
+            && active.armed_at_ms <= fault_delete_started_at_ms
+            && triggered_at_ms >= active.armed_at_ms.saturating_add(plan.trigger_after_ms)
+            && triggered_at_ms <= fault_delete_started_at_ms
+            && active
+                .trigger_delay_elapsed_ms
+                .is_some_and(|elapsed| elapsed >= plan.trigger_after_ms),
+        "{LAZYFS_ACTIVE_ARTIFACT} trigger timing (armed={}, triggered={}, delay={}) is outside fault window {}..={} or violated triggerAfterMs={}",
+        active.armed_at_ms,
+        triggered_at_ms,
+        active.trigger_delay_elapsed_ms.unwrap_or(0),
+        fault_apply_started_at_ms,
+        fault_delete_started_at_ms,
+        plan.trigger_after_ms
+    );
+
+    ensure!(
+        cleanup.scenario == spec.scenario.name
+            && cleanup.run_id == spec.metadata.run_id
+            && cleanup.node == plan.node
+            && cleanup.mount_path == plan.mount_path
+            && cleanup.crash_fifo_path == plan.crash_fifo_path
+            && cleanup.config_path == plan.config_path
+            && cleanup.armed_at_ms == active.armed_at_ms
+            && cleanup.trigger_after_ms == plan.trigger_after_ms
+            && cleanup.crash_triggered
+            && cleanup.triggered_at_ms == active.triggered_at_ms
+            && !cleanup.trigger_cancelled
+            && cleanup.unmounted
+            && cleanup.artifacts_removed
+            && cleanup.pod_restored_after_unmount
+            && cleanup.target_binding == *binding
+            && cleanup.container_mount_proof.as_ref() == Some(mount_proof),
+        "{LAZYFS_CLEANUP_ARTIFACT} does not prove clean unmount, Pod restoration, and artifact removal"
+    );
+
+    // Parse and validate `chaos_status` as `LazyFsActiveArtifact` in both active and after-workload snapshots.
+    for (stage, snapshots, require_triggered) in [
+        ("active", &evidence.active_snapshots, false),
+        ("after-workload", &evidence.workload_snapshots, true),
+    ] {
+        let snapshot = snapshots
+            .iter()
+            .find(|snapshot| {
+                snapshot.get("resource_kind").and_then(Value::as_str) == Some("lazyfs")
+                    && snapshot.get("resource_name").and_then(Value::as_str)
+                        == Some(plan.mount_path.as_str())
+            })
+            .with_context(|| {
+                format!(
+                    "fault-evidence.json {stage} snapshots lack LazyFS evidence for {:?}",
+                    plan.mount_path
+                )
+            })?;
+        let chaos_status_val = snapshot.get("chaos_status").with_context(|| {
+            format!("fault-evidence.json {stage} LazyFS snapshot lacks chaos_status")
+        })?;
+        let snap_artifact: LazyFsActiveArtifact = serde_json::from_value(chaos_status_val.clone())
+            .with_context(|| {
+                format!(
+                    "parse fault-evidence.json {stage} LazyFS chaos_status as LazyFsActiveArtifact"
+                )
+            })?;
+        ensure!(
+            snap_artifact.scenario == active.scenario
+                && snap_artifact.run_id == active.run_id
+                && snap_artifact.node == active.node
+                && snap_artifact.mount_path == active.mount_path
+                && snap_artifact.root_dir == active.root_dir
+                && snap_artifact.crash_fifo_path == active.crash_fifo_path
+                && snap_artifact.config_path == active.config_path
+                && snap_artifact
+                    .fstype
+                    .to_ascii_lowercase()
+                    .starts_with("fuse")
+                && snap_artifact.cache_size_mb == active.cache_size_mb
+                && snap_artifact.drop_unsynced_on_crash == active.drop_unsynced_on_crash
+                && snap_artifact.armed_at_ms == active.armed_at_ms
+                && snap_artifact.trigger_after_ms == active.trigger_after_ms
+                && snap_artifact.target_binding == active.target_binding
+                && snap_artifact.container_mount_proof == active.container_mount_proof,
+            "fault-evidence.json {stage} LazyFS chaos_status does not match {LAZYFS_ACTIVE_ARTIFACT}"
+        );
+        if require_triggered {
+            ensure!(
+                snap_artifact.crash_triggered
+                    && snap_artifact.triggered_at_ms == active.triggered_at_ms
+                    && snap_artifact.trigger_delay_elapsed_ms == active.trigger_delay_elapsed_ms,
+                "fault-evidence.json {stage} LazyFS chaos_status does not prove delayed trigger fired"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -11232,6 +11555,25 @@ fn validate_quorum_dm_artifacts(
 }
 
 #[cfg(test)]
+pub(crate) fn write_success_artifacts_for_test(root: &Path, scenario: &str) {
+    tests::write_success_artifacts(root, scenario);
+}
+
+#[cfg(test)]
+pub(crate) fn write_success_artifacts_with_run_id_for_test(
+    root: &Path,
+    scenario: &str,
+    run_id: &str,
+) {
+    tests::write_success_artifacts_with_run_id(root, scenario, run_id);
+}
+
+#[cfg(test)]
+pub(crate) fn write_lazyfs_success_artifacts_for_test(root: &Path) {
+    tests::write_lazyfs_success_artifacts(root);
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         ArtifactIdentityPolicy, POD_LIFECYCLE_EVIDENCE_ARTIFACT, RunMetadataArtifact,
@@ -11285,11 +11627,13 @@ mod tests {
             DM_FILESYSTEM_CHECK_SCHEMA_VERSION, DmFilesystemCheck, HostStorageAllowlist,
             HostStorageMutationIntent, HostStorageMutationProof, HostStorageNodeSelector,
             HostStoragePersistentVolumeClaimRef, HostStoragePostCleanupObservation,
-            HostStorageTargetObservation,
+            HostStorageTargetObservation, LAZYFS_ACTIVE_ARTIFACT, LAZYFS_CLEANUP_ARTIFACT,
+            LAZYFS_PLAN_ARTIFACT, LazyFsActiveArtifact, LazyFsPlanArtifact,
+            LazyFsPostCleanupArtifact,
         },
         plan::{
             ExecutionPlan, FaultInjection, FaultInjectionParameters, FaultKind, FaultPlan,
-            FaultPlanOptions, FaultSelection, FaultTarget,
+            FaultPlanOptions, FaultSelection, FaultTarget, FaultWorkloadMode,
         },
         preflight::{
             TargetNodeAffinityProof, TargetNodeSelectorRequirementProof,
@@ -21932,8 +22276,19 @@ mod tests {
         }
     }
 
-    fn write_success_artifacts(root: &std::path::Path, scenario: &str) {
-        let run_id = "run-00000000-0000-4000-8000-000000000001";
+    pub(super) fn write_success_artifacts(root: &std::path::Path, scenario: &str) {
+        write_success_artifacts_with_run_id(
+            root,
+            scenario,
+            "run-00000000-0000-4000-8000-000000000001",
+        );
+    }
+
+    pub(super) fn write_success_artifacts_with_run_id(
+        root: &std::path::Path,
+        scenario: &str,
+        run_id: &str,
+    ) {
         let case_dir = root.join("fault_io_eio_preserves_committed_objects");
         fs::create_dir_all(&case_dir).expect("case dir");
         let plan = WorkloadPlan::seeded(42, 12, 4);
@@ -25107,6 +25462,433 @@ mod tests {
                 assert!(result.is_err(), "accepted {tamper}");
             }
         }
+    }
+
+    pub(super) fn write_lazyfs_success_artifacts(root: &std::path::Path) {
+        let scenario_name = crate::fault::scenarios::LAZYFS_POWERLOSS_SCENARIO;
+        let run_id = "run-00000000-0000-4000-8000-000000000001";
+        write_success_artifacts_with_run_id(root, "io-eio", run_id);
+        let old_case_dir = root.join("fault_io_eio_preserves_committed_objects");
+        let catalog =
+            crate::fault::scenarios::scenario_spec(scenario_name).expect("lazyfs catalog spec");
+        let case_dir = root.join(catalog.case_name);
+        fs::rename(&old_case_dir, &case_dir).expect("rename case dir");
+
+        let mut config = FaultTestConfig::for_test("real-cluster", "local-static");
+        config.cluster.rustfs_image = "rustfs:test".to_string();
+        config.cluster.storage_class = "local-static".to_string();
+        config.duration = Duration::from_secs(60);
+        config.workload.object_count = 12;
+        config.workload.concurrency = 4;
+        config.lazyfs_destructive_enabled = true;
+        config.lazyfs_node = Some("worker-a".to_string());
+        config.lazyfs_mount_path = Some("/data/rustfs-lazyfs/mnt".to_string());
+        config.lazyfs_root_dir = Some("/data/rustfs-lazyfs/backing".to_string());
+        config.host_mutation_allowed_nodes = vec!["worker-a".to_string()];
+
+        let scenario = FaultScenario {
+            name: scenario_name.to_string(),
+            case_name: catalog.case_name,
+            duration: Duration::from_secs(60),
+            percent: 100,
+            object_count: 12,
+        };
+        let injection = FaultInjection::new_with_parameters(
+            FaultKind::RustfsLazyFsPowerloss,
+            crate::fault::scenarios::FaultBackend::LazyFs,
+            FaultTarget::DedicatedLazyFsMount,
+            FaultSelection::FixedTargets(1),
+            Duration::from_secs(60),
+            FaultInjectionParameters::LazyFs {
+                cache_size_mb: 256,
+                drop_unsynced_on_crash: true,
+                trigger_after_ms: 100,
+                crash_fifo_path: "/run/s3chaos/lazyfs-crash.fifo".to_string(),
+            },
+        )
+        .expect("lazyfs injection");
+        let plan = FaultPlan::new(
+            scenario_name,
+            catalog.case_name,
+            FaultWorkloadMode::S3Mixed,
+            vec![injection.clone()],
+        )
+        .expect("lazyfs plan");
+        let workload = WorkloadPlan::seeded(42, 12, 4);
+        let run_spec = FaultRunSpec::resolved_execution(
+            &config,
+            &scenario,
+            catalog,
+            &ExecutionPlan::Injection(plan.clone()),
+            &workload,
+            run_id,
+            "bucket",
+        );
+
+        // Rewrite scenario/case references across all copied baseline artifacts.
+        for entry in fs::read_dir(&case_dir).expect("read case dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_file()
+                && let Ok(raw) = fs::read_to_string(&path)
+            {
+                let updated = raw
+                    .replace("\"io-eio\"", &format!("\"{scenario_name}\""))
+                    .replace(
+                        "fault_io_eio_preserves_committed_objects",
+                        catalog.case_name,
+                    )
+                    .replace("\"fast-csi\"", "\"local-static\"");
+                fs::write(&path, updated).expect("rewrite baseline artifact");
+            }
+        }
+        // Recompute checker audit digests after updating scenario name in history.jsonl.
+        authenticate_success_fixture_mixed_workload(&case_dir);
+
+        // Align recovery and post-recovery timestamps so `trigger_after_ms = 100` fits inside
+        // `[fault_apply_started_at_ms=10, fault_delete_started_at_ms=150]` and post-recovery
+        // stages strictly follow `recovery_ended_at_ms=170`.
+        let mut events =
+            read_jsonl::<RunEvent>(&case_dir.join("run-events.jsonl")).expect("events");
+        for event in &mut events {
+            match (event.stage.as_str(), event.status) {
+                ("recovery-evidence", _) => event.at_ms = 170,
+                ("post-recovery-write", RunEventStatus::Started) => event.at_ms = 171,
+                ("post-recovery-write", RunEventStatus::Succeeded) => event.at_ms = 260,
+                _ if event.at_ms >= 200 => event.at_ms += 60,
+                _ => {}
+            }
+        }
+        fs::write(
+            case_dir.join("run-events.jsonl"),
+            events
+                .iter()
+                .map(|event| serde_json::to_string(event).expect("event"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write aligned run-events.jsonl");
+
+        write_write_probe_fixture(
+            &case_dir,
+            scenario_name,
+            run_id,
+            &format!("fault-test-post-recovery/{run_id}/"),
+            POST_RECOVERY_WRITE_HISTORY_ARTIFACT,
+            POST_RECOVERY_WRITE_REPORT_ARTIFACT,
+            171,
+            260,
+            "post_recovery",
+            "after_fault",
+        );
+
+        let mut health: Value =
+            read_json(&case_dir.join(RECOVERY_HEALTH_ARTIFACT)).expect("recovery health");
+        health["startedAtMs"] = json!(161);
+        health["completedAtMs"] = json!(169);
+        health["firstHealthyAtMs"] = json!(168);
+        health["observation"]["startedAtMs"] = json!(161);
+        health["observation"]["completedAtMs"] = json!(162);
+        if let Some(readiness) = health["readiness"].as_array_mut() {
+            for item in readiness {
+                item["observedAtMs"] = json!(165);
+            }
+        }
+        write_json(&case_dir, RECOVERY_HEALTH_ARTIFACT, &health);
+
+        write_json(&case_dir, "run-spec.json", &json!(run_spec));
+        fs::write(
+            case_dir.join("run-spec.yaml"),
+            serde_yaml_ng::to_string(&run_spec).expect("yaml"),
+        )
+        .expect("write run-spec.yaml");
+
+        let mut metadata: Value = read_json(&case_dir.join("run-metadata.json")).expect("metadata");
+        metadata["backend"] = json!("lazyfs");
+        metadata["target"] = json!("dedicated-lazyfs-mount");
+        metadata["fault_duration_seconds"] = json!(60);
+        metadata["percent"] = json!(100);
+        write_json(&case_dir, "run-metadata.json", &metadata);
+
+        let mut target_proof = TargetProof::from_plan(&config, &scenario, catalog, &plan, run_id)
+            .with_resolved_pod_proofs((0..4).map(|index| {
+                let mut pod = TargetResolvedPodProof::new(format!("p{index}"), format!("u{index}"))
+                    .with_node(if index == 0 {
+                        "worker-a".into()
+                    } else {
+                        format!("node-{index}")
+                    })
+                    .with_ready(true);
+                pod.rustfs_container_id = Some(format!("containerd://process-{index}"));
+                pod = pod
+                    .with_persistent_volume_claims(vec![TargetPersistentVolumeClaimProof {
+                        name: format!("data-rustfs-{index}"),
+                        uid: format!("pvc-uid-{index}"),
+                        volume_name: Some(format!("pv-{index}")),
+                        storage_class: Some("local-static".into()),
+                        persistent_volume: Some(TargetPersistentVolumeProof {
+                            name: format!("pv-{index}"),
+                            uid: format!("pv-uid-{index}"),
+                            source: Some("local".into()),
+                            required_node_affinity: None,
+                            node: Some(if index == 0 {
+                                "worker-a".into()
+                            } else {
+                                format!("node-{index}")
+                            }),
+                            device_or_path: Some(if index == 0 {
+                                "/data/rustfs-lazyfs/mnt".into()
+                            } else {
+                                format!("/data/rustfs-lazyfs/vol-{index}")
+                            }),
+                        }),
+                    }])
+                    .with_volume_mounts(vec![crate::fault::preflight::TargetVolumeMountProof {
+                        container_name: "rustfs".to_string(),
+                        mount_path: "/data/rustfs0".to_string(),
+                        volume_name: "data0".to_string(),
+                        persistent_volume_claim: Some(format!("data-rustfs-{index}")),
+                    }]);
+                pod
+            }));
+        target_proof.generated_at_ms = 6;
+        write_json(&case_dir, "target-proof.json", &json!(target_proof));
+
+        let binding = crate::fault::host_storage::LazyFsTargetBinding {
+            node: "worker-a".to_string(),
+            pod: "p0".to_string(),
+            pod_uid: "u0".to_string(),
+            container_name: "rustfs".to_string(),
+            volume_name: "data0".to_string(),
+            persistent_volume_claim: "data-rustfs-0".to_string(),
+            persistent_volume: "pv-0".to_string(),
+            container_mount_path: "/data/rustfs0".to_string(),
+            host_mount_path: "/data/rustfs-lazyfs/mnt".to_string(),
+        };
+        let mount_proof = crate::fault::host_storage::LazyFsContainerMountProof {
+            pod: "p0".to_string(),
+            original_pod_uid: "u0".to_string(),
+            rebound_pod_uid: "u0-rebound".to_string(),
+            container_name: "rustfs".to_string(),
+            container_mount_path: "/data/rustfs0".to_string(),
+            fstype: "fuse.lazyfs".to_string(),
+            mount_source: "lazyfs".to_string(),
+            verified_at_ms: 18,
+        };
+        let command_plan = crate::fault::host_storage::LazyFsCommandPlan::build(
+            &crate::fault::host_storage::LazyFsHostTarget {
+                node: "worker-a".to_string(),
+                mount_path: "/data/rustfs-lazyfs/mnt".to_string(),
+                root_dir: "/data/rustfs-lazyfs/backing".to_string(),
+                binary_path: "/usr/local/bin/lazyfs".to_string(),
+            },
+            injection.parameters(),
+            run_id,
+        )
+        .expect("lazyfs command plan");
+        let plan_artifact = LazyFsPlanArtifact {
+            scenario: scenario_name.to_string(),
+            plan: command_plan.clone(),
+            target_binding: binding.clone(),
+        };
+        let initial_active_snapshot = LazyFsActiveArtifact {
+            stage: "active".to_string(),
+            scenario: scenario_name.to_string(),
+            run_id: run_id.to_string(),
+            node: command_plan.node.clone(),
+            mount_path: command_plan.mount_path.clone(),
+            root_dir: command_plan.root_dir.clone(),
+            crash_fifo_path: command_plan.crash_fifo_path.clone(),
+            config_path: command_plan.config_path.clone(),
+            fstype: "fuse.lazyfs".to_string(),
+            cache_size_mb: command_plan.cache_size_mb,
+            drop_unsynced_on_crash: command_plan.drop_unsynced_on_crash,
+            armed_at_ms: 20,
+            trigger_after_ms: command_plan.trigger_after_ms,
+            crash_triggered: false,
+            triggered_at_ms: None,
+            trigger_delay_elapsed_ms: None,
+            target_binding: binding.clone(),
+            container_mount_proof: mount_proof.clone(),
+        };
+        let active_artifact = LazyFsActiveArtifact {
+            stage: "after-workload".to_string(),
+            crash_triggered: true,
+            triggered_at_ms: Some(125),
+            trigger_delay_elapsed_ms: Some(105),
+            ..initial_active_snapshot.clone()
+        };
+        let cleanup_artifact = LazyFsPostCleanupArtifact {
+            scenario: scenario_name.to_string(),
+            run_id: run_id.to_string(),
+            node: command_plan.node.clone(),
+            mount_path: command_plan.mount_path.clone(),
+            crash_fifo_path: command_plan.crash_fifo_path.clone(),
+            config_path: command_plan.config_path.clone(),
+            armed_at_ms: 20,
+            trigger_after_ms: command_plan.trigger_after_ms,
+            crash_triggered: true,
+            triggered_at_ms: Some(125),
+            trigger_cancelled: false,
+            unmounted: true,
+            artifacts_removed: true,
+            pod_restored_after_unmount: true,
+            target_binding: binding,
+            container_mount_proof: Some(mount_proof),
+        };
+        write_json(&case_dir, LAZYFS_PLAN_ARTIFACT, &json!(plan_artifact));
+        write_json(&case_dir, LAZYFS_ACTIVE_ARTIFACT, &json!(active_artifact));
+        write_json(&case_dir, LAZYFS_CLEANUP_ARTIFACT, &json!(cleanup_artifact));
+
+        let mut evidence: Value =
+            read_json(&case_dir.join("fault-evidence.json")).expect("evidence");
+        evidence["scenario"] = json!(scenario_name);
+        evidence["backend"] = json!("lazyfs");
+        evidence["target"] = json!("dedicated-lazyfs-mount");
+        evidence["client_disruptions"] = json!(4);
+        evidence["fault_apply_started_at_ms"] = json!(10);
+        evidence["fault_active_at_ms"] = json!(20);
+        evidence["workload_started_at_ms"] = json!(30);
+        evidence["workload_ended_at_ms"] = json!(140);
+        evidence["fault_delete_started_at_ms"] = json!(150);
+        evidence["recovery_started_at_ms"] = json!(160);
+        evidence["recovery_ended_at_ms"] = json!(170);
+        evidence["active_snapshots"] = json!([{
+            "stage": "active",
+            "resource_kind": "lazyfs",
+            "resource_name": "/data/rustfs-lazyfs/mnt",
+            "chaos_status": initial_active_snapshot,
+        }]);
+        evidence["workload_snapshots"] = json!([{
+            "stage": "after-workload",
+            "resource_kind": "lazyfs",
+            "resource_name": "/data/rustfs-lazyfs/mnt",
+            "chaos_status": active_artifact,
+        }]);
+        write_json(&case_dir, "fault-evidence.json", &evidence);
+    }
+
+    #[test]
+    fn lazyfs_powerloss_artifacts_validate_target_proof_and_reject_missing_or_tampered_evidence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_lazyfs_success_artifacts(dir.path());
+        let catalog = crate::fault::scenarios::scenario_spec(
+            crate::fault::scenarios::LAZYFS_POWERLOSS_SCENARIO,
+        )
+        .expect("spec");
+        let case_dir = dir.path().join(catalog.case_name);
+        let options = ArtifactValidationOptions {
+            scenario: crate::fault::scenarios::LAZYFS_POWERLOSS_SCENARIO.to_string(),
+            artifact_root: dir.path().to_path_buf(),
+            expected_workload_objects: 12,
+            expected_workload_concurrency: 4,
+            expected_workload_versioning: false,
+            expected_rustfs_pod_count: 4,
+            expected_stable_window_seconds: 60,
+            expected_recovery_stability_reread_seconds: 60,
+            expected_rustfs_volume_path: "/data/rustfs0".to_string(),
+        };
+
+        let report = validate_fault_artifacts(&options).expect("valid lazyfs-powerloss artifacts");
+        assert!(report.run_succeeded);
+
+        let active_backup =
+            fs::read_to_string(case_dir.join(LAZYFS_ACTIVE_ARTIFACT)).expect("read active");
+        let cleanup_backup =
+            fs::read_to_string(case_dir.join(LAZYFS_CLEANUP_ARTIFACT)).expect("read cleanup");
+        let plan_backup =
+            fs::read_to_string(case_dir.join(LAZYFS_PLAN_ARTIFACT)).expect("read plan");
+        let evidence_backup =
+            fs::read_to_string(case_dir.join("fault-evidence.json")).expect("read evidence");
+        let target_proof_backup =
+            fs::read_to_string(case_dir.join("target-proof.json")).expect("read target-proof");
+
+        // Tamper 1: crashTriggered=false must fail validation.
+        let mut untriggered: Value = serde_json::from_str(&active_backup).expect("parse");
+        untriggered["crashTriggered"] = json!(false);
+        write_json(&case_dir, LAZYFS_ACTIVE_ARTIFACT, &untriggered);
+        let err = validate_fault_artifacts(&options).expect_err("untriggered lazyfs must fail");
+        assert!(err.to_string().contains("delayed crash trigger"), "{err:#}");
+        fs::write(case_dir.join(LAZYFS_ACTIVE_ARTIFACT), &active_backup).expect("restore");
+
+        // Tamper 2: missing lazyfs-post-cleanup.json must fail validation.
+        fs::remove_file(case_dir.join(LAZYFS_CLEANUP_ARTIFACT)).expect("remove cleanup");
+        let err = validate_fault_artifacts(&options).expect_err("missing cleanup must fail");
+        assert!(err.to_string().contains(LAZYFS_CLEANUP_ARTIFACT), "{err:#}");
+        fs::write(case_dir.join(LAZYFS_CLEANUP_ARTIFACT), &cleanup_backup).expect("restore");
+
+        // Tamper 3: fault-evidence.json `chaos_status` malformed / mismatched must fail.
+        let mut bad_chaos_status: Value = serde_json::from_str(&evidence_backup).expect("parse");
+        bad_chaos_status["workload_snapshots"][0]["chaos_status"]["crashTriggered"] = json!(false);
+        write_json(&case_dir, "fault-evidence.json", &bad_chaos_status);
+        let err = validate_fault_artifacts(&options)
+            .expect_err("workload snapshot chaos_status crashTriggered=false must fail");
+        assert!(
+            err.to_string().contains("chaos_status"),
+            "unexpected chaos_status error: {err:#}"
+        );
+        fs::write(case_dir.join("fault-evidence.json"), &evidence_backup).expect("restore");
+
+        // Tamper 4: trigger timing outside `[fault_apply_started_at_ms, fault_delete_started_at_ms]`
+        // or before `armed_at_ms + trigger_after_ms` must fail.
+        let mut premature_trigger: Value = serde_json::from_str(&active_backup).expect("parse");
+        premature_trigger["triggeredAtMs"] = json!(50); // armed=20, triggerAfterMs=100 -> premature!
+        write_json(&case_dir, LAZYFS_ACTIVE_ARTIFACT, &premature_trigger);
+        let err = validate_fault_artifacts(&options)
+            .expect_err("triggeredAtMs < armedAtMs + triggerAfterMs must fail");
+        assert!(err.to_string().contains("trigger timing"), "{err:#}");
+
+        let mut after_delete_trigger: Value = serde_json::from_str(&active_backup).expect("parse");
+        after_delete_trigger["triggeredAtMs"] = json!(155); // > fault_delete_started_at_ms=150!
+        write_json(&case_dir, LAZYFS_ACTIVE_ARTIFACT, &after_delete_trigger);
+        let err = validate_fault_artifacts(&options)
+            .expect_err("triggeredAtMs > fault_delete_started_at_ms must fail");
+        assert!(err.to_string().contains("trigger timing"), "{err:#}");
+        fs::write(case_dir.join(LAZYFS_ACTIVE_ARTIFACT), &active_backup).expect("restore");
+
+        // Tamper 5: `lazyfs-plan.json` commands/config diverge from `LazyFsCommandPlan::build` -> FAIL.
+        let mut tampered_plan: Value = serde_json::from_str(&plan_backup).expect("parse");
+        tampered_plan["mountCommand"] = json!(["/bin/true"]);
+        write_json(&case_dir, LAZYFS_PLAN_ARTIFACT, &tampered_plan);
+        let err = validate_fault_artifacts(&options)
+            .expect_err("plan commands diverging from LazyFsCommandPlan::build must fail");
+        assert!(
+            err.to_string().contains("LazyFsCommandPlan::build"),
+            "{err:#}"
+        );
+        fs::write(case_dir.join(LAZYFS_PLAN_ARTIFACT), &plan_backup).expect("restore");
+
+        // Tamper 6: `target-proof.json` pod not ready OR missing matching `volume_mounts` -> FAIL.
+        let mut unready_pod: Value = serde_json::from_str(&target_proof_backup).expect("parse");
+        unready_pod["resolvedPods"][0]["ready"] = json!(false);
+        write_json(&case_dir, "target-proof.json", &unready_pod);
+        let err = validate_fault_artifacts(&options)
+            .expect_err("unready bound Pod in target-proof.json must fail");
+        assert!(err.to_string().contains("not Ready"), "{err:#}");
+
+        let mut missing_mount: Value = serde_json::from_str(&target_proof_backup).expect("parse");
+        missing_mount["resolvedPods"][0]["volumeMounts"] = json!([]);
+        write_json(&case_dir, "target-proof.json", &missing_mount);
+        let err = validate_fault_artifacts(&options)
+            .expect_err("missing volume_mounts in target-proof.json must fail");
+        assert!(err.to_string().contains("volume_mounts"), "{err:#}");
+        fs::write(case_dir.join("target-proof.json"), &target_proof_backup).expect("restore");
+
+        // Tamper 7: `containerMountProof` showing non-FUSE or unrestarted Pod UID -> FAIL.
+        let mut unrestarted: Value = serde_json::from_str(&active_backup).expect("parse");
+        unrestarted["containerMountProof"]["reboundPodUid"] = json!("u0");
+        write_json(&case_dir, LAZYFS_ACTIVE_ARTIFACT, &unrestarted);
+        let err = validate_fault_artifacts(&options)
+            .expect_err("unrestarted containerMountProof must fail");
+        assert!(err.to_string().contains("containerMountProof"), "{err:#}");
+        fs::write(case_dir.join(LAZYFS_ACTIVE_ARTIFACT), &active_backup).expect("restore");
+
+        // Tamper 8: targetBinding pod mismatch against target-proof.json -> FAIL.
+        let mut wrong_pod: Value = serde_json::from_str(&plan_backup).expect("parse");
+        wrong_pod["targetBinding"]["pod"] = json!("wrong-pod");
+        write_json(&case_dir, LAZYFS_PLAN_ARTIFACT, &wrong_pod);
+        let err =
+            validate_fault_artifacts(&options).expect_err("wrong targetBinding pod must fail");
+        assert!(err.to_string().contains("Pod identity"), "{err:#}");
     }
 
     #[test]

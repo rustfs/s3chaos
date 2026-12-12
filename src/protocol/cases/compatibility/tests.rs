@@ -1,10 +1,15 @@
-use super::run_compatibility_case;
+use super::{
+    multipart::{crc32_ieee_checksum_base64, sha256_checksum_base64},
+    run_compatibility_case,
+};
 use crate::protocol::{
     catalog::{
-        COMPAT_BUCKET_HEAD, COMPAT_BUCKET_LIST_CREATE_DELETE, COMPAT_LIST_OBJECTS_BASIC,
-        COMPAT_MULTI_OBJECT_DELETE, COMPAT_MULTIPART_UPLOAD_SMALL, COMPAT_OBJECT_COPY_SAME_BUCKET,
-        COMPAT_OBJECT_PUT_GET_DELETE, COMPAT_VERSIONING_HEAD_REMOVAL,
-        PUBLIC_ACCESS_BLOCK_ROUND_TRIP,
+        COMPAT_BUCKET_HEAD, COMPAT_BUCKET_LIST_CREATE_DELETE,
+        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE, COMPAT_LIST_OBJECTS_BASIC,
+        COMPAT_MULTI_OBJECT_DELETE, COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT,
+        COMPAT_MULTIPART_UPLOAD_SMALL, COMPAT_OBJECT_CONDITIONAL_WRITES,
+        COMPAT_OBJECT_COPY_SAME_BUCKET, COMPAT_OBJECT_PUT_GET_DELETE,
+        COMPAT_VERSIONING_HEAD_REMOVAL, PUBLIC_ACCESS_BLOCK_ROUND_TRIP,
     },
     fixture::{
         cleanup::cleanup_registered_resources, naming::ProtocolResourceNamer,
@@ -12,15 +17,17 @@ use crate::protocol::{
     },
     ports::{
         ExclusiveBucketOwnership, ProtocolAdminCleanupPort, ProtocolAdminError,
-        ProtocolBucketConfigPort, ProtocolBucketPort, ProtocolCompletedPart,
-        ProtocolListObjectsResult, ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort,
-        ProtocolObjectVersion, ProtocolPublicAccessBlock, ProtocolS3CleanupPort, ProtocolS3Error,
-        ProtocolVersioningPort,
+        ProtocolBucketConfigPort, ProtocolBucketPort, ProtocolChecksumAlgorithm,
+        ProtocolCompatibilityRegressionPort, ProtocolCompletedPart, ProtocolListObjectsResult,
+        ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort, ProtocolObjectVersion,
+        ProtocolPublicAccessBlock, ProtocolS3CleanupPort, ProtocolS3Error, ProtocolVersioningPort,
+        ProtocolWritePrecondition, UnsupportedBucketSubresource,
     },
     reporting::ProtocolCaseStatus,
     suite_plan::TargetFingerprint,
 };
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -30,12 +37,21 @@ use std::{
 struct State {
     buckets: BTreeSet<String>,
     objects: BTreeMap<(String, String), Vec<u8>>,
+    object_etags: BTreeMap<(String, String), String>,
     versioned_buckets: BTreeSet<String>,
     versions: BTreeMap<(String, String), Vec<StoredVersion>>,
     public_access_blocks: BTreeMap<String, ProtocolPublicAccessBlock>,
     multipart_uploads: BTreeMap<(String, String, String), BTreeMap<i32, Vec<u8>>>,
+    multipart_declared_checksums: BTreeMap<(String, String, String), ProtocolChecksumAlgorithm>,
     completed_uploads: BTreeSet<(String, String, String)>,
     fail_bucket_creation: bool,
+    ignore_put_preconditions: bool,
+    ignore_multipart_preconditions: bool,
+    overwrite_on_rejected_put: bool,
+    multipart_checksum_500_on_missing: bool,
+    multipart_checksum_500_on_wrong_algo: bool,
+    multipart_checksum_accept_corrupted: bool,
+    unsupported_subresource_delete_204: bool,
     next_id: usize,
 }
 
@@ -161,6 +177,12 @@ impl FakeS3 {
             .multipart_uploads
             .retain(|(upload_bucket, _, _), _| upload_bucket != bucket);
         state
+            .multipart_declared_checksums
+            .retain(|(upload_bucket, _, _), _| upload_bucket != bucket);
+        state
+            .object_etags
+            .retain(|(object_bucket, _), _| object_bucket != bucket);
+        state
             .completed_uploads
             .retain(|(upload_bucket, _, _)| upload_bucket != bucket);
         state
@@ -219,6 +241,9 @@ impl FakeS3 {
         state
             .objects
             .insert((bucket.to_string(), key.to_string()), body.to_vec());
+        state
+            .object_etags
+            .insert((bucket.to_string(), key.to_string()), quoted_etag(body));
         Ok(())
     }
 
@@ -256,6 +281,9 @@ impl FakeS3 {
                 });
         }
         state.objects.remove(&(bucket.to_string(), key.to_string()));
+        state
+            .object_etags
+            .remove(&(bucket.to_string(), key.to_string()));
         Ok(())
     }
 
@@ -335,7 +363,10 @@ impl FakeS3 {
         }
         state
             .objects
-            .insert((bucket.to_string(), key.to_string()), body);
+            .insert((bucket.to_string(), key.to_string()), body.clone());
+        state
+            .object_etags
+            .insert((bucket.to_string(), key.to_string()), quoted_etag(&body));
         state.completed_uploads.insert(coordinates);
         Ok(())
     }
@@ -346,11 +377,10 @@ impl FakeS3 {
         key: &str,
         upload_id: &str,
     ) -> std::result::Result<(), ProtocolS3Error> {
-        self.0.lock().expect("state").multipart_uploads.remove(&(
-            bucket.to_string(),
-            key.to_string(),
-            upload_id.to_string(),
-        ));
+        let coordinates = (bucket.to_string(), key.to_string(), upload_id.to_string());
+        let mut state = self.0.lock().expect("state");
+        state.multipart_uploads.remove(&coordinates);
+        state.multipart_declared_checksums.remove(&coordinates);
         Ok(())
     }
 
@@ -656,6 +686,200 @@ impl ProtocolBucketConfigPort for FakeS3 {
 }
 
 #[async_trait]
+impl ProtocolCompatibilityRegressionPort for FakeS3 {
+    async fn put_object_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        precondition: &ProtocolWritePrecondition,
+    ) -> Result<String, ProtocolS3Error> {
+        let mut state = self.0.lock().expect("state");
+        let object_key = (bucket.to_string(), key.to_string());
+        let precondition_failed = !state.ignore_put_preconditions
+            && match precondition {
+                ProtocolWritePrecondition::IfNoneMatchAny => {
+                    state.objects.contains_key(&object_key)
+                }
+                ProtocolWritePrecondition::IfMatch(expected) => {
+                    state.object_etags.get(&object_key) != Some(expected)
+                }
+            };
+        if precondition_failed {
+            if state.overwrite_on_rejected_put {
+                state.objects.insert(object_key.clone(), body.to_vec());
+                state.object_etags.insert(object_key, quoted_etag(body));
+            }
+            return Err(ProtocolS3Error {
+                code: "PreconditionFailed".to_string(),
+                status: Some(412),
+                request_id: Some("fake".to_string()),
+            });
+        }
+        let etag = quoted_etag(body);
+        state.objects.insert(object_key.clone(), body.to_vec());
+        state.object_etags.insert(object_key, etag.clone());
+        Ok(etag)
+    }
+
+    async fn complete_multipart_upload_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        parts: &[ProtocolCompletedPart],
+        precondition: &ProtocolWritePrecondition,
+    ) -> Result<String, ProtocolS3Error> {
+        let coordinates = (bucket.to_string(), key.to_string(), upload_id.to_string());
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut state = self.0.lock().expect("state");
+        let precondition_failed = !state.ignore_multipart_preconditions
+            && match precondition {
+                ProtocolWritePrecondition::IfNoneMatchAny => {
+                    state.objects.contains_key(&object_key)
+                }
+                ProtocolWritePrecondition::IfMatch(expected) => {
+                    state.object_etags.get(&object_key) != Some(expected)
+                }
+            };
+        if precondition_failed {
+            return Err(ProtocolS3Error {
+                code: "PreconditionFailed".to_string(),
+                status: Some(412),
+                request_id: Some("fake".to_string()),
+            });
+        }
+        let uploaded = state
+            .multipart_uploads
+            .remove(&coordinates)
+            .ok_or_else(no_such_upload)?;
+        state.multipart_declared_checksums.remove(&coordinates);
+        let mut body = Vec::new();
+        for part in parts {
+            body.extend(uploaded.get(&part.part_number).ok_or_else(no_such_upload)?);
+        }
+        let etag = quoted_etag(&body);
+        state.objects.insert(object_key.clone(), body);
+        state.object_etags.insert(object_key, etag.clone());
+        state.completed_uploads.insert(coordinates);
+        Ok(etag)
+    }
+
+    async fn create_multipart_upload_with_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        algorithm: ProtocolChecksumAlgorithm,
+    ) -> Result<String, ProtocolS3Error> {
+        let mut state = self.0.lock().expect("state");
+        state.next_id += 1;
+        let upload_id = format!("upload-{}", state.next_id);
+        let coordinates = (bucket.to_string(), key.to_string(), upload_id.clone());
+        state
+            .multipart_uploads
+            .insert(coordinates.clone(), BTreeMap::new());
+        state
+            .multipart_declared_checksums
+            .insert(coordinates, algorithm);
+        Ok(upload_id)
+    }
+
+    async fn upload_part_with_explicit_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: i32,
+        body: &[u8],
+        checksum: Option<(ProtocolChecksumAlgorithm, &str)>,
+    ) -> Result<String, ProtocolS3Error> {
+        let coordinates = (bucket.to_string(), key.to_string(), upload_id.to_string());
+        let mut state = self.0.lock().expect("state");
+        let declared = state
+            .multipart_declared_checksums
+            .get(&coordinates)
+            .copied();
+        if let Some(expected_algo) = declared {
+            match checksum {
+                None => {
+                    if state.multipart_checksum_500_on_missing {
+                        return Err(ProtocolS3Error {
+                            code: "InternalError".to_string(),
+                            status: Some(500),
+                            request_id: Some("fake".to_string()),
+                        });
+                    }
+                    return Err(ProtocolS3Error {
+                        code: "InvalidRequest".to_string(),
+                        status: Some(400),
+                        request_id: Some("fake".to_string()),
+                    });
+                }
+                Some((actual_algo, _)) if actual_algo != expected_algo => {
+                    if state.multipart_checksum_500_on_wrong_algo {
+                        return Err(ProtocolS3Error {
+                            code: "InternalError".to_string(),
+                            status: Some(500),
+                            request_id: Some("fake".to_string()),
+                        });
+                    }
+                    return Err(ProtocolS3Error {
+                        code: "InvalidRequest".to_string(),
+                        status: Some(400),
+                        request_id: Some("fake".to_string()),
+                    });
+                }
+                Some((ProtocolChecksumAlgorithm::Sha256, provided)) => {
+                    let expected_digest = sha256_checksum_base64(body);
+                    if provided != expected_digest && !state.multipart_checksum_accept_corrupted {
+                        return Err(ProtocolS3Error {
+                            code: "BadDigest".to_string(),
+                            status: Some(400),
+                            request_id: Some("fake".to_string()),
+                        });
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        state
+            .multipart_uploads
+            .get_mut(&coordinates)
+            .ok_or_else(no_such_upload)?
+            .insert(part_number, body.to_vec());
+        Ok(format!("\"etag-{part_number}\""))
+    }
+
+    async fn delete_bucket_subresource(
+        &self,
+        bucket: &str,
+        _subresource: UnsupportedBucketSubresource,
+    ) -> Result<(), ProtocolS3Error> {
+        let state = self.0.lock().expect("state");
+        if !state.buckets.contains(bucket) {
+            return Err(ProtocolS3Error {
+                code: "NoSuchBucket".to_string(),
+                status: Some(404),
+                request_id: Some("fake".to_string()),
+            });
+        }
+        if state.unsupported_subresource_delete_204 {
+            return Ok(());
+        }
+        Err(ProtocolS3Error {
+            code: "NotImplemented".to_string(),
+            status: Some(501),
+            request_id: Some("fake".to_string()),
+        })
+    }
+}
+
+fn quoted_etag(body: &[u8]) -> String {
+    let digest = hex::encode(Sha256::digest(body));
+    format!("\"{}\"", &digest[..32])
+}
+
+#[async_trait]
 impl ProtocolS3CleanupPort for FakeS3 {
     async fn cleanup_bucket_names(&self, prefix: &str) -> Result<Vec<String>, ProtocolS3Error> {
         FakeS3::list_buckets_with_prefix(self, prefix).await
@@ -786,9 +1010,12 @@ async fn every_native_compatibility_case_passes_and_cleans() {
     for case_id in [
         COMPAT_BUCKET_HEAD,
         COMPAT_BUCKET_LIST_CREATE_DELETE,
+        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE,
         COMPAT_LIST_OBJECTS_BASIC,
         COMPAT_MULTI_OBJECT_DELETE,
+        COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT,
         COMPAT_MULTIPART_UPLOAD_SMALL,
+        COMPAT_OBJECT_CONDITIONAL_WRITES,
         COMPAT_OBJECT_COPY_SAME_BUCKET,
         COMPAT_OBJECT_PUT_GET_DELETE,
         COMPAT_VERSIONING_HEAD_REMOVAL,
@@ -812,7 +1039,8 @@ async fn every_native_compatibility_case_passes_and_cleans() {
         assert_eq!(
             execution.report.status,
             ProtocolCaseStatus::Passed,
-            "{case_id}"
+            "{case_id}: {:?}",
+            execution.report.failure
         );
         let cleanup = cleanup_registered_resources(&mut registry, &UnusedAdmin, &s3).await;
         assert!(cleanup.succeeded, "{case_id}");
@@ -823,6 +1051,116 @@ async fn every_native_compatibility_case_passes_and_cleans() {
         assert!(current.multipart_uploads.is_empty(), "{case_id}");
         assert!(current.public_access_blocks.is_empty(), "{case_id}");
     }
+}
+
+async fn run_case_with_state(case_id: &str, state: State) -> (ProtocolCaseStatus, Option<String>) {
+    let state = Arc::new(Mutex::new(state));
+    let s3 = FakeS3(state.clone());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fingerprint = TargetFingerprint::new(
+        "http://127.0.0.1:9000",
+        "us-east-1",
+        "deployment",
+        None,
+        None,
+    )
+    .expect("fingerprint");
+    let mut registry = ResourceRegistry::create(dir.path(), "run", fingerprint).expect("registry");
+    let namer = ProtocolResourceNamer::new("s3c", "s3chaos", "run").expect("namer");
+    let execution = run_compatibility_case(case_id, &namer, &mut registry, &s3).await;
+    let cleanup = cleanup_registered_resources(&mut registry, &UnusedAdmin, &s3).await;
+    assert!(
+        cleanup.succeeded,
+        "cleanup must succeed even after regression failure"
+    );
+    assert!(state.lock().expect("state").buckets.is_empty());
+    (execution.report.status, execution.report.failure)
+}
+
+#[tokio::test]
+async fn conditional_writes_detect_ignored_preconditions_and_mutated_payloads() {
+    for (label, state) in [
+        (
+            "ignored PutObject preconditions",
+            State {
+                ignore_put_preconditions: true,
+                ..State::default()
+            },
+        ),
+        (
+            "ignored CompleteMultipartUpload preconditions",
+            State {
+                ignore_multipart_preconditions: true,
+                ..State::default()
+            },
+        ),
+        (
+            "overwritten payload on rejected PutObject",
+            State {
+                overwrite_on_rejected_put: true,
+                ..State::default()
+            },
+        ),
+    ] {
+        let (status, failure) = run_case_with_state(COMPAT_OBJECT_CONDITIONAL_WRITES, state).await;
+        assert_eq!(status, ProtocolCaseStatus::Failed, "{label}: {failure:?}");
+    }
+}
+
+#[tokio::test]
+async fn multipart_checksum_enforcement_detects_500_and_corrupted_digest_regressions() {
+    for (label, state) in [
+        (
+            "missing checksum returns 500 InternalError",
+            State {
+                multipart_checksum_500_on_missing: true,
+                ..State::default()
+            },
+        ),
+        (
+            "wrong algorithm returns 500 InternalError",
+            State {
+                multipart_checksum_500_on_wrong_algo: true,
+                ..State::default()
+            },
+        ),
+        (
+            "corrupted SHA256 accepted with 200 OK",
+            State {
+                multipart_checksum_accept_corrupted: true,
+                ..State::default()
+            },
+        ),
+    ] {
+        let (status, failure) =
+            run_case_with_state(COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT, state).await;
+        assert_eq!(status, ProtocolCaseStatus::Failed, "{label}: {failure:?}");
+    }
+}
+
+#[tokio::test]
+async fn unsupported_bucket_subresource_delete_detects_204_regression() {
+    let (status, failure) = run_case_with_state(
+        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE,
+        State {
+            unsupported_subresource_delete_204: true,
+            ..State::default()
+        },
+    )
+    .await;
+    assert_eq!(status, ProtocolCaseStatus::Failed);
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|message| message.contains("501") && message.contains("succeeded")),
+        "{failure:?}"
+    );
+}
+
+#[test]
+fn crc32_ieee_checksum_matches_standard_vector() {
+    // IEEE CRC32("123456789") = 0xCBF43926 -> big-endian bytes [0xcb, 0xf4, 0x39, 0x26] -> "y/Q5Jg=="
+    assert_eq!(crc32_ieee_checksum_base64(b"123456789"), "y/Q5Jg==");
 }
 
 #[tokio::test]

@@ -64,6 +64,10 @@ impl ProtocolCaseOutcome {
 pub enum ProtocolAssertionClass {
     Ok,
     AccessDenied,
+    PreconditionFailed,
+    InvalidRequest,
+    BadDigest,
+    NotImplemented,
     NoSuchBucket,
     NoSuchBucketPolicy,
     NoSuchKey,
@@ -78,6 +82,10 @@ impl ProtocolAssertionClass {
     pub fn from_s3_error_code(error_code: &str) -> Self {
         match error_code {
             "AccessDenied" | "Forbidden" => Self::AccessDenied,
+            "PreconditionFailed" => Self::PreconditionFailed,
+            "InvalidRequest" | "InvalidArgument" => Self::InvalidRequest,
+            "BadDigest" | "InvalidDigest" => Self::BadDigest,
+            "NotImplemented" => Self::NotImplemented,
             "NoSuchBucket" => Self::NoSuchBucket,
             "NoSuchBucketPolicy" => Self::NoSuchBucketPolicy,
             "NoSuchPublicAccessBlockConfiguration" => Self::NoSuchPublicAccessBlockConfiguration,
@@ -108,7 +116,11 @@ impl ProtocolAssertionClass {
             | Self::NoSuchBucketPolicy
             | Self::NoSuchKey
             | Self::NoSuchPublicAccessBlockConfiguration => status == Some(404),
-            Self::MalformedPolicy | Self::ExpiredToken => status == Some(400),
+            Self::InvalidRequest | Self::BadDigest | Self::MalformedPolicy | Self::ExpiredToken => {
+                status == Some(400)
+            }
+            Self::PreconditionFailed => status == Some(412),
+            Self::NotImplemented => status == Some(501),
             Self::InvalidToken => match raw_error_code {
                 Some("InvalidClientTokenId") => status == Some(403),
                 Some(_) => status == Some(400),
@@ -131,7 +143,11 @@ impl ProtocolAssertionClass {
             | Self::NoSuchBucketPolicy
             | Self::NoSuchKey
             | Self::NoSuchPublicAccessBlockConfiguration => "404",
-            Self::MalformedPolicy | Self::ExpiredToken => "400",
+            Self::InvalidRequest | Self::BadDigest | Self::MalformedPolicy | Self::ExpiredToken => {
+                "400"
+            }
+            Self::PreconditionFailed => "412",
+            Self::NotImplemented => "501",
             Self::InvalidToken => match raw_error_code {
                 Some("InvalidClientTokenId") => "403",
                 Some(_) => "400",

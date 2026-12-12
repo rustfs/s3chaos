@@ -38,6 +38,7 @@ use crate::fault::{
     fresh_volume::{FRESH_VOLUME_FIXTURE_ARTIFACT, FRESH_VOLUME_HEAL_TRANSCRIPT_ARTIFACT},
     host_storage::{
         DM_FILESYSTEM_CHECK_ARTIFACT, HOST_STORAGE_CLEANUP_ARTIFACT, HOST_STORAGE_PROOF_ARTIFACT,
+        LAZYFS_ACTIVE_ARTIFACT, LAZYFS_CLEANUP_ARTIFACT, LAZYFS_PLAN_ARTIFACT,
     },
     on_disk_bitrot::{
         BITROT_CLEANUP_ARTIFACT, BITROT_CORRUPTION_WINDOW_ARTIFACT, BITROT_HEAL_ARTIFACT,
@@ -264,13 +265,24 @@ impl FaultRunSpec {
             required: FaultRunArtifactSpec::required_names_for_scenario(&scenario.name),
             event_stream: "run-events.jsonl".to_string(),
         };
-        if plan
-            .injection()
-            .is_some_and(FaultPlan::requires_static_storage)
-            && scenario.name != crate::fault::scenarios::QUORUM_P_DM_EIO_SCENARIO
+        if plan.injection().is_some_and(|injection| {
+            injection.fault().backend() == crate::fault::scenarios::FaultBackend::DeviceMapper
+        }) && scenario.name != crate::fault::scenarios::QUORUM_P_DM_EIO_SCENARIO
         {
             artifacts.required.extend(
                 [HOST_STORAGE_PROOF_ARTIFACT, HOST_STORAGE_CLEANUP_ARTIFACT].map(str::to_string),
+            );
+        }
+        if plan.injection().is_some_and(|injection| {
+            injection.fault().backend() == crate::fault::scenarios::FaultBackend::LazyFs
+        }) {
+            artifacts.required.extend(
+                [
+                    LAZYFS_PLAN_ARTIFACT,
+                    LAZYFS_ACTIVE_ARTIFACT,
+                    LAZYFS_CLEANUP_ARTIFACT,
+                ]
+                .map(str::to_string),
             );
         }
         if plan.injection().is_some_and(|plan| {
@@ -781,6 +793,10 @@ impl FaultRunTargetSpec {
             },
             FaultTarget::DedicatedBlockDevice => Self {
                 kind: "dedicated-block-device".to_string(),
+                path: None,
+            },
+            FaultTarget::DedicatedLazyFsMount => Self {
+                kind: "dedicated-lazyfs-mount".to_string(),
                 path: None,
             },
             FaultTarget::RustfsServerStatefulSet => Self {

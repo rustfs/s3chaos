@@ -16,7 +16,7 @@ use crate::{
     fault::{
         backends::{
             chaos_mesh::{self, ChaosGuard},
-            host::{self, DmFlakeyGuard, DmStatusSnapshot},
+            host::{self, DmFlakeyGuard, DmStatusSnapshot, LazyFsGuard},
             lifecycle,
         },
         config::FaultTestConfig,
@@ -58,6 +58,13 @@ pub(in crate::fault) fn require_fault_backends(
         .filter(|fault| fault.backend() == FaultBackend::DeviceMapper)
     {
         host::validate_config(config, fault.kind())?;
+    }
+    for fault in plan
+        .faults()
+        .iter()
+        .filter(|fault| fault.backend() == FaultBackend::LazyFs)
+    {
+        host::validate_lazyfs_config(config, fault, "preflight")?;
     }
     // Runtime erasure geometry is read after the fixture and S3 access path are
     // ready; neither exists yet during this static backend preflight.
@@ -109,7 +116,7 @@ fn require_fault_backend(
         FaultBackend::ChaosMeshNetworkChaos => chaos_mesh::require_networkchaos_crd(cluster),
         FaultBackend::ChaosMeshTimeChaos => chaos_mesh::require_timechaos_crd(cluster),
         FaultBackend::ChaosMeshStressChaos => chaos_mesh::require_stresschaos_crd(cluster),
-        FaultBackend::DeviceMapper => Ok(()),
+        FaultBackend::DeviceMapper | FaultBackend::LazyFs => Ok(()),
         FaultBackend::PlannedReliabilityWorkflow => {
             bail!("planned reliability workflow scenarios are catalog-only and cannot execute yet")
         }
@@ -134,6 +141,13 @@ pub(in crate::fault) fn cleanup_fault_backends(
     plan: &FaultPlan,
 ) -> Result<()> {
     cleanup_fault_backend(config, plan.fault().backend(), plan.fault().kind())?;
+    for fault in plan
+        .faults()
+        .iter()
+        .filter(|fault| fault.backend() == FaultBackend::LazyFs)
+    {
+        host::cleanup_lazyfs_host(config, fault)?;
+    }
     Ok(())
 }
 
@@ -155,7 +169,7 @@ fn cleanup_fault_backend(
             // be misattributed to (or mask) the fault under test.
             chaos_mesh::cleanup_managed_chaos(&config.cluster, &config.chaos_namespace)
         }
-        FaultBackend::DeviceMapper => Ok(()),
+        FaultBackend::DeviceMapper | FaultBackend::LazyFs => Ok(()),
         FaultBackend::PlannedReliabilityWorkflow => Ok(()),
         // A cold restart records its operator pause on the operator Deployment;
         // a previous run that died before restoring it is repaired here. Only
@@ -272,6 +286,10 @@ struct DmFlakeyFaultHandle {
     guard: Box<DmFlakeyGuard>,
 }
 
+struct LazyFsFaultHandle {
+    guard: Box<LazyFsGuard>,
+}
+
 pub(in crate::fault) struct PreparedHostFault {
     guard: Box<DmFlakeyGuard>,
 }
@@ -333,6 +351,18 @@ pub(in crate::fault) fn prepare_host_fault(
 fn apply_fault_backend(request: &FaultApplyRequest<'_>) -> Result<AppliedFault> {
     match request.injection.backend() {
         FaultBackend::DeviceMapper => apply_host_fault_backend(request),
+        FaultBackend::LazyFs => {
+            let guard = host::LazyFsGuard::apply(
+                request.config,
+                request.collector,
+                request.scenario,
+                request.injection,
+                request.run_id,
+            )?;
+            Ok(Box::new(LazyFsFaultHandle {
+                guard: Box::new(guard),
+            }))
+        }
         FaultBackend::ChaosMeshIoChaos
         | FaultBackend::ChaosMeshPodChaos
         | FaultBackend::ChaosMeshNetworkChaos
@@ -627,6 +657,45 @@ impl FaultLifecyclePort for DmFlakeyFaultHandle {
 
     fn recovery_dm_snapshot(&self) -> Option<DmStatusSnapshot> {
         self.guard.recovery_snapshot().cloned()
+    }
+}
+
+impl FaultLifecyclePort for LazyFsFaultHandle {
+    fn wait_active(&self, _timeout: Duration) -> Result<()> {
+        self.guard.ensure_active("wait-active")?;
+        Ok(())
+    }
+
+    fn ensure_active(&self, stage: &str) -> Result<()> {
+        self.guard.ensure_active(stage)?;
+        Ok(())
+    }
+
+    fn wait_after_workload_trigger(
+        &self,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>>> {
+        Some(Box::pin(self.guard.wait_for_trigger_async()))
+    }
+
+    fn delete(&mut self, timeout: Duration) -> Result<()> {
+        self.guard.cleanup_with_timeout(timeout)
+    }
+
+    fn snapshot(&self, stage: &str) -> Result<FaultStatusSnapshot> {
+        let status = match stage {
+            "active" | "after-workload" => self.guard.ensure_active(stage)?,
+            _ => self.guard.snapshot(stage)?,
+        };
+        Ok(FaultStatusSnapshot {
+            stage: stage.to_string(),
+            resource_kind: Some("lazyfs".to_string()),
+            resource_name: Some(self.guard.mount_path().to_string()),
+            chaos_status: Some(status),
+            dm_status: None,
+            quorum_dm_status: None,
+            pod_kill_status: None,
+            lifecycle_status: None,
+        })
     }
 }
 

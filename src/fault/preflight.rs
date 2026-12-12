@@ -1189,6 +1189,12 @@ fn target_requirements(
                     config.dm_fault_table.as_deref(),
                 ));
             }
+        } else if matches!(fault.target(), FaultTarget::DedicatedLazyFsMount) {
+            requirements.extend([
+                host_requirement("lazyfs_node", config.lazyfs_node.as_deref()),
+                host_requirement("lazyfs_mount_path", config.lazyfs_mount_path.as_deref()),
+                host_requirement("lazyfs_root_dir", config.lazyfs_root_dir.as_deref()),
+            ]);
         }
     }
 
@@ -1218,6 +1224,7 @@ fn target_kind(target: &FaultTarget) -> &'static str {
         FaultTarget::RustfsServerPeerNetwork => "rustfs-server-peer-network",
         FaultTarget::RustfsServerResource => "rustfs-server-resource",
         FaultTarget::DedicatedBlockDevice => "dedicated-block-device",
+        FaultTarget::DedicatedLazyFsMount => "dedicated-lazyfs-mount",
         FaultTarget::RustfsServerStatefulSet => "rustfs-server-statefulset",
     }
 }
@@ -1238,7 +1245,7 @@ fn pod_selector_proof(
             exact_pods_resolved: false,
             note: "preflight proves the selector intent; runtime pod identity is captured in fault-evidence.json".to_string(),
         }),
-        FaultTarget::DedicatedBlockDevice => None,
+        FaultTarget::DedicatedBlockDevice | FaultTarget::DedicatedLazyFsMount => None,
     }
 }
 
@@ -1249,21 +1256,29 @@ fn volume_path(target: &FaultTarget) -> Option<String> {
         | FaultTarget::RustfsServerPeerNetwork
         | FaultTarget::RustfsServerResource
         | FaultTarget::DedicatedBlockDevice
+        | FaultTarget::DedicatedLazyFsMount
         | FaultTarget::RustfsServerStatefulSet => None,
     }
 }
 
 fn host_target_proof(config: &FaultTestConfig, target: &FaultTarget) -> Option<TargetHostProof> {
-    if !matches!(target, FaultTarget::DedicatedBlockDevice) {
-        return None;
+    match target {
+        FaultTarget::DedicatedBlockDevice => Some(TargetHostProof {
+            node: config.dm_node.clone().unwrap_or_default(),
+            mapper_name: config.dm_name.clone().unwrap_or_default(),
+            mount_path: config.dm_mount_path.clone().unwrap_or_default(),
+            has_fault_table: config.dm_fault_table.is_some(),
+            has_recovery_table: config.dm_recovery_table.is_some(),
+        }),
+        FaultTarget::DedicatedLazyFsMount => Some(TargetHostProof {
+            node: config.lazyfs_node.clone().unwrap_or_default(),
+            mapper_name: "lazyfs".to_string(),
+            mount_path: config.lazyfs_mount_path.clone().unwrap_or_default(),
+            has_fault_table: false,
+            has_recovery_table: config.lazyfs_root_dir.is_some(),
+        }),
+        _ => None,
     }
-    Some(TargetHostProof {
-        node: config.dm_node.clone().unwrap_or_default(),
-        mapper_name: config.dm_name.clone().unwrap_or_default(),
-        mount_path: config.dm_mount_path.clone().unwrap_or_default(),
-        has_fault_table: config.dm_fault_table.is_some(),
-        has_recovery_table: config.dm_recovery_table.is_some(),
-    })
 }
 
 fn erasure_set_proof(spec: &FaultScenarioSpec) -> Option<TargetErasureSetProof> {
