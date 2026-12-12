@@ -41,6 +41,9 @@ struct State {
     object_etags: BTreeMap<(String, String), String>,
     versioned_buckets: BTreeSet<String>,
     versions: BTreeMap<(String, String), Vec<StoredVersion>>,
+    hide_versions_under_marker: bool,
+    misreport_version_under_marker: bool,
+    change_versions_after_marker_removal: Option<fn(&mut [StoredVersion])>,
     public_access_blocks: BTreeMap<String, ProtocolPublicAccessBlock>,
     multipart_uploads: BTreeMap<(String, String, String), BTreeMap<i32, Vec<u8>>>,
     multipart_declared_checksums: BTreeMap<(String, String, String), ProtocolChecksumAlgorithm>,
@@ -441,10 +444,8 @@ impl FakeS3 {
         &self,
         bucket: &str,
     ) -> std::result::Result<Vec<ProtocolObjectVersion>, ProtocolS3Error> {
-        Ok(self
-            .0
-            .lock()
-            .expect("state")
+        let mut state = self.0.lock().expect("state");
+        let mut entries: Vec<_> = state
             .versions
             .iter()
             .filter(|((version_bucket, _), _)| version_bucket == bucket)
@@ -455,7 +456,18 @@ impl FakeS3 {
                     delete_marker: version.delete_marker,
                 })
             })
-            .collect())
+            .collect();
+        if entries.iter().any(|v| v.delete_marker)
+            && std::mem::take(&mut state.misreport_version_under_marker)
+        {
+            entries
+                .iter_mut()
+                .find(|v| !v.delete_marker)
+                .expect("stored version")
+                .version_id
+                .push_str("-changed");
+        }
+        Ok(entries)
     }
 
     async fn get_object_version(
@@ -464,11 +476,14 @@ impl FakeS3 {
         key: &str,
         version_id: &str,
     ) -> std::result::Result<Vec<u8>, ProtocolS3Error> {
-        self.0
-            .lock()
-            .expect("state")
+        let state = self.0.lock().expect("state");
+        state
             .versions
             .get(&(bucket.to_string(), key.to_string()))
+            .filter(|versions| {
+                !(state.hide_versions_under_marker
+                    && versions.last().is_some_and(|version| version.delete_marker))
+            })
             .and_then(|versions| versions.iter().find(|version| version.id == version_id))
             .filter(|version| !version.delete_marker)
             .map(|version| version.body.clone())
@@ -483,9 +498,16 @@ impl FakeS3 {
     ) -> std::result::Result<(), ProtocolS3Error> {
         let coordinates = (bucket.to_string(), key.to_string());
         let mut state = self.0.lock().expect("state");
+        let change_versions = state.change_versions_after_marker_removal;
         let current = {
             let versions = state.versions.entry(coordinates.clone()).or_default();
+            let removing_marker = versions
+                .last()
+                .is_some_and(|v| v.delete_marker && v.id == version_id);
             versions.retain(|version| version.id != version_id);
+            if removing_marker && let Some(change) = change_versions {
+                change(versions);
+            }
             versions.last().cloned()
         };
         match current {
@@ -1295,8 +1317,54 @@ async fn run_case_with_state(case_id: &str, state: State) -> (ProtocolCaseStatus
     let current = state.lock().expect("state");
     assert!(current.buckets.is_empty());
     assert!(current.objects.is_empty());
+    assert!(current.versions.is_empty());
     assert!(current.multipart_uploads.is_empty());
     (execution.report.status, execution.report.failure)
+}
+
+#[tokio::test]
+async fn versioning_detects_unreadable_history_and_incorrect_marker_removal() {
+    for (expected, state) in [
+        (
+            "unexpected version history under delete marker",
+            State {
+                misreport_version_under_marker: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "get-version-0-under-delete-marker",
+            State {
+                hide_versions_under_marker: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "did not restore the preceding version",
+            State {
+                change_versions_after_marker_removal: Some(|versions| versions.reverse()),
+                ..Default::default()
+            },
+        ),
+        (
+            "unexpected version history after marker removal",
+            State {
+                change_versions_after_marker_removal: Some(|versions| {
+                    versions[0].id.push_str("-changed")
+                }),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let (status, failure) = run_case_with_state(COMPAT_VERSIONING_HEAD_REMOVAL, state).await;
+        assert_eq!(status, ProtocolCaseStatus::Failed, "{expected}");
+        assert!(
+            failure
+                .as_deref()
+                .is_some_and(|message| message.contains(expected)),
+            "{failure:?}"
+        );
+    }
 }
 
 #[tokio::test]

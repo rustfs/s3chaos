@@ -167,7 +167,7 @@ protocol-data-smoke:
 	$(PYTHON) protocol/data_smoke.py
 
 protocol-data-test:
-	$(PYTHON) -m unittest protocol.test_data_smoke protocol.tables.test_buckets protocol.tables.test_smoke protocol.tables.test_duckdb_readback protocol.vectors.test_smoke protocol.vectors.test_recall fault.test_local_process_recovery fault.test_local_replication
+	$(PYTHON) -m unittest protocol.test_data_smoke protocol.test_cross_node fault.test_distributed_recovery protocol.tables.test_buckets protocol.tables.test_smoke protocol.tables.test_duckdb_readback protocol.vectors.test_smoke protocol.vectors.test_recall fault.test_local_process_recovery fault.test_local_replication
 
 .PHONY: fault-process-recovery
 fault-process-recovery:
