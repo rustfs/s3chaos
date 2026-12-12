@@ -67,8 +67,11 @@ class DistributedRecoveryTests(unittest.TestCase):
         nodes = [f'http://node{n}:9000' for n in range(1, 5)]
         members = [{'address': f'node{n}:9000', 'state': 'online',
                     'drives': [{'id': f'drive{n}', 'state': 'ok'}]} for n in range(1, 5)]
-        view = {'deployment_id': 'first', 'members': members}
+        view = {'deployment_id': 'first', 'members': members,
+                'backend': {'totalSets': [1], 'totalDrivesPerSet': [4], 'onlineDisks': 4, 'offlineDisks': 0}}
         baseline = runner.check_view(view, nodes, None, None)
+        with self.assertRaises(ValueError):
+            runner.check_view({**view, 'backend': {**view['backend'], 'totalDrivesPerSet': [5]}}, nodes, None, None)
         with self.assertRaises(ValueError):
             runner.check_view(view, nodes, 'node4:9000', baseline)
         members[-1]['state'] = 'offline'

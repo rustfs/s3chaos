@@ -62,7 +62,7 @@ def cluster_view(endpoint):
             if response.status_code != 200:
                 raise RuntimeError(f'cluster information returned HTTP {response.status_code}')
             info = response.json()['info']
-    return {'deployment_id': info['deploymentID'], 'members': [
+    return {'deployment_id': info['deploymentID'], 'backend': info['backend'], 'members': [
         {'address': server['endpoint'], 'state': server['state'],
          'drives': [{'id': drive.get('uuid'), 'state': drive['state']} for drive in server.get('drives', [])]}
         for server in info['servers']]}
@@ -86,10 +86,18 @@ def check_view(view, endpoints, offline, baseline):
             raise ValueError('online member has missing or unhealthy drives')
         seen.update(ids)
         drives[address] = sorted(ids)
+    if not offline:
+        backend = view['backend']
+        sizes = list(zip(backend['totalSets'], backend['totalDrivesPerSet'], strict=True))
+        if (not sizes or not all(type(x) is int and x > 0 for pair in sizes for x in pair)
+                or sum(sets * width for sets, width in sizes) != len(seen)
+                or backend['onlineDisks'] != len(seen) or backend['offlineDisks'] != 0):
+            raise ValueError('drive inventory differs from the configured erasure layout')
     if baseline and (view['deployment_id'] != baseline['deployment_id']
                      or any(ids != baseline['drives'][addr] for addr, ids in drives.items())):
         raise ValueError('deployment identity or drive membership changed')
-    return {'deployment_id': view['deployment_id'], 'drives': drives}
+    return {'deployment_id': view['deployment_id'], 'drives': drives,
+            'members': {address: members.get(address, {}).get('state', 'absent') for address in sorted(addresses)}}
 
 
 def wait_members(endpoint, endpoints, offline, baseline, timeout):
@@ -193,24 +201,18 @@ def run(args, directory):
                                 'finished_at': timestamp()}
         if window.first_mismatch:
             raise RuntimeError('selected endpoint changed state during the workload')
-        if args.mode == 'outage':
-            publish('awaiting-recovery')
-            try:
-                wait_state(target, 'ready', args.transition_timeout)
-                report['recovery'] = 'ready'
-            except (Exception, KeyboardInterrupt) as exc:
-                report['recovery_error'] = str(exc) or type(exc).__name__
-                raise
-        report['restored'] = wait_members(observer, args.endpoint, None, report['baseline'], args.transition_timeout)
-        invoke('verify')
     except (Exception, KeyboardInterrupt) as exc:
         report.update(status='failed', error=str(exc) or type(exc).__name__)
     finally:
-        if outage_requested and 'recovery' not in report and 'recovery_error' not in report:
-            publish('awaiting-recovery')
+        if outage_requested or 'window' in report:
             try:
-                wait_state(target, 'ready', args.transition_timeout)
+                if outage_requested:
+                    publish('awaiting-recovery')
+                    wait_state(target, 'ready', args.transition_timeout)
+                report['restored'] = wait_members(observer, args.endpoint, None, report['baseline'], args.transition_timeout)
                 report['recovery'] = 'ready'
+                if report['status'] == 'running':
+                    invoke('verify')
             except (Exception, KeyboardInterrupt) as exc:
                 report.update(status='failed', recovery_error=str(exc) or type(exc).__name__)
         if state.exists():
