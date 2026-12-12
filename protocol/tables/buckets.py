@@ -20,62 +20,93 @@ def check_status(response, expected, operation):
         raise SmokeFailure(f'{operation} did not return HTTP {expected}')
 
 
-def run(client):
-    name = f'sdk-tables-{uuid4().hex}'
-    print(f'S3 Tables bucket: {name}', file=sys.stderr, flush=True)
-    with step('CreateTableBucket'):
-        created = client.create_table_bucket(name=name)
-        arn = created.get('arn')
-        pattern = rf'arn:aws[-a-z0-9]*:s3tables:{re.escape(client.meta.region_name)}:([0-9]{{12}}):bucket/{name}'
-        match = re.fullmatch(pattern, arn) if isinstance(arn, str) else None
-        if not match:
-            raise SmokeFailure('CreateTableBucket returned an ARN outside the generated bucket name or region')
+def check_listing(client, prefix, expected):
+    seen = set()
+    tokens = set()
+    listed_arns_by_page = []
+    params = {'prefix': prefix, 'maxBuckets': 1}
+    fields = ('arn', 'name', 'ownerAccountId', 'createdAt')
+    for _ in range(32):
+        page = client.list_table_buckets(**params)
+        check_status(page, 200, 'ListTableBuckets')
+        buckets = page['tableBuckets']
+        if len(buckets) > 1:
+            raise SmokeFailure('ListTableBuckets exceeded maxBuckets=1')
+        for bucket in buckets:
+            name = bucket.get('name')
+            if name not in expected or name in seen:
+                raise SmokeFailure('ListTableBuckets returned an unexpected or duplicate bucket')
+            if any(bucket.get(field) != expected[name][field] for field in fields):
+                raise SmokeFailure('ListTableBuckets returned fields that differ from GetTableBucket')
+            seen.add(name)
+        listed_arns_by_page.append([bucket['arn'] for bucket in buckets])
+        token = page.get('continuationToken')
+        if token is None:
+            if seen != expected.keys():
+                raise SmokeFailure('ListTableBuckets omitted a created bucket')
+            return listed_arns_by_page
+        if not isinstance(token, str) or not token or token in tokens:
+            raise SmokeFailure('ListTableBuckets returned an invalid or repeated continuationToken')
+        tokens.add(token)
+        params['continuationToken'] = token
+    raise SmokeFailure('ListTableBuckets exceeded the 32-page smoke test budget')
 
+
+def delete_bucket(client, arn):
+    with step('DeleteTableBucket'):
+        check_status(client.delete_table_bucket(tableBucketARN=arn), 204, 'DeleteTableBucket')
+    with step('GetTableBucket after deletion'):
+        try:
+            client.get_table_bucket(tableBucketARN=arn)
+        except client.exceptions.NotFoundException as exc:
+            check_status(exc.response, 404, 'GetTableBucket after deletion')
+            if exc.response.get('Error', {}).get('Code') != 'NotFoundException':
+                raise SmokeFailure('GetTableBucket after deletion returned an unexpected error code')
+        else:
+            raise SmokeFailure('GetTableBucket still found the deleted bucket')
+
+
+def run(client):
+    prefix = f'sdk-tables-{uuid4().hex}'
+    names = [f'{prefix}-a', f'{prefix}-b']
+    owned = {}
+    expected = {}
     failures = []
+    print(f'S3 Tables buckets: {", ".join(names)}', file=sys.stderr, flush=True)
     try:
-        check_status(created, 200, 'CreateTableBucket')
-        with step('GetTableBucket'):
-            got = client.get_table_bucket(tableBucketARN=arn)
-            check_status(got, 200, 'GetTableBucket')
-            if (got.get('arn'), got.get('name'), got.get('ownerAccountId')) != (arn, name, match[1]):
-                raise SmokeFailure('GetTableBucket returned a different bucket identity')
-            if not isinstance(got.get('createdAt'), datetime):
-                raise SmokeFailure('GetTableBucket returned no valid creation time')
+        for name in names:
+            with step(f'CreateTableBucket {name}'):
+                created = client.create_table_bucket(name=name)
+                arn = created.get('arn')
+                region = re.escape(client.meta.region_name)
+                pattern = rf'arn:aws[-a-z0-9]*:s3tables:{region}:([0-9]{{12}}):bucket/{name}'
+                match = re.fullmatch(pattern, arn) if isinstance(arn, str) else None
+                if not match:
+                    raise SmokeFailure('CreateTableBucket returned an ARN outside the generated bucket name or region')
+                owned[name] = arn
+                check_status(created, 200, 'CreateTableBucket')
+            with step(f'GetTableBucket {name}'):
+                got = client.get_table_bucket(tableBucketARN=arn)
+                check_status(got, 200, 'GetTableBucket')
+                if (got.get('arn'), got.get('name'), got.get('ownerAccountId')) != (arn, name, match[1]):
+                    raise SmokeFailure('GetTableBucket returned a different bucket identity')
+                if not isinstance(got.get('createdAt'), datetime):
+                    raise SmokeFailure('GetTableBucket returned no valid creation time')
+                expected[name] = got
         with step('ListTableBuckets'):
-            pages = client.get_paginator('list_table_buckets').paginate(prefix=name)
-            entries = []
-            for index, page in enumerate(pages):
-                if index >= 32:
-                    raise SmokeFailure('ListTableBuckets exceeded the 32-page smoke test budget')
-                check_status(page, 200, 'ListTableBuckets')
-                for bucket in page['tableBuckets']:
-                    if not bucket['name'].startswith(name):
-                        raise SmokeFailure('ListTableBuckets returned a name outside the requested prefix')
-                    if bucket['name'] == name:
-                        entries.append(bucket)
-            fields = ('arn', 'name', 'ownerAccountId', 'createdAt')
-            if len(entries) != 1 or any(entries[0].get(k) != got[k] for k in fields):
-                raise SmokeFailure('ListTableBuckets did not contain the created bucket exactly once with matching fields')
+            pages = check_listing(client, prefix, expected)
     except SmokeFailure as exc:
         failures.append(str(exc))
     finally:
-        try:
-            with step('DeleteTableBucket'):
-                check_status(client.delete_table_bucket(tableBucketARN=arn), 204, 'DeleteTableBucket')
-            with step('GetTableBucket after deletion'):
-                try:
-                    client.get_table_bucket(tableBucketARN=arn)
-                except client.exceptions.NotFoundException as exc:
-                    check_status(exc.response, 404, 'GetTableBucket after deletion')
-                    if exc.response.get('Error', {}).get('Code') != 'NotFoundException':
-                        raise SmokeFailure('GetTableBucket after deletion returned an unexpected error code')
-                else:
-                    raise SmokeFailure('GetTableBucket still found the deleted bucket')
-        except SmokeFailure as exc:
-            failures.append(str(exc))
+        for arn in owned.values():
+            try:
+                delete_bucket(client, arn)
+            except SmokeFailure as exc:
+                failures.append(f'{arn}: {exc}')
     if failures:
         raise SmokeFailure(' / '.join(failures))
-    return {'case': 'table-bucket-lifecycle', 'status': 'passed', 'bucket': name, 'arn': arn}
+    return {'case': 'table-bucket-lifecycle', 'status': 'passed', 'bucket': names[0], 'arn': owned[names[0]],
+            'list_pages': len(pages), 'listed_arns_by_page': pages, 'cleanup': 'passed'}
 
 
 def main():
@@ -97,6 +128,7 @@ def main():
         result = run(client)
     except SmokeFailure as exc:
         print(str(exc), file=sys.stderr)
+        print(json.dumps({'case': 'table-bucket-lifecycle', 'status': 'failed', 'failure': {'message': str(exc)}}))
         return 1
     print(json.dumps(result))
     return 0

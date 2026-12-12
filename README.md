@@ -127,12 +127,14 @@ Each invocation runs three checks:
 
 | Case | Evidence required for a pass |
 | --- | --- |
-| `table-bucket-lifecycle` | Boto3 creates a separate table bucket, checks identity and creation time through get and list, deletes it and verifies the modeled HTTP 404. |
-| `iceberg-two-snapshot-readback` | PyIceberg commits two appends, reloads the table, checks snapshot ancestry and reads exact rows at the current and previous snapshot. |
-| `s3-vectors-readback` | Boto3 verifies data and metadata after an upsert, follows pagination, checks a filtered cosine ranking and distances, and reads the surviving keys after deletion. |
+| `table-bucket-lifecycle` | Boto3 creates two buckets with one prefix. Listing one bucket per page must return both identities exactly once, matching the individual reads. Each bucket must return the modeled HTTP 404 after deletion. |
+| `iceberg-two-snapshot-readback` | PyIceberg commits two appends and checks their parent relationship. A property update conditioned on the current snapshot must succeed. The same operation conditioned on the previous snapshot must return HTTP 409 and preserve the accepted property, current snapshot and exact rows at both snapshots. |
+| `s3-vectors-readback` | Separate cosine and Euclidean indexes must return the expected distances and rankings after an upsert. The case checks data, metadata, pagination, filters and search results after deletion. |
 
 The run prints its new evidence directory under `target/protocol-data/`.
-It contains `summary.json` and stdout/stderr for each case. A successful
+It contains `summary.json` and stdout/stderr for each case. The summary
+records SDK versions, process exit codes for completed cases, and structured
+failure details when a checker produced them. A successful
 exit requires a matching success record from every case. The timeout is 300
 seconds per case. Use `python protocol/data_smoke.py --help` for the timeout
 and output directory options. A timeout or interruption can leave fixtures.
@@ -147,6 +149,9 @@ The `protocol-sdk-data-<run-id>` artifact contains the results, verified
 target fingerprint and candidate provenance. Pull requests run the checkers' offline regression
 tests with `make protocol-data-test`. These three checks exercise normal
 operation; recovery qualification requires observations across a fault.
+
+For release sign-off, use the [release qualification guide](docs/RELEASE_QUALIFICATION.md)
+to select cases, bind reports to the tested build, and record which product guarantees were exercised.
 
 ### Results, reproduction, and cleanup
 

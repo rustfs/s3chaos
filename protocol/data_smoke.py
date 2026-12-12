@@ -1,7 +1,9 @@
 """Run the SDK data checks on one dedicated RustFS deployment."""
 
 import argparse
+from contextlib import ExitStack, suppress
 from datetime import datetime, timezone
+from importlib import metadata
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import signal
 import subprocess
 import sys
 from tempfile import mkdtemp
+from time import monotonic
 from urllib.parse import urlsplit
 
 CHECKS = {
@@ -28,47 +31,82 @@ def publish(directory, summary):
     pending.replace(directory / "summary.json")
 
 
+def sdk_versions():
+    versions = {}
+    for package in ("boto3", "botocore", "pyiceberg", "pyarrow"):
+        try:
+            versions[package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            versions[package] = None
+    return versions
+
+
+def wait_for_worker(process, timeout, cancelled):
+    deadline = monotonic() + timeout
+    while not cancelled() and (remaining := deadline - monotonic()) > 0:
+        try:
+            process.wait(timeout=min(remaining, 0.1))
+            return True
+        except subprocess.TimeoutExpired:
+            continue
+    return False
+
+
 def run_check(directory, case, script, timeout):
     result = {"started_at": now(), "status": "running"}
+    interrupts = 0
+
+    def on_interrupt(signum, frame):
+        nonlocal interrupts
+        interrupts += 1
+
     output = directory / f"{case}.stdout"
-    with output.open("wb") as stdout, (directory / f"{case}.stderr").open("wb") as stderr:
+    with output.open("wb") as stdout, (directory / f"{case}.stderr").open("wb") as stderr, ExitStack() as handlers:
+        # Remember signals even while Popen is acquiring the process handle.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(signum, on_interrupt)
+            handlers.callback(signal.signal, signum, previous)
         with subprocess.Popen([sys.executable, str(script)], stdout=stdout, stderr=stderr,
                               start_new_session=True) as process:
-            try:
-                process.wait(timeout=timeout)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-                interrupted = isinstance(error, KeyboardInterrupt)
-                process.send_signal(signal.SIGINT)
-                try:
-                    process.wait(timeout=10)
-                except (subprocess.TimeoutExpired, KeyboardInterrupt) as cleanup_error:
-                    interrupted = interrupted or isinstance(cleanup_error, KeyboardInterrupt)
-                    process.kill()
-                    process.wait()
-                outcome = "interrupted" if interrupted else "timeout"
-                return {**result, "finished_at": now(), "status": outcome}
+            completed = wait_for_worker(process, timeout, lambda: interrupts)
+            if interrupts or not completed:
+                initial_interrupts = interrupts
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGINT)
+                wait_for_worker(process, 10, lambda: interrupts != initial_interrupts)
+                # Descendants can outlive the group leader or ignore SIGINT.
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+    if interrupts or not completed:
+        return {**result, "finished_at": now(), "status": "interrupted" if interrupts else "timeout"}
     result.update(finished_at=now(), exit_code=process.returncode, status="failed")
-    if process.returncode == 0:
-        try:
-            evidence = json.loads(output.read_text(encoding="utf-8").splitlines()[-1])
-        except (ValueError, IndexError):
-            evidence = None
-        if isinstance(evidence, dict) and evidence.get("case") == case and evidence.get("status") == "passed":
-            result.update(status="passed", evidence=evidence)
-        else:
-            result["status"] = "invalid-evidence"
+    try:
+        evidence = json.loads(output.read_text(encoding="utf-8").splitlines()[-1])
+    except (ValueError, IndexError):
+        evidence = None
+    expected_status = "passed" if process.returncode == 0 else "failed"
+    if isinstance(evidence, dict) and evidence.get("case") == case and evidence.get("status") == expected_status:
+        result.update(status=expected_status, evidence=evidence)
+    elif process.returncode == 0:
+        result["status"] = "invalid-evidence"
     return result
 
 
-def run(directory, endpoint, timeout):
+def run(directory, endpoint, timeout, *, announce=False):
     summary = {
-        "schema_version": 1, "endpoint": endpoint, "started_at": now(), "status": "running",
+        "schema_version": 1, "endpoint": endpoint, "started_at": now(), "status": "pending",
         "warehouse": os.environ.get("S3CHAOS_TABLE_WAREHOUSE"),
         "vector_bucket": os.environ.get("S3CHAOS_VECTOR_BUCKET"),
-        "region": os.environ.get("AWS_DEFAULT_REGION") or "us-east-1",
+        "region": os.environ.get("AWS_DEFAULT_REGION") or "us-east-1", "sdk_versions": {},
         "checks": {case: {"status": "pending"} for case in CHECKS},
     }
     try:
+        publish(directory, summary)
+        if announce:
+            print(directory, flush=True)
+        summary["sdk_versions"] = sdk_versions()
+        summary["status"] = "running"
         for case, script in CHECKS.items():
             summary["checks"][case] = {"status": "running", "started_at": now()}
             publish(directory, summary)
@@ -109,9 +147,9 @@ def main():
         parser.error("--timeout must be positive")
     args.output.mkdir(parents=True, exist_ok=True)
     directory = Path(mkdtemp(prefix="data-smoke-", dir=args.output)).resolve()
-    print(directory, flush=True)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    return run(directory, endpoint, args.timeout)
+    return run(directory, endpoint, args.timeout, announce=True)
 
 
 if __name__ == "__main__":

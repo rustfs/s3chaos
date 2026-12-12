@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import json
 import os
 import sys
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 
@@ -37,7 +38,23 @@ def verify_rows(table, expected, snapshot_id=None):
         raise SmokeFailure(f"row values differ for snapshot {snapshot_id or 'current'}")
 
 
-def run(catalog, arrow):
+def check_table_target(table, endpoint, warehouse):
+    if table.io.properties.get('s3.endpoint', '').rstrip('/') != endpoint:
+        raise SmokeFailure('table FileIO selected a different S3 endpoint')
+    provider = table.location_provider()
+    for location in (table.location(), table.metadata_location, provider.data_path, provider.metadata_path):
+        address = urlsplit(location)
+        if address.scheme != 's3' or address.netloc != warehouse:
+            raise SmokeFailure('table location is outside the dedicated warehouse')
+    return table
+
+
+def run(catalog, arrow, endpoint, warehouse):
+    if (catalog.uri.rstrip('/') != endpoint + '/iceberg'
+            or catalog.properties.get('prefix') != warehouse
+            or catalog.properties.get('warehouse') != warehouse
+            or catalog.properties.get('s3.endpoint', '').rstrip('/') != endpoint):
+        raise SmokeFailure('catalog selected a different endpoint or warehouse')
     run_id = uuid4().hex
     namespace = f"s3chaos_{run_id}"
     identifier = (namespace, 'events')
@@ -57,19 +74,39 @@ def run(catalog, arrow):
         with step('create table'):
             table = catalog.create_table(identifier, schema=schema)
             created_table = True
+            check_table_target(table, endpoint, warehouse)
         with step('first append and reload'):
             table.append(arrow.Table.from_pylist(rows, schema=schema))
-            table = catalog.load_table(identifier)
+            table = check_table_target(catalog.load_table(identifier), endpoint, warehouse)
             first = table.current_snapshot()
             if first is None:
                 raise SmokeFailure('first append produced no current snapshot')
             verify_rows(table, rows)
         with step('second append and reload'):
             table.append(arrow.Table.from_pylist(additional, schema=schema))
-            table = catalog.load_table(identifier)
+            table = check_table_target(catalog.load_table(identifier), endpoint, warehouse)
             second = table.current_snapshot()
             if second is None or second.snapshot_id == first.snapshot_id or second.parent_snapshot_id != first.snapshot_id:
                 raise SmokeFailure('second append did not produce a child of the first snapshot')
+        with step('conditional metadata commit'):
+            from pyiceberg.exceptions import CommitFailedException
+            from pyiceberg.table.update import AssertRefSnapshotId, SetPropertiesUpdate
+
+            marker = 's3chaos.snapshot-check'
+            catalog.commit_table(table, (AssertRefSnapshotId(ref='main', snapshot_id=second.snapshot_id),),
+                                 (SetPropertiesUpdate(updates={marker: 'current'}),))
+            try:
+                catalog.commit_table(table, (AssertRefSnapshotId(ref='main', snapshot_id=first.snapshot_id),),
+                                     (SetPropertiesUpdate(updates={marker: 'stale'}),))
+            except CommitFailedException as exc:
+                response = getattr(exc.__cause__, 'response', None)
+                if getattr(response, 'status_code', None) != 409:
+                    raise SmokeFailure('stale snapshot conflict has no HTTP 409 evidence') from None
+            else:
+                raise SmokeFailure('catalog accepted the stale snapshot requirement')
+            table = check_table_target(catalog.load_table(identifier), endpoint, warehouse)
+            if table.properties.get(marker) != 'current' or table.current_snapshot() != second:
+                raise SmokeFailure('catalog state changed after the stale snapshot conflict')
         with step('current and historical scans'):
             verify_rows(table, rows + additional)
             verify_rows(table, rows, first.snapshot_id)
@@ -94,7 +131,7 @@ def run(catalog, arrow):
         raise SmokeFailure(' / '.join(failures))
     return {'case': 'iceberg-two-snapshot-readback', 'status': 'passed', 'namespace': namespace,
             'snapshot_ids': [first.snapshot_id, second.snapshot_id], 'current_rows': len(rows + additional),
-            'historical_rows': len(rows)}
+            'historical_rows': len(rows), 'stale_commit_http_status': 409}
 
 
 def main():
@@ -121,9 +158,10 @@ def main():
             if token := os.environ.get('AWS_SESSION_TOKEN'):
                 props['s3.session-token'] = token
             catalog = load_catalog('s3chaos', **props)
-        result = run(catalog, arrow)
+        result = run(catalog, arrow, endpoint, args.warehouse)
     except SmokeFailure as exc:
         print(str(exc), file=sys.stderr)
+        print(json.dumps({'case': 'iceberg-two-snapshot-readback', 'status': 'failed', 'failure': {'message': str(exc)}}))
         return 1
     print(json.dumps(result))
     return 0

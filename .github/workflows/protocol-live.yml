@@ -222,14 +222,17 @@ jobs:
             "$RUSTFS_TARGET_ENDPOINT_OVERRIDE_HOST" "$RUSTFS_TARGET_ENDPOINT_OVERRIDE_DECISION" \
             > target/sdk-data/target-provenance.env
       - name: Verify the dedicated deployment fingerprint
+        env:
+          RUSTFS_PROTOCOL_COMPAT_REGION: us-east-1
         run: |
-          set -o pipefail
-          scripts/protocol-test.sh suite-plan protocol/examples/smoke.yaml |
-            jq -e --arg expected "$RUSTFS_PROTOCOL_TEST_TARGET_FINGERPRINT" '
-              select(.preflight.adminApiReachable == true) | .target.fingerprint |
-              select((.deploymentId | length) > 0 and (.deploymentId | startswith("s3-endpoint:") | not)) |
-              select(.sha256 == $expected)
-            ' > target/sdk-data/target.json
+          export RUSTFS_PROTOCOL_COMPAT_SERVER_ENDPOINT="$RUSTFS_PROTOCOL_TEST_ENDPOINT"
+          case "$RUSTFS_PROTOCOL_TEST_ENDPOINT" in
+            https://*) export RUSTFS_PROTOCOL_COMPAT_ENABLE_HTTPS=1 ;;
+            http://*) export RUSTFS_PROTOCOL_COMPAT_ENABLE_HTTPS=0 ;;
+            *) exit 1 ;;
+          esac
+          cargo run --locked --quiet --bin s3chaos -- protocol-mint-verify-target \
+            > target/sdk-data/target-fingerprint.txt
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
