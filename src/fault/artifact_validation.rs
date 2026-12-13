@@ -2368,6 +2368,9 @@ fn validate_fault_artifacts_with_identity(
     identity: ArtifactIdentityPolicy<'_>,
 ) -> Result<ArtifactValidationReport> {
     let scenario_spec = scenarios::scenario_spec(&options.scenario)?;
+    if crate::fault::express_scenarios::is_express_scenario(&options.scenario) {
+        return validate_express_execution_artifacts(options, identity, scenario_spec.case_name);
+    }
     if options.scenario == scenarios::CREDENTIAL_ROTATION_MID_LOAD_SCENARIO {
         return validate_credential_rotation_artifacts(options, identity, scenario_spec.case_name);
     }
@@ -3514,6 +3517,78 @@ fn validate_bitrot_failure_event(
     Ok(())
 }
 
+fn validate_express_execution_artifacts(
+    options: &ArtifactValidationOptions,
+    identity: ArtifactIdentityPolicy<'_>,
+    case_name: &str,
+) -> Result<ArtifactValidationReport> {
+    use crate::fault::express_scenarios::{
+        EXPRESS_CLEANUP_ARTIFACT, EXPRESS_VERDICT_ARTIFACT, ExpressScenarioVerdict,
+    };
+    let artifacts =
+        locate_required_artifacts(&options.artifact_root, case_name, &options.scenario)?;
+    let metadata = read_json::<RunMetadataArtifact>(required(&artifacts, "run-metadata.json")?)?;
+    let json_spec = read_json::<FaultRunSpec>(required(&artifacts, "run-spec.json")?)?;
+    let yaml_spec = read_yaml::<FaultRunSpec>(required(&artifacts, "run-spec.yaml")?)?;
+    ensure!(
+        json_spec == yaml_spec,
+        "express fault JSON/YAML run specs differ"
+    );
+    validate_run_spec(&json_spec, options)?;
+    ensure!(
+        json_spec.execution_kind()? == ExecutionKind::Express
+            && metadata.scenario == options.scenario
+            && metadata.run_id == json_spec.metadata.run_id
+            && json_spec.metadata.name == case_name
+            && !json_spec.workload.versioning,
+        "express metadata does not match its unversioned run spec"
+    );
+    if let Some(run_id) = identity.planned_run_id() {
+        ensure!(
+            metadata.run_id == run_id,
+            "express artifact run_id does not match planned attempt"
+        );
+    }
+    let workload = read_json::<WorkloadPlan>(required(&artifacts, "workload-plan.json")?)?;
+    ensure!(
+        workload == json_spec.workload.plan,
+        "express workload plan differs from run spec"
+    );
+    let verdict =
+        read_json::<ExpressScenarioVerdict>(required(&artifacts, EXPRESS_VERDICT_ARTIFACT)?)?;
+    ensure!(
+        verdict.passed
+            && verdict.scenario == options.scenario
+            && verdict.run_id == metadata.run_id
+            && verdict.verified_items > 0,
+        "express verdict did not pass with verified items"
+    );
+    let cleanup_raw = fs::read_to_string(required(&artifacts, EXPRESS_CLEANUP_ARTIFACT)?)?;
+    ensure!(
+        !cleanup_raw.trim().is_empty(),
+        "express cleanup receipt artifact is empty"
+    );
+    let events = read_jsonl::<RunEvent>(required(&artifacts, "run-events.jsonl")?)?;
+    ensure!(
+        events
+            .iter()
+            .all(|event| event.scenario == options.scenario && event.run_id == metadata.run_id)
+            && has_event(&events, "run", RunEventStatus::Succeeded),
+        "express run-events.jsonl does not prove successful completion"
+    );
+    Ok(ArtifactValidationReport {
+        scenario: options.scenario.clone(),
+        case_name: case_name.to_string(),
+        terminal_stage: "run".to_string(),
+        run_succeeded: true,
+        seed: workload.seed,
+        client_disruptions: 0,
+        recommitted: 0,
+        committed: verdict.verified_items,
+        required_artifacts: json_spec.artifacts.required,
+    })
+}
+
 fn validate_credential_rotation_artifacts(
     options: &ArtifactValidationOptions,
     identity: ArtifactIdentityPolicy<'_>,
@@ -4354,6 +4429,9 @@ fn validate_run_spec(spec: &FaultRunSpec, options: &ArtifactValidationOptions) -
             ExecutionKind::CredentialRotation => {
                 bail!("credential rotation must use its executable catalog entry")
             }
+            ExecutionKind::Express => {
+                bail!("S3 Express scenarios must use their executable catalog entries")
+            }
         }
     }
     validate_run_spec_catalog_contract(spec, options)?;
@@ -4593,6 +4671,22 @@ fn validate_run_spec_catalog_contract(
                 Some(case),
             )
         }
+        ExecutionKind::Express => {
+            let (params, operation_timeout_seconds) = match &spec.execution {
+                Some(crate::fault::spec::FaultRunExecutionSpec::Express {
+                    params,
+                    operation_timeout_seconds,
+                    ..
+                }) => (params.clone(), *operation_timeout_seconds),
+                _ => unreachable!("execution_kind validated the express shape"),
+            };
+            (
+                operation_timeout_seconds,
+                1,
+                FaultInjectionParameters::Express(params),
+                None,
+            )
+        }
     };
     let scenario = FaultScenario {
         name: options.scenario.clone(),
@@ -4636,6 +4730,7 @@ fn validate_run_spec_catalog_contract(
         FaultWorkloadMode::S3MixedWithWarp => "s3-mixed-with-warp",
         FaultWorkloadMode::AckTriggeredQuietMutation => "ack-triggered-quiet-mutation",
         FaultWorkloadMode::CredentialRotation => "credential-rotation",
+        FaultWorkloadMode::S3ExpressUnversioned => "s3-express-unversioned",
     };
     ensure!(
         spec.workload.mode == expected_mode,

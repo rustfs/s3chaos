@@ -20,6 +20,7 @@ use std::time::Duration;
 use crate::fault::{
     admin_topology::{AdminTopologyKind, AdminTopologyPlan},
     config::{DEFAULT_RUSTFS_VOLUME_PATH, FaultTestConfig, validate_rustfs_volume_path},
+    express_scenarios::{ExpressCaseId, ExpressExecutionPlan, ExpressScenarioParams},
     quorum::{ErasureSetShape, MAX_ERASURE_SET_SHARDS, QuorumCaseClass, QuorumVolumeBoundary},
     scenarios::{
         ADMIN_DECOMMISSION_SCENARIO, ADMIN_REBALANCE_SCENARIO, CLOCK_SKEW_SCENARIO,
@@ -28,18 +29,22 @@ use crate::fault::{
         DM_DROP_WRITES_AFTER_ACK_MULTIPART_COMPLETE_SCENARIO,
         DM_DROP_WRITES_AFTER_ACK_OVERWRITE_SCENARIO, DM_DROP_WRITES_AFTER_ACK_PUT_SCENARIO,
         DM_DROP_WRITES_AFTER_ACK_ZERO_BYTE_PUT_SCENARIO, DM_DUST_SCENARIO, DM_FLAKEY_SCENARIO,
-        DM_FLAKEY_VERSIONED_HOT_SCENARIO, FRESH_VOLUME_REPLACEMENT_SCENARIO, FaultBackend,
-        FaultParameterSchema, FaultScenario, FaultScenarioSpec, IO_EIO_DURING_MULTIPART_SCENARIO,
-        IO_EIO_SAME_POD_TWO_VOLUMES_SCENARIO, IO_EIO_SCENARIO, IO_LATENCY_SCENARIO,
-        IO_READ_MISTAKE_SCENARIO, IO_READ_ONLY_SCENARIO, LAZYFS_POWERLOSS_SCENARIO,
-        METADATA_SHARD_CORRUPTION_SCENARIO, NETWORK_ASYMMETRIC_PARTITION_SCENARIO,
-        NETWORK_CORRUPT_SCENARIO, NETWORK_DELAY_SCENARIO, NETWORK_DUPLICATE_SCENARIO,
-        NETWORK_FLAKY_SCENARIO, NETWORK_LOSS_SCENARIO, NETWORK_PARTITION_DURING_HEAL_SCENARIO,
-        NETWORK_PARTITION_ONE_SCENARIO, NETWORK_PARTITION_WRITE_QUORUM_LOSS_SCENARIO,
-        NETWORK_SPLIT_BRAIN_SCENARIO, NODE_CRASH_PROXY_SCENARIO, ON_DISK_BITROT_SCENARIO,
-        POD_CRASH_VERSIONED_HOT_SCENARIO, POD_FAILURE_QUORUM_EDGE_SCENARIO, POD_FAILURE_SCENARIO,
-        POD_GRACEFUL_RESTART_ONE_SCENARIO, POD_KILL_ONE_SCENARIO, POD_RESTART_STORM_SCENARIO,
-        QUORUM_P_DM_EIO_SCENARIO, QUORUM_P_IO_FAULT_SCENARIO, QUORUM_P_PLUS_ONE_IO_FAULT_SCENARIO,
+        DM_FLAKEY_VERSIONED_HOT_SCENARIO, EXPRESS_APPEND_RESET_SCENARIO,
+        EXPRESS_MPU_PRESSURE_SCENARIO, EXPRESS_RENAME_KILL_SCENARIO,
+        EXPRESS_SESSION_STORM_SCENARIO, EXPRESS_UNVERSIONED_BITROT_SCENARIO,
+        EXPRESS_UPGRADE_SCENARIO, EXPRESS_ZONE_EXPAND_SCENARIO, FRESH_VOLUME_REPLACEMENT_SCENARIO,
+        FaultBackend, FaultParameterSchema, FaultScenario, FaultScenarioSpec,
+        IO_EIO_DURING_MULTIPART_SCENARIO, IO_EIO_SAME_POD_TWO_VOLUMES_SCENARIO, IO_EIO_SCENARIO,
+        IO_LATENCY_SCENARIO, IO_READ_MISTAKE_SCENARIO, IO_READ_ONLY_SCENARIO,
+        LAZYFS_POWERLOSS_SCENARIO, METADATA_SHARD_CORRUPTION_SCENARIO,
+        NETWORK_ASYMMETRIC_PARTITION_SCENARIO, NETWORK_CORRUPT_SCENARIO, NETWORK_DELAY_SCENARIO,
+        NETWORK_DUPLICATE_SCENARIO, NETWORK_FLAKY_SCENARIO, NETWORK_LOSS_SCENARIO,
+        NETWORK_PARTITION_DURING_HEAL_SCENARIO, NETWORK_PARTITION_ONE_SCENARIO,
+        NETWORK_PARTITION_WRITE_QUORUM_LOSS_SCENARIO, NETWORK_SPLIT_BRAIN_SCENARIO,
+        NODE_CRASH_PROXY_SCENARIO, ON_DISK_BITROT_SCENARIO, POD_CRASH_VERSIONED_HOT_SCENARIO,
+        POD_FAILURE_QUORUM_EDGE_SCENARIO, POD_FAILURE_SCENARIO, POD_GRACEFUL_RESTART_ONE_SCENARIO,
+        POD_KILL_ONE_SCENARIO, POD_RESTART_STORM_SCENARIO, QUORUM_P_DM_EIO_SCENARIO,
+        QUORUM_P_IO_FAULT_SCENARIO, QUORUM_P_PLUS_ONE_IO_FAULT_SCENARIO,
         ROLLING_RESTART_ALL_SCENARIO, STALE_DISK_RETURN_DETECT_SCENARIO, STRESS_CPU_SCENARIO,
         STRESS_MEMORY_SCENARIO, WARP_UNDER_CHAOS_SCENARIO, scenario_spec,
     },
@@ -62,6 +67,7 @@ pub enum FaultWorkloadMode {
     S3MixedWithWarp,
     AckTriggeredQuietMutation,
     CredentialRotation,
+    S3ExpressUnversioned,
 }
 
 /// The top-level execution route for a fault-test scenario.
@@ -75,6 +81,7 @@ pub enum ExecutionPlan {
     Admin(AdminExecutionPlan),
     CredentialRotation(CredentialRotationExecutionPlan),
     StorageRecovery(StorageRecoveryExecutionPlan),
+    Express(ExpressExecutionPlan),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +91,7 @@ pub enum ExecutionKind {
     Admin,
     CredentialRotation,
     StorageRecovery,
+    Express,
 }
 
 impl ExecutionKind {
@@ -93,6 +101,7 @@ impl ExecutionKind {
             Self::Admin => "admin",
             Self::CredentialRotation => "credential-rotation",
             Self::StorageRecovery => "storage-recovery",
+            Self::Express => "express",
         }
     }
 }
@@ -212,6 +221,40 @@ impl ExecutionPlan {
                     topology: AdminTopologyPlan::for_scenario(&scenario.name)?,
                 }))
             }
+            EXPRESS_APPEND_RESET_SCENARIO
+            | EXPRESS_RENAME_KILL_SCENARIO
+            | EXPRESS_SESSION_STORM_SCENARIO
+            | EXPRESS_ZONE_EXPAND_SCENARIO
+            | EXPRESS_UPGRADE_SCENARIO
+            | EXPRESS_UNVERSIONED_BITROT_SCENARIO
+            | EXPRESS_MPU_PRESSURE_SCENARIO => {
+                ensure!(
+                    scenario.name == spec.scenario,
+                    "express scenario/spec mismatch: scenario={}, spec={}",
+                    scenario.name,
+                    spec.scenario
+                );
+                let case_id = ExpressCaseId::for_scenario(&scenario.name)
+                    .context("missing Express case id")?;
+                let params = match &options.scenario_parameters {
+                    FaultInjectionParameters::Default => ExpressScenarioParams::default(),
+                    FaultInjectionParameters::Express(params) => params.clone(),
+                    other => bail!(
+                        "express scenario {} requires default or kind=express params, got {:?}",
+                        scenario.name,
+                        other
+                    ),
+                };
+                params.validate_for_scenario(&scenario.name)?;
+                Ok(Self::Express(ExpressExecutionPlan {
+                    scenario: scenario.name.clone(),
+                    case_id,
+                    case_name: scenario.case_name,
+                    backend: params.backend,
+                    operation_timeout: scenario.duration,
+                    params,
+                }))
+            }
             _ => {
                 FaultPlan::from_scenario_with_options(scenario, spec, options).map(Self::Injection)
             }
@@ -224,6 +267,7 @@ impl ExecutionPlan {
             Self::Admin(_) => ExecutionKind::Admin,
             Self::CredentialRotation(_) => ExecutionKind::CredentialRotation,
             Self::StorageRecovery(_) => ExecutionKind::StorageRecovery,
+            Self::Express(_) => ExecutionKind::Express,
         }
     }
 
@@ -233,6 +277,7 @@ impl ExecutionPlan {
             Self::Admin(plan) => &plan.scenario,
             Self::CredentialRotation(plan) => &plan.scenario,
             Self::StorageRecovery(plan) => &plan.scenario,
+            Self::Express(plan) => &plan.scenario,
         }
     }
 
@@ -242,6 +287,7 @@ impl ExecutionPlan {
             Self::Admin(plan) => plan.case_name,
             Self::CredentialRotation(plan) => plan.case_name,
             Self::StorageRecovery(plan) => plan.case_name,
+            Self::Express(plan) => plan.case_name,
         }
     }
 
@@ -251,13 +297,17 @@ impl ExecutionPlan {
             Self::Admin(plan) => plan.workload_mode,
             Self::CredentialRotation(_) => FaultWorkloadMode::CredentialRotation,
             Self::StorageRecovery(plan) => plan.workload_mode,
+            Self::Express(_) => FaultWorkloadMode::S3ExpressUnversioned,
         }
     }
 
     pub fn injection(&self) -> Option<&FaultPlan> {
         match self {
             Self::Injection(plan) => Some(plan),
-            Self::Admin(_) | Self::CredentialRotation(_) | Self::StorageRecovery(_) => None,
+            Self::Admin(_)
+            | Self::CredentialRotation(_)
+            | Self::StorageRecovery(_)
+            | Self::Express(_) => None,
         }
     }
 
@@ -267,18 +317,35 @@ impl ExecutionPlan {
             Self::Admin(plan) => Some(plan),
             Self::StorageRecovery(_) => None,
             Self::CredentialRotation(_) => None,
+            Self::Express(_) => None,
         }
     }
 
     pub fn storage_recovery(&self) -> Option<&StorageRecoveryExecutionPlan> {
         match self {
             Self::StorageRecovery(plan) => Some(plan),
-            Self::Injection(_) | Self::Admin(_) | Self::CredentialRotation(_) => None,
+            Self::Injection(_)
+            | Self::Admin(_)
+            | Self::CredentialRotation(_)
+            | Self::Express(_) => None,
+        }
+    }
+
+    pub fn express(&self) -> Option<&ExpressExecutionPlan> {
+        match self {
+            Self::Express(plan) => Some(plan),
+            Self::Injection(_)
+            | Self::Admin(_)
+            | Self::CredentialRotation(_)
+            | Self::StorageRecovery(_) => None,
         }
     }
 
     pub fn requires_static_storage(&self) -> bool {
         matches!(self, Self::StorageRecovery(_))
+            || self
+                .express()
+                .is_some_and(|plan| plan.scenario == EXPRESS_UNVERSIONED_BITROT_SCENARIO)
             || self
                 .injection()
                 .is_some_and(FaultPlan::requires_static_storage)
@@ -292,6 +359,7 @@ impl ExecutionPlan {
                     .as_str()
                     .to_string()
             }
+            Self::Express(plan) => plan.backend.as_str().to_string(),
         }
     }
 
@@ -312,6 +380,12 @@ impl ExecutionPlan {
                 format!("owned storage recovery case {}", plan.case.as_str())
             }
             Self::CredentialRotation(_) => "owned built-in IAM user secret".to_string(),
+            Self::Express(plan) => format!(
+                "{} ({}) via {}",
+                plan.case_id.code(),
+                plan.scenario,
+                plan.backend.as_str()
+            ),
         }
     }
 }
@@ -600,6 +674,7 @@ pub enum FaultInjectionParameters {
         #[serde(rename = "crashFifoPath")]
         crash_fifo_path: String,
     },
+    Express(ExpressScenarioParams),
 }
 
 pub const MAX_DM_DUST_BAD_BLOCKS: usize = 64;
@@ -664,6 +739,12 @@ impl FaultInjectionParameters {
             FaultParameterSchema::DmDust => FaultKind::RustfsBlockDeviceDust,
             FaultParameterSchema::DmDelay => FaultKind::RustfsBlockDeviceDelay,
             FaultParameterSchema::LazyFs => FaultKind::RustfsLazyFsPowerloss,
+            FaultParameterSchema::Express => {
+                let Self::Express(params) = self else {
+                    bail!("S3 Express scenarios require params.kind=express")
+                };
+                return params.validate();
+            }
             FaultParameterSchema::None => bail!("scenario does not support typed params yet"),
         };
         self.validate_for_kind(kind)
@@ -2237,6 +2318,16 @@ mod tests {
                 assert_eq!(execution.kind(), ExecutionKind::CredentialRotation);
                 assert!(execution.injection().is_none());
                 assert!(!execution.requires_static_storage());
+            } else if let Some(case) =
+                crate::fault::express_scenarios::ExpressCaseId::for_scenario(spec.scenario)
+            {
+                assert_eq!(execution.kind(), ExecutionKind::Express);
+                assert_eq!(execution.express().expect("express plan").case_id, case);
+                assert_eq!(
+                    execution.requires_static_storage(),
+                    spec.requires_static_storage()
+                );
+                assert!(execution.injection().is_none());
             } else {
                 let plan = execution.injection().expect("injection plan");
                 assert_eq!(

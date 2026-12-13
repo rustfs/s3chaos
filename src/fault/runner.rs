@@ -116,10 +116,21 @@ pub(crate) async fn run_prepared_scenario_with_config_and_reference_root(
     )?;
 
     config.require_destructive_enabled()?;
-    config.validate_cluster(plan.requires_static_storage())?;
+    let uses_ssh_spot = plan.express().is_some_and(|express| {
+        express.backend == crate::fault::express_scenarios::ExpressFaultBackend::SshSpot
+    });
+    if !uses_ssh_spot {
+        config.validate_cluster(plan.requires_static_storage())?;
+    }
     eprintln!(
-        "running destructive RustFS fault scenario {} against real Kubernetes context: {}",
-        scenario.name, config.cluster.context
+        "running destructive RustFS fault scenario {} against {}: {}",
+        scenario.name,
+        if uses_ssh_spot {
+            "ssh_spot cluster"
+        } else {
+            "real Kubernetes context"
+        },
+        config.cluster.context
     );
 
     let collector =
@@ -161,6 +172,18 @@ pub(crate) async fn run_prepared_scenario_with_config_and_reference_root(
             )
             .await
         }
+        ExecutionPlan::Express(express_plan) => {
+            crate::fault::express_scenarios::run_express_case(
+                &config,
+                &collector,
+                &scenario,
+                &plan,
+                express_plan,
+                &run_id,
+                deadline,
+            )
+            .await
+        }
     };
 
     if let Err(error) = &result {
@@ -171,20 +194,24 @@ pub(crate) async fn run_prepared_scenario_with_config_and_reference_root(
                 .with_run_id(run_id),
         )
         .ok();
-        match collector.collect_kubernetes_snapshot_with_diagnosis(
-            scenario.case_name,
-            &config.cluster,
-            diagnose_rustfs_snapshot,
-        ) {
-            Ok(report) => {
-                eprintln!(
-                    "collected fault-test artifacts under {}",
-                    report.dir.display()
-                );
-                eprintln!("{}", report.diagnosis);
-            }
-            Err(artifact_error) => {
-                eprintln!("failed to collect fault-test artifacts after {error}: {artifact_error}");
+        if !uses_ssh_spot {
+            match collector.collect_kubernetes_snapshot_with_diagnosis(
+                scenario.case_name,
+                &config.cluster,
+                diagnose_rustfs_snapshot,
+            ) {
+                Ok(report) => {
+                    eprintln!(
+                        "collected fault-test artifacts under {}",
+                        report.dir.display()
+                    );
+                    eprintln!("{}", report.diagnosis);
+                }
+                Err(artifact_error) => {
+                    eprintln!(
+                        "failed to collect fault-test artifacts after {error}: {artifact_error}"
+                    );
+                }
             }
         }
     }

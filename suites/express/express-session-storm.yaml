@@ -1,0 +1,36 @@
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: FaultSuite
+metadata:
+  name: rustfs-express-session-storm
+budgets:
+  maxDuration: 60m
+  stopOnFirstFailure: true
+  continueOnSeverities: []
+  maxClientDisruptions: 1024
+  recoveryStableWindowSeconds: 60
+observability:
+  chaosDashboard: disabled
+artifacts:
+  required: strict
+workloadProfiles:
+  express-session-storm:
+    objects: 96
+    concurrency: 64
+scenarios:
+  - name: express-session-storm
+    repetitions: 1
+    faultDuration: 12m
+    workloadProfile: express-session-storm
+    params:
+      kind: express
+      backend: ssh_spot
+      zoneId: use1-az4
+      region: us-east-1
+      domain: rustfs.local
+      encryptionVariants:
+        - sse-s3
+        - sse-kms
+      sessionClients: 64
+      sessionTtlSeconds: 300
+      sessionDurationSeconds: 720
+      spotLeaseSeconds: 900

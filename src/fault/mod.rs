@@ -26,6 +26,8 @@ pub mod console;
 pub mod credential_rotation;
 pub mod diagnostics;
 pub mod events;
+pub mod express_inspector;
+pub mod express_scenarios;
 mod fault_artifacts;
 mod fault_lifecycle;
 pub mod fixture;

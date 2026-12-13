@@ -121,6 +121,7 @@ fn require_fault_backend(
             bail!("planned reliability workflow scenarios are catalog-only and cannot execute yet")
         }
         FaultBackend::KubernetesLifecycle => lifecycle::require_backend(config, kind),
+        FaultBackend::SshSpot => require_tool("ssh", ["-V"]),
     }
 }
 
@@ -184,6 +185,7 @@ fn cleanup_fault_backend(
                 Ok(())
             }
         }
+        FaultBackend::SshSpot => Ok(()),
     }
 }
 
@@ -380,6 +382,9 @@ fn apply_fault_backend(request: &FaultApplyRequest<'_>) -> Result<AppliedFault> 
                 injection: request.injection,
                 run_id: request.run_id,
             })
+        }
+        FaultBackend::SshSpot => {
+            bail!("ssh_spot scenarios execute through the dedicated S3 Express runner")
         }
     }
 }
