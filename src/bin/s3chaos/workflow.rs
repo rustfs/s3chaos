@@ -385,6 +385,11 @@ fn list(what: ListKind, kind: Option<Kind>) -> Result<()> {
                     && let Some(suite) = suite.strip_suffix(".yaml")
                 {
                     println!("{suite_kind}\t{suite}");
+                } else if let Some(suite) = name.strip_prefix("suites/express/")
+                    && kind.is_none_or(|kind| matches!(kind, Kind::Fault))
+                    && let Some(suite) = suite.strip_suffix(".yaml")
+                {
+                    println!("fault\t{suite}");
                 }
             }
         }

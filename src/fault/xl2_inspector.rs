@@ -228,6 +228,38 @@ pub fn inspect_xl_meta(bytes: &[u8], requested_version_id: &str) -> Result<Xl2Ob
         .context("requested object version is inline and has no shard part path")
 }
 
+/// Inspects an unversioned `xl.meta` (such as an S3 Express directory bucket
+/// object where `version_id` is the nil UUID) and returns its single non-inline
+/// shard layout. Fails closed on unknown profiles, multi-version files,
+/// non-null version IDs, delete markers, or inline objects.
+pub fn inspect_unversioned_xl_meta(bytes: &[u8]) -> Result<Xl2ObjectVersionLayout> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= MAX_XL_META_BYTES,
+        "xl.meta size must be between 1 and {MAX_XL_META_BYTES} bytes"
+    );
+    let layouts = inspect_all_xl_meta(bytes)?;
+    ensure!(
+        layouts.len() == 1,
+        "unversioned XL2 inspection requires exactly one entry, found {}",
+        layouts.len()
+    );
+    let entry = layouts.into_iter().next().expect("checked length == 1");
+    let nil_id = Uuid::nil().to_string();
+    ensure!(
+        entry.version_id == nil_id,
+        "unversioned XL2 inspection rejected explicit version id {}",
+        entry.version_id
+    );
+    ensure!(
+        entry.kind == Xl2InventoryVersionKind::ShardParts,
+        "unversioned XL2 object is {:?}, not a non-inline shard layout",
+        entry.kind
+    );
+    entry
+        .shard_layout
+        .context("unversioned XL2 object lacks shard part paths")
+}
+
 /// Enumerates every object version from one supported `xl.meta`. Non-inline
 /// versions include their declared shard parts; inline versions and delete
 /// markers retain their identity without inventing an external part path.
@@ -840,6 +872,8 @@ impl<'a> MsgpackCursor<'a> {
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use tests::fixture as test_fixture;
+#[cfg(test)]
+pub(crate) use tests::fixture as test_unversioned_fixture;
 #[cfg(test)]
 pub(crate) use tests::inline_fixture as test_inline_fixture;
 
