@@ -17,8 +17,10 @@ workloadProfiles:
     objects: 96
     concurrency: 8
     payloadDistribution:
+      - sizeBytes: 0
+        weight: 10
       - sizeBytes: 4096
-        weight: 50
+        weight: 40
       - sizeBytes: 8388608
         weight: 50
 scenarios:

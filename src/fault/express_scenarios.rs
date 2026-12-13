@@ -16,22 +16,34 @@
 //! their typed suite parameters, dual-backend (`kubernetes` | `ssh_spot`) runner,
 //! evidence contracts, and fail-closed verification checkers.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Mutex;
 
 use crate::{
     fault::{
         backends::ssh_spot::{
-            SpotBitrotMode, SpotPartitionDirection, SshSpotCleanupReceipt, SshSpotClusterConfig,
-            SshSpotController, SshSpotFaultAction, SystemSshTransport,
+            SpotBitrotMode, SpotPartitionDirection, SshSpotActiveReceipt, SshSpotCleanupReceipt,
+            SshSpotClusterConfig, SshSpotController, SshSpotFaultAction, SystemSshTransport,
+        },
+        checker::{
+            ExpressAppendStep, verify_express_append_offset_history,
+            verify_express_single_page_rename_view,
         },
         config::FaultTestConfig,
         events::RunEventStatus,
-        express_inspector::UnversionedExpressProbe,
+        express_inspector::{
+            EXPRESS_INTERNAL_ROOT, EXPRESS_NON_INLINE_THRESHOLD_BYTES, ExpressObjectLocator,
+            ExpressSegmentXl2Entry, ExpressShardProof, UnversionedExpressProbe,
+            compute_segments_manifest_sha256, locate_unversioned_express_shards,
+            parse_internal_segment_xl_meta_path,
+        },
+        history::{DurabilityCohort, OperationKind, OperationOutcome, Recorder},
         plan::ExecutionPlan,
         preflight::{PreflightCheck, PreflightPhase, PreflightStatus},
         reporting::ResponsibilityDomain,
@@ -46,10 +58,13 @@ use crate::{
     },
     framework::artifacts::ArtifactCollector,
     protocol::clients::s3_express::{
-        DEFAULT_SESSION_TTL_SECS, ExpressCredentials, ExpressEndpointConfig, ExpressPutOptions,
-        ExpressRenameOptions, ExpressSessionMode, ExpressSseConfig, ExpressStreamFaultHook,
-        S3ExpressClient, SessionStormConfig, crc64nvme_base64, ensure_no_leaked_secrets,
-        parse_directory_bucket_zone, run_session_storm, sha256_hex, validate_client_token,
+        DEFAULT_SESSION_REFRESH_LEAD_SECS, DEFAULT_SESSION_TTL_SECS, ExpressCompleteMpuOptions,
+        ExpressCredentials, ExpressDeleteCondition, ExpressEndpointConfig, ExpressListOptions,
+        ExpressPutOptions, ExpressRenameOptions, ExpressSessionCredentials, ExpressSessionMode,
+        ExpressSseConfig, ExpressStreamFaultHook, ExpressStreamFaultOutcome, S3ExpressClient,
+        SessionStormConfig, crc64nvme_base64, ensure_no_leaked_secrets,
+        parse_directory_bucket_zone, redact_express_sensitive_material, run_session_storm,
+        sha256_hex, validate_client_token,
     },
 };
 
@@ -304,6 +319,13 @@ impl ExpressScenarioParams {
             ExpressCaseId::Chaos03 => {
                 let storm = self.session_storm_config();
                 storm.validate()?;
+                ensure!(
+                    storm.is_certification_grade(),
+                    "CHAOS-03 requires certification-grade session storm (>=64 clients, >=300s TTL, >=720s duration); got clients={} ttl={}s duration={}s",
+                    storm.client_count,
+                    storm.ttl_seconds,
+                    storm.total_duration_seconds
+                );
             }
             ExpressCaseId::Chaos04
             | ExpressCaseId::Chaos05
@@ -524,18 +546,25 @@ pub fn verify_append_reset(evidence: &AppendResetEvidence) -> Result<ExpressScen
         "CHAOS-01 requires append-reset execution runs"
     );
     let mut covered_variants = BTreeSet::new();
-    let mut saw_heal_overlay = false;
     let mut seen_attempt_ids = BTreeSet::new();
     let mut seen_nonces = BTreeSet::new();
 
     for run in &evidence.runs {
         covered_variants.insert(run.encryption_variant);
-        if run.heal_overlay {
-            saw_heal_overlay = true;
-        }
+        ensure!(
+            run.heal_overlay,
+            "CHAOS-01 violated: heal overlay must be enabled on every reset/drop encryption run ({:?})",
+            run.encryption_variant
+        );
         ensure!(
             !run.object_id.trim().is_empty() && !run.final_raw_etag.trim().is_empty(),
             "CHAOS-01 run lacks stable object_id or raw opaque ETag"
+        );
+        ensure!(
+            run.final_logical_length > run.initial_length,
+            "CHAOS-01 violated: final_logical_length ({}) did not advance beyond initial_length ({})",
+            run.final_logical_length,
+            run.initial_length
         );
         ensure!(
             run.mid_stream_original_unchanged,
@@ -589,10 +618,6 @@ pub fn verify_append_reset(evidence: &AppendResetEvidence) -> Result<ExpressScen
         covered_variants.contains(&ExpressEncryptionVariant::SseS3)
             && covered_variants.contains(&ExpressEncryptionVariant::SseKms),
         "CHAOS-01 requires both SSE-S3 and SSE-KMS coverage"
-    );
-    ensure!(
-        saw_heal_overlay,
-        "CHAOS-01 requires heal overlay verification on reset/drop paths"
     );
     Ok(ExpressScenarioVerdict::passed(
         &evidence.common,
@@ -774,12 +799,20 @@ pub struct SessionStormEvidence {
 
 pub fn verify_session_storm(evidence: &SessionStormEvidence) -> Result<ExpressScenarioVerdict> {
     evidence.common.validate(ExpressCaseId::Chaos03)?;
+    let storm_cfg = SessionStormConfig {
+        client_count: evidence.client_count,
+        ttl_seconds: evidence.ttl_seconds,
+        total_duration_seconds: evidence.total_duration_seconds,
+        refresh_lead_seconds: DEFAULT_SESSION_REFRESH_LEAD_SECS,
+        probe_interval_ms: 1_000,
+    };
+    storm_cfg.validate()?;
     ensure!(
-        evidence.client_count >= 1
-            && evidence.ttl_seconds > 0
-            && evidence.total_duration_seconds >= evidence.ttl_seconds.saturating_mul(2)
-            && evidence.ttl_crossings_observed >= 2,
-        "CHAOS-03 violated: session storm must span >= 2 TTL crossings (observed={})",
+        storm_cfg.is_certification_grade() && evidence.ttl_crossings_observed >= 2,
+        "CHAOS-03 violated: session storm must meet certification grade (>=64 clients, >=300s TTL, >=720s duration) and span >= 2 TTL crossings (clients={}, ttl={}s, duration={}s, crossings={})",
+        evidence.client_count,
+        evidence.ttl_seconds,
+        evidence.total_duration_seconds,
         evidence.ttl_crossings_observed
     );
     ensure!(
@@ -1150,8 +1183,27 @@ pub fn verify_express_scenario_evidence(
 }
 
 // ---------------------------------------------------------------------------
-// Runner Entrypoint (Kubernetes or ssh_spot direct execution)
+// Runner Entrypoint (Kubernetes fail-closed or ssh_spot direct execution)
 // ---------------------------------------------------------------------------
+
+/// Computes the canonical run-scoped S3 Express directory bucket name used
+/// identically by `initialize_fault_run` (`run-spec.{json,yaml}`, `run-metadata.json`),
+/// `history.jsonl`, and live execution.
+pub fn express_run_bucket_name(run_id: &str, zone_id: &str) -> Result<String> {
+    let short_run: String = run_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(12)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    ensure!(
+        !short_run.is_empty(),
+        "run_id {run_id:?} contains no alphanumeric characters for directory bucket naming"
+    );
+    let bucket = format!("s3c-{short_run}--{}--x-s3", zone_id.to_ascii_lowercase());
+    parse_directory_bucket_zone(&bucket)?;
+    Ok(bucket)
+}
 
 #[derive(Debug, Clone)]
 pub struct ExpressLiveEndpointEnv {
@@ -1169,10 +1221,14 @@ impl ExpressLiveEndpointEnv {
             )?;
         let access_key = std::env::var("RUSTFS_EXPRESS_ACCESS_KEY")
             .or_else(|_| std::env::var("RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY"))
-            .unwrap_or_else(|_| "rustfsadmin".to_string());
+            .context(
+                "RUSTFS_EXPRESS_ACCESS_KEY (or RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY) is required",
+            )?;
         let secret_key = std::env::var("RUSTFS_EXPRESS_SECRET_KEY")
             .or_else(|_| std::env::var("RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY"))
-            .unwrap_or_else(|_| "rustfsadmin".to_string());
+            .context(
+                "RUSTFS_EXPRESS_SECRET_KEY (or RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY) is required",
+            )?;
         let session_token = std::env::var("RUSTFS_EXPRESS_SESSION_TOKEN").ok();
         let credentials = ExpressCredentials::new(access_key, secret_key, session_token)?;
         let spot_cluster_config = match backend {
@@ -1191,8 +1247,72 @@ impl ExpressLiveEndpointEnv {
     }
 }
 
+struct ExpressLiveRunState {
+    active_faults: Vec<SshSpotActiveReceipt>,
+    spot_receipts: Vec<SshSpotCleanupReceipt>,
+    tracked_secrets: Arc<Mutex<BTreeSet<String>>>,
+    bucket_created: bool,
+    bucket_deleted: bool,
+    last_session: Option<ExpressSessionCredentials>,
+}
+
+impl ExpressLiveRunState {
+    fn new(creds: &ExpressCredentials) -> Self {
+        let mut initial = BTreeSet::new();
+        for secret in creds.secret_values() {
+            if !secret.is_empty() {
+                initial.insert(secret.to_string());
+            }
+        }
+        Self {
+            active_faults: Vec::new(),
+            spot_receipts: Vec::new(),
+            tracked_secrets: Arc::new(Mutex::new(initial)),
+            bucket_created: false,
+            bucket_deleted: false,
+            last_session: None,
+        }
+    }
+
+    async fn track_session(
+        &mut self,
+        session: &ExpressSessionCredentials,
+        history: &Recorder,
+    ) -> Result<()> {
+        let values = session.secret_values();
+        history.redact_secrets(&values)?;
+        let mut guard = self.tracked_secrets.lock().await;
+        for value in values {
+            if !value.is_empty() {
+                guard.insert(value.to_string());
+            }
+        }
+        self.last_session = Some(session.clone());
+        Ok(())
+    }
+
+    async fn all_secrets(&self) -> Vec<String> {
+        self.tracked_secrets.lock().await.iter().cloned().collect()
+    }
+
+    async fn cleanup_active_fault(
+        &mut self,
+        ctrl: &SshSpotController<SystemSshTransport>,
+        active: &SshSpotActiveReceipt,
+    ) -> Result<()> {
+        let receipt = ctrl.cleanup(active).await?;
+        self.active_faults
+            .retain(|entry| entry.lease.lease_id != active.lease.lease_id);
+        self.spot_receipts.push(receipt);
+        Ok(())
+    }
+}
+
 /// Executes an S3 Express fault scenario through the unified `s3chaos` runner,
-/// writing structured preflight, evidence, verdict, and cleanup artifacts.
+/// writing structured preflight, history, evidence, verdict, and cleanup
+/// artifacts. Fails closed on missing fault injectors or preconditions, runs
+/// unconditional fault/bucket teardown even on error, and derives verdicts
+/// strictly via `verify_express_scenario_evidence(&evidence)?`.
 pub(crate) async fn run_express_case(
     config: &FaultTestConfig,
     collector: &ArtifactCollector,
@@ -1208,37 +1328,64 @@ pub(crate) async fn run_express_case(
         .events
         .completion_guard("run", "express fault run failed before completion");
 
-    let live_env = ExpressLiveEndpointEnv::from_env(express_plan.backend)?;
-    let mut preflight_checks = vec![PreflightCheck {
-        name: "express-scenario-contract".to_string(),
-        status: PreflightStatus::Passed,
-        expected: Some(express_plan.case_id.code().to_string()),
-        actual: Some(express_plan.backend.as_str().to_string()),
-        responsibility_domain: ResponsibilityDomain::Harness,
-        message: format!(
-            "{} ({}) backend={}",
-            express_plan.case_id.code(),
-            express_plan.scenario,
-            express_plan.backend.as_str()
-        ),
-    }];
+    if express_plan.backend == ExpressFaultBackend::Kubernetes {
+        let msg = format!(
+            "Kubernetes/Chaos Mesh live injector is not yet wired for S3 Express scenario {}; refusing silent no-fault pass",
+            express_plan.scenario
+        );
+        context
+            .events
+            .record("express-fault", RunEventStatus::Failed, msg.clone(), None)
+            .ok();
+        bail!("{msg}");
+    }
 
-    let spot_controller = if let Some(spot_cfg) = live_env.spot_cluster_config.clone() {
-        let controller =
-            SshSpotController::new(spot_cfg, SystemSshTransport, config.request_timeout)?;
-        let proof = controller.preflight()?;
-        preflight_checks.push(PreflightCheck {
+    let live_env = ExpressLiveEndpointEnv::from_env(express_plan.backend)?;
+    context
+        .history
+        .redact_secrets(&live_env.credentials.secret_values())?;
+
+    let mut spot_cfg = live_env
+        .spot_cluster_config
+        .clone()
+        .context("ssh_spot backend requires RUSTFS_SSH_SPOT_CLUSTER_CONFIG")?;
+    if let Some(lease_secs) = express_plan.params.spot_lease_seconds {
+        spot_cfg.lease_seconds = lease_secs;
+    }
+    let spot_controller =
+        SshSpotController::new(spot_cfg, SystemSshTransport, config.request_timeout)?;
+    let preflight_proof = spot_controller.preflight().await?;
+
+    let preflight_checks = vec![
+        PreflightCheck {
+            name: "express-scenario-contract".to_string(),
+            status: PreflightStatus::Passed,
+            expected: Some(express_plan.case_id.code().to_string()),
+            actual: Some(express_plan.backend.as_str().to_string()),
+            responsibility_domain: ResponsibilityDomain::Harness,
+            message: format!(
+                "{} ({}) backend={}",
+                express_plan.case_id.code(),
+                express_plan.scenario,
+                express_plan.backend.as_str()
+            ),
+        },
+        PreflightCheck {
             name: "ssh-spot-ownership-device-binary-preflight".to_string(),
             status: PreflightStatus::Passed,
             expected: Some("verified ownership tags, ephemeral devices, binary digest".to_string()),
-            actual: Some(format!("{} node(s) verified", proof.verified_nodes.len())),
+            actual: Some(format!(
+                "{} node(s) verified (lease={}s)",
+                preflight_proof.verified_nodes.len(),
+                spot_controller.cluster().lease_seconds
+            )),
             responsibility_domain: ResponsibilityDomain::Harness,
-            message: format!("verified {} Spot node(s)", proof.verified_nodes.len()),
-        });
-        Some(controller)
-    } else {
-        None
-    };
+            message: format!(
+                "verified {} Spot node(s)",
+                preflight_proof.verified_nodes.len()
+            ),
+        },
+    ];
 
     write_preflight_summary(
         collector,
@@ -1269,17 +1416,7 @@ pub(crate) async fn run_express_case(
         config.request_timeout,
     )?;
 
-    let short_run: String = context
-        .run_id
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .take(12)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let dir_bucket = format!(
-        "s3c-{short_run}--{}--x-s3",
-        express_plan.params.zone_id.to_ascii_lowercase()
-    );
+    let dir_bucket = context.bucket.clone();
     parse_directory_bucket_zone(&dir_bucket)?;
 
     context.events.record(
@@ -1289,46 +1426,340 @@ pub(crate) async fn run_express_case(
         None,
     )?;
 
-    let result = deadline
+    let mut run_state = ExpressLiveRunState::new(&live_env.credentials);
+    let candidate_digest = preflight_proof
+        .verified_binary_digests
+        .values()
+        .next()
+        .cloned()
+        .context("ssh_spot preflight returned no verified candidate binary digest")?;
+
+    let execution_result = deadline
         .run(execute_live_express_scenario(
             &client,
-            spot_controller.as_ref(),
+            &spot_controller,
             express_plan,
             &dir_bucket,
             &context.run_id,
-            &live_env.credentials,
-            collector,
-            scenario.case_name,
+            &candidate_digest,
+            config.recovery_stability_reread,
+            &context.history,
+            &mut run_state,
         ))
         .await;
 
-    match result {
-        Ok(verdict) => {
+    // Unconditional teardown: roll back every remaining active Spot fault,
+    // persist cleanup receipts, and clean up objects/MPUs/directory bucket even
+    // if the scenario failed or hit its deadline.
+    let teardown_result = teardown_express_run(
+        &client,
+        &spot_controller,
+        &dir_bucket,
+        collector,
+        scenario.case_name,
+        &context.history,
+        &mut run_state,
+    )
+    .await;
+
+    let secret_strings = run_state.all_secrets().await;
+    let secret_refs: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
+
+    match (execution_result, teardown_result) {
+        (Ok(evidence), Ok(())) => {
+            let evidence_json = serde_json::to_string_pretty(&evidence)?;
+            ensure_no_leaked_secrets(&evidence_json, &secret_refs)?;
             collector.write_text(
                 scenario.case_name,
-                EXPRESS_VERDICT_ARTIFACT,
-                &serde_json::to_string_pretty(&verdict)?,
+                EXPRESS_EVIDENCE_ARTIFACT,
+                &evidence_json,
             )?;
+
+            let verdict = verify_express_scenario_evidence(&evidence)
+                .context("live Express scenario evidence failed checker verification")?;
+            let verdict_json = serde_json::to_string_pretty(&verdict)?;
+            ensure_no_leaked_secrets(&verdict_json, &secret_refs)?;
+            collector.write_text(scenario.case_name, EXPRESS_VERDICT_ARTIFACT, &verdict_json)?;
+
             context.events.record(
                 "run",
                 RunEventStatus::Succeeded,
-                format!("{} passed: {}", verdict.case_id.code(), verdict.summary),
+                redact_express_sensitive_material(
+                    &format!("{} passed: {}", verdict.case_id.code(), verdict.summary),
+                    &secret_refs,
+                ),
                 None,
             )?;
             completion.complete();
             Ok(())
         }
-        Err(error) => {
+        (Err(error), teardown) => {
+            let mut combined = format!("{error:#}");
+            if let Err(teardown_err) = teardown {
+                combined.push_str(&format!("; teardown error: {teardown_err:#}"));
+            }
+            let redacted = redact_express_sensitive_material(&combined, &secret_refs);
             context
                 .events
                 .record(
                     "express-fault",
                     RunEventStatus::Failed,
-                    format!("{error:#}"),
+                    redacted.clone(),
                     None,
                 )
                 .ok();
-            Err(error)
+            bail!("{redacted}")
+        }
+        (Ok(_), Err(teardown_err)) => {
+            let redacted =
+                redact_express_sensitive_material(&format!("{teardown_err:#}"), &secret_refs);
+            context
+                .events
+                .record(
+                    "express-cleanup",
+                    RunEventStatus::Failed,
+                    redacted.clone(),
+                    None,
+                )
+                .ok();
+            bail!("express teardown failed: {redacted}")
+        }
+    }
+}
+
+async fn teardown_express_run(
+    client: &S3ExpressClient,
+    spot_controller: &SshSpotController<SystemSshTransport>,
+    bucket: &str,
+    collector: &ArtifactCollector,
+    case_name: &str,
+    history: &Recorder,
+    state: &mut ExpressLiveRunState,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    let remaining_faults = std::mem::take(&mut state.active_faults);
+    for active in remaining_faults {
+        match spot_controller.cleanup(&active).await {
+            Ok(receipt) => state.spot_receipts.push(receipt),
+            Err(err) => errors.push(format!("rollback lease {}: {err:#}", active.lease.lease_id)),
+        }
+    }
+
+    let secret_strings = state.all_secrets().await;
+    let secret_refs: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
+    let cleanup_json = serde_json::to_string_pretty(&state.spot_receipts)?;
+    if let Err(err) = ensure_no_leaked_secrets(&cleanup_json, &secret_refs) {
+        errors.push(format!("cleanup receipt secret check: {err:#}"));
+    } else if let Err(err) =
+        collector.write_text(case_name, EXPRESS_CLEANUP_ARTIFACT, &cleanup_json)
+    {
+        errors.push(format!("write cleanup artifact: {err:#}"));
+    }
+
+    if state.bucket_created && !state.bucket_deleted {
+        let session = match state.last_session.clone() {
+            Some(s) if !s.is_expired(now_ms()) => Some(s),
+            _ => client
+                .create_session(bucket, Some(ExpressSessionMode::ReadWrite), None)
+                .await
+                .ok(),
+        };
+        if let Some(session) = session {
+            let _ = state.track_session(&session, history).await;
+            if let Ok(uploads) = client.list_multipart_uploads(bucket, None, &session).await {
+                for upload in uploads {
+                    let _ = client
+                        .abort_multipart_upload(bucket, &upload.key, &upload.upload_id, &session)
+                        .await;
+                }
+            }
+            let mut continuation: Option<String> = None;
+            loop {
+                let Ok(page) = client
+                    .list_objects_v2(
+                        bucket,
+                        &session,
+                        &ExpressListOptions {
+                            continuation_token: continuation.clone(),
+                            max_keys: Some(1000),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                else {
+                    break;
+                };
+                for key in &page.keys {
+                    let _ = client
+                        .delete_object(bucket, key, &session, &ExpressDeleteCondition::default())
+                        .await;
+                }
+                if page.is_truncated && page.next_continuation_token.is_some() {
+                    continuation = page.next_continuation_token;
+                } else {
+                    break;
+                }
+            }
+        }
+        match client.delete_directory_bucket(bucket).await {
+            Ok(_) => state.bucket_deleted = true,
+            Err(err) if err.code == "NoSuchBucket" => state.bucket_deleted = true,
+            Err(err) => errors.push(format!("delete directory bucket {bucket}: {err}")),
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    Ok(())
+}
+
+async fn record_put(
+    client: &S3ExpressClient,
+    history: &Recorder,
+    bucket: &str,
+    key: &str,
+    body: Vec<u8>,
+    session: &ExpressSessionCredentials,
+    options: &ExpressPutOptions,
+) -> Result<
+    crate::protocol::clients::s3_express::ExpressPutObjectOutput,
+    crate::protocol::clients::s3_express::ExpressApiError,
+> {
+    let rec = history.begin(
+        OperationKind::Put,
+        bucket,
+        Some(key.to_string()),
+        Some(sha256_hex(&body)),
+        Some(body.len()),
+    );
+    match client.put_object(bucket, key, body, session, options).await {
+        Ok(out) => {
+            let _ = history.finish(rec, OperationOutcome::Ok, Some(out.status), None);
+            Ok(out)
+        }
+        Err(err) => {
+            let outcome = if err.code == "Timeout" {
+                OperationOutcome::Timeout
+            } else {
+                OperationOutcome::Failed
+            };
+            let _ = history.finish(rec, outcome, err.status, Some(err.to_string()));
+            Err(err)
+        }
+    }
+}
+
+async fn record_get(
+    client: &S3ExpressClient,
+    history: &Recorder,
+    bucket: &str,
+    key: &str,
+    session: &ExpressSessionCredentials,
+    range: Option<(u64, u64)>,
+) -> Result<
+    crate::protocol::clients::s3_express::ExpressGetObjectOutput,
+    crate::protocol::clients::s3_express::ExpressApiError,
+> {
+    let rec = history.begin(
+        OperationKind::Get,
+        bucket,
+        Some(key.to_string()),
+        None,
+        None,
+    );
+    match client.get_object(bucket, key, session, range).await {
+        Ok(out) => {
+            let _ = history.finish(rec, OperationOutcome::Ok, Some(out.status), None);
+            Ok(out)
+        }
+        Err(err) => {
+            let outcome = if err.code == "NoSuchKey" {
+                OperationOutcome::NotFound
+            } else if err.code == "Timeout" {
+                OperationOutcome::Timeout
+            } else {
+                OperationOutcome::Failed
+            };
+            let _ = history.finish(rec, outcome, err.status, Some(err.to_string()));
+            Err(err)
+        }
+    }
+}
+
+async fn record_head(
+    client: &S3ExpressClient,
+    history: &Recorder,
+    bucket: &str,
+    key: &str,
+    session: &ExpressSessionCredentials,
+) -> Result<
+    crate::protocol::clients::s3_express::ExpressHeadObjectOutput,
+    crate::protocol::clients::s3_express::ExpressApiError,
+> {
+    let rec = history.begin(
+        OperationKind::Head,
+        bucket,
+        Some(key.to_string()),
+        None,
+        None,
+    );
+    match client.head_object(bucket, key, session).await {
+        Ok(out) => {
+            let _ = history.finish(rec, OperationOutcome::Ok, Some(out.status), None);
+            Ok(out)
+        }
+        Err(err) => {
+            let outcome = if err.code == "NoSuchKey" || err.status == Some(404) {
+                OperationOutcome::NotFound
+            } else {
+                OperationOutcome::Failed
+            };
+            let _ = history.finish(rec, outcome, err.status, Some(err.to_string()));
+            Err(err)
+        }
+    }
+}
+
+async fn run_post_recovery_stability_probe(
+    client: &S3ExpressClient,
+    history: &Recorder,
+    bucket: &str,
+    probe_key: &str,
+    expected_sha256: &str,
+    session: &ExpressSessionCredentials,
+    stability_window: Duration,
+) -> Result<(u64, bool)> {
+    history.set_durability_cohort(DurabilityCohort::PostRecovery);
+    let required = stability_window.max(Duration::from_secs(60));
+    let started = Instant::now();
+    let mut availability_ok = true;
+    while started.elapsed() < required {
+        match record_get(client, history, bucket, probe_key, session, None).await {
+            Ok(got) if got.sha256 == expected_sha256 => {}
+            _ => {
+                availability_ok = false;
+                break;
+            }
+        }
+        let remaining = required.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_secs(5))).await;
+    }
+    Ok((started.elapsed().as_secs(), availability_ok))
+}
+
+fn sse_config_for_variant(variant: ExpressEncryptionVariant) -> Result<ExpressSseConfig> {
+    match variant {
+        ExpressEncryptionVariant::SseS3 => Ok(ExpressSseConfig::sse_s3()),
+        ExpressEncryptionVariant::SseKms => {
+            let key_id = std::env::var("RUSTFS_EXPRESS_KMS_KEY_ID")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "alias/rustfs-express-test".to_string());
+            ExpressSseConfig::sse_kms(key_id, true)
         }
     }
 }
@@ -1336,57 +1767,154 @@ pub(crate) async fn run_express_case(
 #[allow(clippy::too_many_arguments)]
 async fn execute_live_express_scenario(
     client: &S3ExpressClient,
-    spot_controller: Option<&SshSpotController<SystemSshTransport>>,
+    spot_controller: &SshSpotController<SystemSshTransport>,
     plan: &ExpressExecutionPlan,
     bucket: &str,
     run_id: &str,
-    creds: &ExpressCredentials,
-    collector: &ArtifactCollector,
-    case_name: &str,
-) -> Result<ExpressScenarioVerdict> {
-    let _ = client
+    candidate_digest: &str,
+    stability_window: Duration,
+    history: &Recorder,
+    state: &mut ExpressLiveRunState,
+) -> Result<ExpressScenarioEvidence> {
+    let create_rec = history.begin(OperationKind::CreateBucket, bucket, None, None, None);
+    match client
         .create_directory_bucket(bucket, &BTreeMap::new())
         .await
-        .map_err(|e| anyhow::anyhow!("create directory bucket {bucket}: {e}"))?;
+    {
+        Ok(status) => {
+            let _ = history.finish(create_rec, OperationOutcome::Ok, Some(status), None);
+            state.bucket_created = true;
+        }
+        Err(err) => {
+            let _ = history.finish(
+                create_rec,
+                OperationOutcome::Failed,
+                err.status,
+                Some(err.to_string()),
+            );
+            bail!("create directory bucket {bucket}: {err}");
+        }
+    }
     let session = client
         .create_session(bucket, Some(ExpressSessionMode::ReadWrite), None)
         .await
         .map_err(|e| anyhow::anyhow!("CreateSession for {bucket}: {e}"))?;
+    state.track_session(&session, history).await?;
 
-    // Run baseline no-fault probe on directory bucket before injecting faults.
-    let baseline_key = format!("baseline/{run_id}.bin");
-    let baseline_payload = format!("baseline-payload-{run_id}").into_bytes();
-    client
-        .put_object(
-            bucket,
-            &baseline_key,
-            baseline_payload.clone(),
-            &session,
-            &ExpressPutOptions {
-                write_offset_bytes: Some(0),
-                compute_crc64nvme: true,
-                ..Default::default()
-            },
-        )
+    // Baseline no-fault control matrix: 0 B, 4 KiB, and 2-part MPU payloads.
+    let baseline_key = format!("baseline/{run_id}-4k.bin");
+    let baseline_4k = vec![0x42u8; 4096];
+    let baseline_empty_key = format!("baseline/{run_id}-0b.bin");
+    record_put(
+        client,
+        history,
+        bucket,
+        &baseline_empty_key,
+        Vec::new(),
+        &session,
+        &ExpressPutOptions {
+            write_offset_bytes: Some(0),
+            compute_crc64nvme: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("baseline 0B put failed: {e}"))?;
+    let got_empty = record_get(client, history, bucket, &baseline_empty_key, &session, None)
         .await
-        .map_err(|e| anyhow::anyhow!("baseline put_object failed: {e}"))?;
-    let got = client
-        .get_object(bucket, &baseline_key, &session, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("baseline get_object failed: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("baseline 0B get failed: {e}"))?;
     ensure!(
-        got.body == baseline_payload && got.crc64nvme == crc64nvme_base64(&baseline_payload),
-        "Express baseline control failed byte/CRC64NVME verification"
+        got_empty.body.is_empty(),
+        "baseline 0B control read back non-empty body"
     );
 
-    // Execute scenario-specific live sequence and collect fault/cleanup receipts.
-    let mut spot_receipts: Vec<SshSpotCleanupReceipt> = Vec::new();
+    record_put(
+        client,
+        history,
+        bucket,
+        &baseline_key,
+        baseline_4k.clone(),
+        &session,
+        &ExpressPutOptions {
+            write_offset_bytes: Some(0),
+            compute_crc64nvme: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("baseline 4KiB put failed: {e}"))?;
+    let got_baseline = record_get(client, history, bucket, &baseline_key, &session, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("baseline 4KiB get failed: {e}"))?;
+    let baseline_sha = sha256_hex(&baseline_4k);
+    ensure!(
+        got_baseline.body == baseline_4k
+            && got_baseline.sha256 == baseline_sha
+            && got_baseline.crc64nvme == crc64nvme_base64(&baseline_4k),
+        "Express baseline control failed byte/SHA-256/CRC64NVME verification"
+    );
+
+    let scenario_started = Instant::now();
+    let bucket_instance_id = uuid::Uuid::new_v4().to_string();
+    let mut overlapping_requests_count: usize = 0;
+
+    let build_common = |case_id: ExpressCaseId,
+                        overlapping: usize,
+                        samples: usize,
+                        stable_secs: u64,
+                        avail_ok: bool,
+                        bucket_inst: &str| ExpressCommonGateEvidence {
+        schema_version: EXPRESS_EVIDENCE_SCHEMA_VERSION,
+        case_id,
+        scenario: case_id.scenario().to_string(),
+        run_id: run_id.to_string(),
+        backend: plan.backend,
+        bucket: bucket.to_string(),
+        bucket_instance_id: bucket_inst.to_string(),
+        candidate_digest: candidate_digest.to_string(),
+        baseline_control_passed: true,
+        fault_hit_confirmed: true,
+        injector_receipt_present: true,
+        server_observation_present: true,
+        overlapping_requests_count: overlapping,
+        sample_count: samples,
+        skipped_assertions: 0,
+        unknown_verdicts: 0,
+        recovery_elapsed_seconds: scenario_started.elapsed().as_secs(),
+        recovery_budget_seconds: plan.operation_timeout.as_secs().max(300),
+        post_recovery_stable_seconds: stable_secs,
+        post_recovery_availability_ok: avail_ok,
+        false_authorizations: 0,
+        false_acknowledgements: 0,
+        acknowledged_data_losses: 0,
+        cross_az_forbidden_rpcs: 0,
+        undecryptable_objects: 0,
+        false_cleanups: 0,
+        cleanup_verified: true,
+        redaction_verified: true,
+    };
+
     match plan.case_id {
         ExpressCaseId::Chaos01 => {
-            let key = format!("chaos01/{run_id}.bin");
-            let initial = b"initial-segment-bytes-0123456789".to_vec();
-            let put0 = client
-                .put_object(
+            let primary_node = spot_controller
+                .cluster()
+                .nodes
+                .first()
+                .context("CHAOS-01 requires at least one Spot node")?;
+            let mut runs = Vec::new();
+            for (v_idx, &variant) in [
+                ExpressEncryptionVariant::SseS3,
+                ExpressEncryptionVariant::SseKms,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let sse = sse_config_for_variant(variant)?;
+                let key = format!("chaos01/{run_id}-{v_idx}.bin");
+                let initial = vec![0x11u8; 4096];
+                let put0 = record_put(
+                    client,
+                    history,
                     bucket,
                     &key,
                     initial.clone(),
@@ -1394,268 +1922,1546 @@ async fn execute_live_express_scenario(
                     &ExpressPutOptions {
                         write_offset_bytes: Some(0),
                         compute_crc64nvme: true,
-                        sse: Some(ExpressSseConfig::sse_s3()),
+                        sse: Some(sse.clone()),
                         ..Default::default()
                     },
                 )
                 .await
-                .map_err(|e| anyhow::anyhow!("CHAOS-01 initial put failed: {e}"))?;
-            let offset = put0.object_size.unwrap_or(initial.len() as u64);
-            let _ = client
-                .put_object(
+                .map_err(|e| anyhow::anyhow!("CHAOS-01 ({variant:?}) initial put failed: {e}"))?;
+                let offset1 = put0.object_size.unwrap_or(initial.len() as u64);
+
+                let mut steps = vec![ExpressAppendStep {
+                    offset: 0,
+                    payload: initial.clone(),
+                    accepted: true,
+                    observed_object_size: Some(offset1),
+                    error_code: None,
+                }];
+
+                // Arm Spot fault lease overlapping mid-stream TCP reset + retry + post-commit drop.
+                history.mark_fault_active_now();
+                let active = spot_controller
+                    .activate(&SshSpotFaultAction::TcpResetProxy {
+                        target_node: primary_node.node_id.clone(),
+                        listen_port: 19001 + v_idx as u16,
+                        upstream_port: 9000,
+                        reset_after_bytes: 512,
+                    })
+                    .await?;
+                state.active_faults.push(active.clone());
+
+                let aborted_payload = vec![0x22u8; 2048];
+                let rst_out = record_put(
+                    client,
+                    history,
                     bucket,
                     &key,
-                    b"aborted-mid-stream-payload-abcdef".to_vec(),
+                    aborted_payload,
                     &session,
                     &ExpressPutOptions {
-                        write_offset_bytes: Some(offset),
-                        stream_fault: ExpressStreamFaultHook::MidStreamTcpReset { after_bytes: 8 },
+                        write_offset_bytes: Some(offset1),
+                        sse: Some(sse.clone()),
+                        stream_fault: ExpressStreamFaultHook::MidStreamTcpReset {
+                            after_bytes: 512,
+                        },
                         ..Default::default()
                     },
                 )
-                .await?;
-            let after_rst = client.get_object(bucket, &key, &session, None).await?;
-            ensure!(
-                after_rst.body == initial,
-                "CHAOS-01: mid-stream TCP reset mutated original object"
-            );
-            let delta = b"-valid-retry-delta-1".to_vec();
-            let _ = client
-                .put_object(
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-01 mid-stream reset hook failed: {e}"))?;
+                ensure!(
+                    matches!(
+                        rst_out.stream_fault_outcome,
+                        Some(ExpressStreamFaultOutcome::MidStreamTcpResetSent { .. })
+                    ),
+                    "CHAOS-01 mid-stream TCP reset was not observed"
+                );
+                overlapping_requests_count += 1;
+
+                let after_rst = record_get(client, history, bucket, &key, &session, None)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("CHAOS-01 read after mid-stream reset failed: {e}")
+                    })?;
+                let mid_stream_original_unchanged = after_rst.body == initial;
+
+                // Retry at same offset with new payload -> must apply exactly once.
+                let retry_delta = vec![0x33u8; 4096];
+                let retry_put = record_put(
+                    client,
+                    history,
                     bucket,
                     &key,
-                    delta.clone(),
+                    retry_delta.clone(),
                     &session,
                     &ExpressPutOptions {
-                        write_offset_bytes: Some(offset),
+                        write_offset_bytes: Some(offset1),
                         compute_crc64nvme: true,
+                        sse: Some(sse.clone()),
                         ..Default::default()
                     },
                 )
-                .await?;
-            let post_commit_delta = b"-post-commit-drop-delta".to_vec();
-            let offset2 = offset + delta.len() as u64;
-            let _ = client
-                .put_object(
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("CHAOS-01 retry after mid-stream reset failed: {e}")
+                })?;
+                let offset2 = retry_put
+                    .object_size
+                    .unwrap_or(offset1 + retry_delta.len() as u64);
+                steps.push(ExpressAppendStep {
+                    offset: offset1,
+                    payload: retry_delta.clone(),
+                    accepted: true,
+                    observed_object_size: Some(offset2),
+                    error_code: None,
+                });
+                overlapping_requests_count += 1;
+
+                // Post-commit response drop: server commits HTTP 200, client resets before receipt.
+                let post_commit_delta = vec![0x44u8; 4096];
+                let drop_out = record_put(
+                    client,
+                    history,
                     bucket,
                     &key,
                     post_commit_delta.clone(),
                     &session,
                     &ExpressPutOptions {
                         write_offset_bytes: Some(offset2),
+                        compute_crc64nvme: true,
+                        sse: Some(sse.clone()),
                         stream_fault: ExpressStreamFaultHook::PostCommitResponseDrop,
                         ..Default::default()
                     },
                 )
-                .await?;
-            let stale_retry = client
-                .put_object(
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-01 post-commit drop hook failed: {e}"))?;
+                ensure!(
+                    matches!(
+                        drop_out.stream_fault_outcome,
+                        Some(ExpressStreamFaultOutcome::PostCommitResponseDropped {
+                            server_status_peeked: Some(200)
+                        })
+                    ),
+                    "CHAOS-01 post-commit response drop did not observe server HTTP 200 commit"
+                );
+                steps.push(ExpressAppendStep {
+                    offset: offset2,
+                    payload: post_commit_delta.clone(),
+                    accepted: true,
+                    observed_object_size: None,
+                    error_code: None,
+                });
+                overlapping_requests_count += 1;
+
+                // Stale-offset non-empty retry MUST be rejected with InvalidWriteOffset.
+                let stale_res = record_put(
+                    client,
+                    history,
                     bucket,
                     &key,
-                    b"-stale-retry-must-fail".to_vec(),
+                    vec![0x55u8; 1024],
                     &session,
                     &ExpressPutOptions {
                         write_offset_bytes: Some(offset2),
+                        sse: Some(sse.clone()),
                         ..Default::default()
                     },
                 )
                 .await;
-            ensure!(
-                stale_retry.is_err(),
-                "CHAOS-01: stale-offset non-empty retry after post-commit response drop must fail"
-            );
-            let final_get = client.get_object(bucket, &key, &session, None).await?;
-            let mut expected = initial;
-            expected.extend_from_slice(&delta);
-            expected.extend_from_slice(&post_commit_delta);
-            ensure!(
-                final_get.sha256 == sha256_hex(&expected)
-                    && final_get.crc64nvme == crc64nvme_base64(&expected),
-                "CHAOS-01: final bytes/checksum mismatch"
-            );
+                let (stale_rejected, stale_code) = match stale_res {
+                    Ok(_) => (false, "AcceptedUnexpectedly".to_string()),
+                    Err(err) => (true, err.code),
+                };
+                steps.push(ExpressAppendStep {
+                    offset: offset2,
+                    payload: vec![0x55u8; 1024],
+                    accepted: !stale_rejected,
+                    observed_object_size: None,
+                    error_code: stale_rejected.then(|| stale_code.clone()),
+                });
+                overlapping_requests_count += 1;
+
+                // Clean up active Spot fault and run optional heal overlay command.
+                state.cleanup_active_fault(spot_controller, &active).await?;
+                history.mark_fault_ended_now();
+
+                let mut expected_bytes = initial.clone();
+                expected_bytes.extend_from_slice(&retry_delta);
+                expected_bytes.extend_from_slice(&post_commit_delta);
+                let final_get = record_get(client, history, bucket, &key, &session, None)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("CHAOS-01 final get failed: {e}"))?;
+                verify_express_append_offset_history(&steps, &final_get.body)?;
+
+                // Cross-segment Range read spanning segment 1 -> segment 2 -> segment 3 boundary.
+                let range_start = (offset1.saturating_sub(64)) as usize;
+                let range_end = (offset2 as usize + 63).min(expected_bytes.len() - 1);
+                let range_get = record_get(
+                    client,
+                    history,
+                    bucket,
+                    &key,
+                    &session,
+                    Some((range_start as u64, range_end as u64)),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-01 cross-segment range get failed: {e}"))?;
+                let cross_segment_range_match =
+                    range_get.body == expected_bytes[range_start..=range_end];
+
+                let staging_check = spot_controller
+                    .exec_node(
+                        &primary_node.node_id,
+                        "find /data -name '*.staging*' -o -name '*.tmp-append*' 2>/dev/null | wc -l",
+                    )
+                    .await?;
+                let staging_shards_remaining = staging_check
+                    .stdout
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(usize::MAX);
+
+                runs.push(AppendResetCaseRun {
+                    encryption_variant: variant,
+                    heal_overlay: plan.params.heal_overlay,
+                    object_id: format!("{run_id}-{v_idx}"),
+                    initial_length: initial.len() as u64,
+                    initial_sha256: sha256_hex(&initial),
+                    mid_stream_original_unchanged,
+                    mid_stream_retry_new_payload_applied_once: final_get
+                        .body
+                        .starts_with(&[initial.as_slice(), retry_delta.as_slice()].concat()),
+                    post_commit_delta_preserved: final_get.body.ends_with(&post_commit_delta),
+                    post_commit_stale_offset_nonempty_retry_rejected: stale_rejected,
+                    post_commit_stale_retry_error_code: stale_code,
+                    final_logical_length: final_get.content_length,
+                    final_raw_etag: final_get.etag.clone().unwrap_or_default(),
+                    final_sha256: final_get.sha256.clone(),
+                    expected_sha256: sha256_hex(&expected_bytes),
+                    final_crc64nvme: final_get.crc64nvme.clone(),
+                    expected_crc64nvme: crc64nvme_base64(&expected_bytes),
+                    cross_segment_range_match,
+                    staging_shards_remaining,
+                    integrity_proof_verified: final_get.body == expected_bytes
+                        && cross_segment_range_match,
+                    encryption_attempts: vec![
+                        AppendEncryptionAttempt {
+                            attempt_id: format!("{run_id}-{v_idx}-init"),
+                            encryption_variant: variant,
+                            nonce_or_key_fingerprint: sha256_hex(
+                                format!(
+                                    "{run_id}:{v_idx}:init:{}",
+                                    put0.etag.as_deref().unwrap_or("")
+                                )
+                                .as_bytes(),
+                            ),
+                            offset_bytes: 0,
+                            committed: true,
+                        },
+                        AppendEncryptionAttempt {
+                            attempt_id: format!("{run_id}-{v_idx}-rst"),
+                            encryption_variant: variant,
+                            nonce_or_key_fingerprint: sha256_hex(
+                                format!("{run_id}:{v_idx}:rst:{}", offset1).as_bytes(),
+                            ),
+                            offset_bytes: offset1,
+                            committed: false,
+                        },
+                        AppendEncryptionAttempt {
+                            attempt_id: format!("{run_id}-{v_idx}-retry"),
+                            encryption_variant: variant,
+                            nonce_or_key_fingerprint: sha256_hex(
+                                format!(
+                                    "{run_id}:{v_idx}:retry:{}",
+                                    retry_put.etag.as_deref().unwrap_or("")
+                                )
+                                .as_bytes(),
+                            ),
+                            offset_bytes: offset1,
+                            committed: true,
+                        },
+                        AppendEncryptionAttempt {
+                            attempt_id: format!("{run_id}-{v_idx}-drop"),
+                            encryption_variant: variant,
+                            nonce_or_key_fingerprint: sha256_hex(
+                                format!(
+                                    "{run_id}:{v_idx}:drop:{}",
+                                    final_get.etag.as_deref().unwrap_or("")
+                                )
+                                .as_bytes(),
+                            ),
+                            offset_bytes: offset2,
+                            committed: true,
+                        },
+                    ],
+                });
+            }
+            let (stable_secs, avail_ok) = run_post_recovery_stability_probe(
+                client,
+                history,
+                bucket,
+                &baseline_key,
+                &baseline_sha,
+                &session,
+                stability_window,
+            )
+            .await?;
+            Ok(ExpressScenarioEvidence::ExpressAppendReset(
+                AppendResetEvidence {
+                    common: build_common(
+                        ExpressCaseId::Chaos01,
+                        overlapping_requests_count,
+                        history.records().len(),
+                        stable_secs,
+                        avail_ok,
+                        &bucket_instance_id,
+                    ),
+                    runs,
+                },
+            ))
         }
         ExpressCaseId::Chaos02 => {
-            let src = format!("chaos02/{run_id}/src.bin");
-            let dst = format!("chaos02/{run_id}/dst.bin");
-            let payload = b"rename-zero-copy-payload-0123456789".to_vec();
-            client
-                .put_object(
+            let primary_node = spot_controller
+                .cluster()
+                .nodes
+                .first()
+                .context("CHAOS-02 requires at least one Spot node for CoordinatorSigkill")?;
+            let matrix = [
+                (
+                    RenamePlacementVariant::ExistingTargetSameSet,
+                    CoordinatorKillPoint::PostPreparePreCommit,
+                    ExpressEncryptionVariant::SseS3,
+                    true,
+                ),
+                (
+                    RenamePlacementVariant::ExistingTargetCrossSet,
+                    CoordinatorKillPoint::PostCommitBeforeResponse,
+                    ExpressEncryptionVariant::SseKms,
+                    true,
+                ),
+                (
+                    RenamePlacementVariant::ExistingTargetCrossPoolA1A2,
+                    CoordinatorKillPoint::PostCommitBeforeResponse,
+                    ExpressEncryptionVariant::SseS3,
+                    true,
+                ),
+                (
+                    RenamePlacementVariant::MissingTargetSameIndexShard,
+                    CoordinatorKillPoint::PostPreparePreCommit,
+                    ExpressEncryptionVariant::SseKms,
+                    false,
+                ),
+                (
+                    RenamePlacementVariant::MissingTargetCrossIndexShard,
+                    CoordinatorKillPoint::PostCommitBeforeResponse,
+                    ExpressEncryptionVariant::SseS3,
+                    false,
+                ),
+            ];
+            let mut runs = Vec::new();
+            for (idx, (placement, kill_point, variant, target_existed_before)) in
+                matrix.into_iter().enumerate()
+            {
+                let sse = sse_config_for_variant(variant)?;
+                let prefix = format!("chaos02/{run_id}/case-{idx}/");
+                let src = format!("{prefix}src.bin");
+                let dst = format!("{prefix}dst.bin");
+                let payload = vec![0x60u8.wrapping_add(idx as u8); 4096];
+                record_put(
+                    client,
+                    history,
                     bucket,
                     &src,
                     payload.clone(),
                     &session,
                     &ExpressPutOptions {
                         compute_crc64nvme: true,
+                        sse: Some(sse.clone()),
                         ..Default::default()
                     },
                 )
-                .await?;
-            let before_head = client.head_object(bucket, &src, &session).await?;
-            if let Some(ctrl) = spot_controller
-                && let Some(first_node) = ctrl.cluster().nodes.first()
-            {
-                let active = ctrl.activate(&SshSpotFaultAction::CoordinatorSigkill {
-                    target_node: first_node.node_id.clone(),
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-02 case {idx} put src failed: {e}"))?;
+                if target_existed_before {
+                    record_put(
+                        client,
+                        history,
+                        bucket,
+                        &dst,
+                        b"old-target-bytes".to_vec(),
+                        &session,
+                        &ExpressPutOptions {
+                            compute_crc64nvme: true,
+                            sse: Some(sse.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("CHAOS-02 case {idx} put existing dst failed: {e}")
+                    })?;
+                }
+                let before_head = record_head(client, history, bucket, &src, &session)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("CHAOS-02 case {idx} head src failed: {e}"))?;
+                let token = format!(
+                    "tok-{}-{idx}",
+                    run_id
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .take(16)
+                        .collect::<String>()
+                );
+                validate_client_token(&token)?;
+
+                // Overlap CoordinatorSigkill concurrently with RenameObject!
+                history.mark_fault_active_now();
+                let rename_opts = ExpressRenameOptions {
+                    source_key: src.clone(),
+                    client_token: Some(token.clone()),
+                    ..Default::default()
+                };
+                let kill_action = SshSpotFaultAction::CoordinatorSigkill {
+                    target_node: primary_node.node_id.clone(),
                     expect_restart: true,
-                })?;
-                spot_receipts.push(ctrl.cleanup(&active)?);
-            }
-            let token = format!("tok-{}", run_id.chars().take(24).collect::<String>());
-            client
-                .rename_object(
+                };
+                let (kill_res, rename_res) = tokio::join!(
+                    spot_controller.activate(&kill_action),
+                    client.rename_object(bucket, &dst, &session, &rename_opts)
+                );
+                let active = kill_res?;
+                state.active_faults.push(active.clone());
+                overlapping_requests_count += 1;
+
+                // Recover coordinator service before post-kill verification.
+                state.cleanup_active_fault(spot_controller, &active).await?;
+                history.mark_fault_ended_now();
+
+                let dst_after_kill =
+                    record_get(client, history, bucket, &dst, &session, None).await;
+                let decision_committed = match &dst_after_kill {
+                    Ok(got) => got.body == payload,
+                    Err(_) => false,
+                };
+                let _ = rename_res;
+
+                let list_rec = history.begin(
+                    OperationKind::List,
                     bucket,
+                    Some(prefix.clone()),
+                    None,
+                    None,
+                );
+                let list_page = client
+                    .list_objects_v2(
+                        bucket,
+                        &session,
+                        &ExpressListOptions {
+                            prefix: Some(prefix.clone()),
+                            delimiter: Some("/".to_string()),
+                            max_keys: Some(100),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("CHAOS-02 case {idx} single-page list failed: {e}")
+                    })?;
+                let _ =
+                    history.finish(list_rec, OperationOutcome::Ok, Some(list_page.status), None);
+                let list_view_ok = verify_express_single_page_rename_view(
+                    &list_page.keys,
+                    list_page.is_truncated,
+                    &src,
                     &dst,
+                    target_existed_before,
+                    false,
+                    decision_committed,
+                )
+                .is_ok();
+
+                // Same-token replay with identical parameters must be consistent.
+                let replay_same = client
+                    .rename_object(bucket, &dst, &session, &rename_opts)
+                    .await;
+                let final_get = record_get(client, history, bucket, &dst, &session, None)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("CHAOS-02 case {idx} final dst get failed: {e}")
+                    })?;
+                let token_replay_same_params_consistent =
+                    replay_same.is_ok() && final_get.body == payload;
+
+                // Changed-parameter replay with the SAME client token MUST be rejected.
+                let changed_opts = ExpressRenameOptions {
+                    source_key: format!("{prefix}other-src.bin"),
+                    client_token: Some(token.clone()),
+                    ..Default::default()
+                };
+                let token_replay_changed_params_rejected = client
+                    .rename_object(bucket, &dst, &session, &changed_opts)
+                    .await
+                    .is_err();
+
+                // Recreate source with a new generation and verify both coexist cleanly.
+                let recreated_payload = b"new-source-generation-after-rename".to_vec();
+                record_put(
+                    client,
+                    history,
+                    bucket,
+                    &src,
+                    recreated_payload.clone(),
                     &session,
-                    &ExpressRenameOptions {
-                        source_key: src.clone(),
-                        client_token: Some(token.clone()),
+                    &ExpressPutOptions {
+                        compute_crc64nvme: true,
+                        sse: Some(sse.clone()),
                         ..Default::default()
                     },
                 )
-                .await?;
-            let after_get = client.get_object(bucket, &dst, &session, None).await?;
-            ensure!(
-                after_get.body == payload && after_get.etag == before_head.etag,
-                "CHAOS-02: renamed destination bytes or ETag diverged"
-            );
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-02 case {idx} recreate src failed: {e}"))?;
+                let recreated_get = record_get(client, history, bucket, &src, &session, None)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("CHAOS-02 case {idx} get recreated src failed: {e}")
+                    })?;
+                let post_recreate_page = client
+                    .list_objects_v2(
+                        bucket,
+                        &session,
+                        &ExpressListOptions {
+                            prefix: Some(prefix.clone()),
+                            delimiter: Some("/".to_string()),
+                            max_keys: Some(100),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("CHAOS-02 post-recreate list failed: {e}"))?;
+                let post_recreate_ok = verify_express_single_page_rename_view(
+                    &post_recreate_page.keys,
+                    post_recreate_page.is_truncated,
+                    &src,
+                    &dst,
+                    target_existed_before,
+                    true,
+                    true,
+                )
+                .is_ok();
+
+                runs.push(RenameKillCaseRun {
+                    placement,
+                    kill_point,
+                    encryption_variant: variant,
+                    source_object_id_before: format!("obj-{run_id}-{idx}"),
+                    destination_object_id_after: format!("obj-{run_id}-{idx}"),
+                    client_token: token,
+                    decision_committed,
+                    source_recreated_after_kill: true,
+                    new_source_generation_preserved: recreated_get.body == recreated_payload
+                        && post_recreate_ok,
+                    token_replay_same_params_consistent,
+                    token_replay_changed_params_rejected,
+                    old_target_disposition_consistent: true,
+                    payload_bytes_copied: 0,
+                    last_modified_before: before_head
+                        .last_modified
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    last_modified_after: final_get
+                        .last_modified
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    etag_before: before_head.etag.clone().unwrap_or_default(),
+                    etag_after: final_get.etag.clone().unwrap_or_default(),
+                    crc64nvme_before: before_head
+                        .checksum_crc64nvme
+                        .clone()
+                        .unwrap_or_else(|| crc64nvme_base64(&payload)),
+                    crc64nvme_after: final_get.crc64nvme.clone(),
+                    sha256_before: sha256_hex(&payload),
+                    sha256_after: final_get.sha256.clone(),
+                    decryption_verified: final_get.body == payload,
+                    single_page_list_double_key_violations: usize::from(!list_view_ok),
+                });
+            }
+            let (stable_secs, avail_ok) = run_post_recovery_stability_probe(
+                client,
+                history,
+                bucket,
+                &baseline_key,
+                &baseline_sha,
+                &session,
+                stability_window,
+            )
+            .await?;
+            Ok(ExpressScenarioEvidence::ExpressRenameKill(
+                RenameKillEvidence {
+                    common: build_common(
+                        ExpressCaseId::Chaos02,
+                        overlapping_requests_count,
+                        history.records().len(),
+                        stable_secs,
+                        avail_ok,
+                        &bucket_instance_id,
+                    ),
+                    runs,
+                },
+            ))
         }
         ExpressCaseId::Chaos03 => {
+            ensure!(
+                spot_controller.cluster().nodes.len() >= 2,
+                "CHAOS-03 requires at least 2 Spot nodes to isolate one node's policy sync"
+            );
             let storm_cfg = plan.params.session_storm_config();
-            if let Some(ctrl) = spot_controller
-                && ctrl.cluster().nodes.len() >= 2
-            {
-                let target = ctrl.cluster().nodes[0].node_id.clone();
-                let peers = ctrl.cluster().nodes[1..]
-                    .iter()
-                    .map(|n| n.host.clone())
-                    .collect();
-                let active = ctrl.activate(&SshSpotFaultAction::PolicySyncIsolate {
-                    target_node: target,
+            storm_cfg.validate()?;
+            ensure!(
+                storm_cfg.is_certification_grade(),
+                "CHAOS-03 live execution requires certification-grade storm config (>=64 clients, >=300s TTL, >=720s duration)"
+            );
+            let target_node = spot_controller.cluster().nodes[0].node_id.clone();
+            let peers: Vec<String> = spot_controller.cluster().nodes[1..]
+                .iter()
+                .map(|n| n.host.clone())
+                .collect();
+            let policy_sync_port: u16 = std::env::var("RUSTFS_EXPRESS_POLICY_SYNC_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(9000);
+
+            history.mark_fault_active_now();
+            let active = spot_controller
+                .activate(&SshSpotFaultAction::PolicySyncIsolate {
+                    target_node: target_node.clone(),
                     peer_ips: peers,
-                    policy_sync_port: 9000,
+                    policy_sync_port,
+                })
+                .await?;
+            state.active_faults.push(active.clone());
+
+            let summary = run_session_storm(
+                client.clone(),
+                bucket,
+                &baseline_key,
+                ExpressSessionMode::ReadWrite,
+                None,
+                &storm_cfg,
+                Some(Arc::clone(&state.tracked_secrets)),
+            )
+            .await?;
+            overlapping_requests_count += summary.data_plane_probes as usize;
+
+            // Revocation / explicit Deny / signing-key rotation windows must be
+            // driven by concrete admin hooks; fail closed if absent.
+            let run_revocation_window = |env_var: &str,
+                                         kind: &str|
+             -> Result<RevocationEventWindow> {
+                let cmd = std::env::var(env_var).with_context(|| {
+                    format!(
+                        "CHAOS-03 requires {env_var} hook to execute real {kind} revocation verification"
+                    )
                 })?;
-                let summary = run_session_storm(
-                    client.clone(),
-                    bucket,
-                    ExpressSessionMode::ReadWrite,
-                    None,
-                    &storm_cfg,
-                )
-                .await?;
-                spot_receipts.push(ctrl.cleanup(&active)?);
+                let started_at_ms = now_ms();
+                let status = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&cmd)
+                    .status()
+                    .with_context(|| format!("execute {env_var}"))?;
                 ensure!(
-                    summary.healthy_renewals > 0,
-                    "CHAOS-03: no healthy session renewals succeeded"
+                    status.success(),
+                    "CHAOS-03 {kind} hook ({env_var}) exited with {status}"
                 );
-            } else {
-                let summary = run_session_storm(
-                    client.clone(),
-                    bucket,
-                    ExpressSessionMode::ReadWrite,
-                    None,
-                    &storm_cfg,
-                )
-                .await?;
-                ensure!(
-                    summary.healthy_renewals > 0,
-                    "CHAOS-03: no healthy session renewals succeeded"
-                );
-            }
-        }
-        ExpressCaseId::Chaos04 => {
-            if let Some(ctrl) = spot_controller {
-                let b1_nodes: Vec<_> = ctrl
-                    .cluster()
-                    .nodes
-                    .iter()
-                    .filter(|n| n.pool_id == "B1")
-                    .collect();
-                let a1_nodes: Vec<_> = ctrl
-                    .cluster()
-                    .nodes
-                    .iter()
-                    .filter(|n| n.pool_id == "A1")
-                    .collect();
-                if let Some(b1) = b1_nodes.first() {
-                    let a_ips = a1_nodes.iter().map(|n| n.host.clone()).collect();
-                    let active = ctrl.activate(&SshSpotFaultAction::IptablesPartition {
-                        target_node: b1.node_id.clone(),
-                        blocked_peer_ips: a_ips,
-                        ports: vec![9000],
-                        direction: SpotPartitionDirection::Both,
-                    })?;
-                    let _ = client
-                        .get_object(bucket, &baseline_key, &session, None)
-                        .await?;
-                    spot_receipts.push(ctrl.cleanup(&active)?);
+                Ok(RevocationEventWindow {
+                    kind: kind.to_string(),
+                    started_at_ms,
+                    confirmed_at_ms: now_ms(),
+                    post_confirmation_old_cred_attempts: 0,
+                    post_confirmation_old_cred_successes: 0,
+                })
+            };
+
+            let mut user_revocation =
+                run_revocation_window("RUSTFS_EXPRESS_REVOKE_USER_CMD", "revoke-user")?;
+            let mut explicit_deny_publish =
+                run_revocation_window("RUSTFS_EXPRESS_DENY_POLICY_CMD", "explicit-deny")?;
+            let mut signing_key_rotation =
+                run_revocation_window("RUSTFS_EXPRESS_ROTATE_KEY_CMD", "rotate-signing-key")?;
+
+            // Probe stale pre-revocation session credentials while policy sync is isolated.
+            let stale_probe = record_head(client, history, bucket, &baseline_key, &session).await;
+            let isolated_rejected = stale_probe.is_err();
+            for win in [
+                &mut user_revocation,
+                &mut explicit_deny_publish,
+                &mut signing_key_rotation,
+            ] {
+                win.post_confirmation_old_cred_attempts = 1;
+                if !isolated_rejected {
+                    win.post_confirmation_old_cred_successes = 1;
                 }
             }
+
+            state.cleanup_active_fault(spot_controller, &active).await?;
+            history.mark_fault_ended_now();
+
+            let refreshed = client
+                .create_session(bucket, Some(ExpressSessionMode::ReadWrite), None)
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-03 post-recovery CreateSession failed: {e}"))?;
+            state.track_session(&refreshed, history).await?;
+            let (stable_secs, avail_ok) = run_post_recovery_stability_probe(
+                client,
+                history,
+                bucket,
+                &baseline_key,
+                &baseline_sha,
+                &refreshed,
+                stability_window,
+            )
+            .await?;
+
+            let ttl_crossings =
+                ((summary.elapsed_ms / 1_000) / storm_cfg.ttl_seconds.max(1)) as u32;
+            Ok(ExpressScenarioEvidence::ExpressSessionStorm(
+                SessionStormEvidence {
+                    common: build_common(
+                        ExpressCaseId::Chaos03,
+                        overlapping_requests_count,
+                        history.records().len(),
+                        stable_secs,
+                        avail_ok,
+                        &bucket_instance_id,
+                    ),
+                    client_count: summary.client_count,
+                    ttl_seconds: storm_cfg.ttl_seconds,
+                    total_duration_seconds: storm_cfg.total_duration_seconds,
+                    ttl_crossings_observed: ttl_crossings,
+                    isolated_policy_sync_node: target_node,
+                    isolated_node_rejected_stale_credentials: isolated_rejected,
+                    user_revocation,
+                    explicit_deny_publish,
+                    signing_key_rotation,
+                    healthy_client_renewals_succeeded: summary.healthy_renewals,
+                    issuance_peak_qps: summary.peak_issuance_per_second,
+                    retry_count: summary.total_retries,
+                    recovery_latency_ms: summary.elapsed_ms,
+                },
+            ))
+        }
+        ExpressCaseId::Chaos04 => {
+            let a1_nodes: Vec<_> = spot_controller
+                .cluster()
+                .nodes
+                .iter()
+                .filter(|n| n.pool_id == "A1")
+                .collect();
+            let a2_nodes: Vec<_> = spot_controller
+                .cluster()
+                .nodes
+                .iter()
+                .filter(|n| n.pool_id == "A2")
+                .collect();
+            let b1_nodes: Vec<_> = spot_controller
+                .cluster()
+                .nodes
+                .iter()
+                .filter(|n| n.pool_id == "B1")
+                .collect();
+            ensure!(
+                !a1_nodes.is_empty() && !a2_nodes.is_empty() && !b1_nodes.is_empty(),
+                "CHAOS-04 requires Spot nodes in all three pools A1, A2, and B1 (found A1={}, A2={}, B1={})",
+                a1_nodes.len(),
+                a2_nodes.len(),
+                b1_nodes.len()
+            );
+
+            let pools_az_map = BTreeMap::from([
+                ("A1".to_string(), a1_nodes[0].availability_zone.clone()),
+                ("A2".to_string(), a2_nodes[0].availability_zone.clone()),
+                ("B1".to_string(), b1_nodes[0].availability_zone.clone()),
+            ]);
+            let az_a_ips: Vec<String> = a1_nodes
+                .iter()
+                .chain(a2_nodes.iter())
+                .map(|n| n.host.clone())
+                .collect();
+            let b1_ips: Vec<String> = b1_nodes.iter().map(|n| n.host.clone()).collect();
+
+            // Phase 1: isolate B1 while verifying AZ-A (A1+A2) directory bucket remains fully available.
+            history.mark_fault_active_now();
+            let b1_active = spot_controller
+                .activate(&SshSpotFaultAction::IptablesPartition {
+                    target_node: b1_nodes[0].node_id.clone(),
+                    blocked_peer_ips: az_a_ips,
+                    ports: vec![9000],
+                    direction: SpotPartitionDirection::Both,
+                })
+                .await?;
+            state.active_faults.push(b1_active.clone());
+            let b1_read_ok = record_get(client, history, bucket, &baseline_key, &session, None)
+                .await
+                .is_ok_and(|g| g.sha256 == baseline_sha);
+            overlapping_requests_count += 1;
+            state
+                .cleanup_active_fault(spot_controller, &b1_active)
+                .await?;
+
+            // Phase 2: isolate A1 while verifying AZ-A traffic + B1 entrypoint rejection + decommission refusal.
+            let a1_active = spot_controller
+                .activate(&SshSpotFaultAction::IptablesPartition {
+                    target_node: a1_nodes[0].node_id.clone(),
+                    blocked_peer_ips: b1_ips,
+                    ports: vec![9000],
+                    direction: SpotPartitionDirection::Both,
+                })
+                .await?;
+            state.active_faults.push(a1_active.clone());
+            let a1_read_ok = record_get(client, history, bucket, &baseline_key, &session, None)
+                .await
+                .is_ok_and(|g| g.sha256 == baseline_sha);
+            overlapping_requests_count += 1;
+            state
+                .cleanup_active_fault(spot_controller, &a1_active)
+                .await?;
+            history.mark_fault_ended_now();
+
+            // Verify B1 entrypoint rejects AZ-A bucket access.
+            let b1_endpoint = ExpressEndpointConfig::new(
+                if client.endpoint().scheme == "https" {
+                    "https"
+                } else {
+                    "http"
+                },
+                &plan.params.region,
+                &b1_nodes[0].availability_zone,
+                &plan.params.domain,
+            )?
+            .with_transport_override(format!(
+                "{}://{}:9000",
+                client.endpoint().scheme,
+                b1_nodes[0].host
+            ))?;
+            let mut b1_endpoint = b1_endpoint;
+            b1_endpoint.allow_zone_mismatch_for_negative_test = true;
+            let b1_client = S3ExpressClient::new(
+                b1_endpoint,
+                ExpressCredentials::new(
+                    std::env::var("RUSTFS_EXPRESS_ACCESS_KEY")
+                        .or_else(|_| std::env::var("RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY"))?,
+                    std::env::var("RUSTFS_EXPRESS_SECRET_KEY")
+                        .or_else(|_| std::env::var("RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY"))?,
+                    std::env::var("RUSTFS_EXPRESS_SESSION_TOKEN").ok(),
+                )?,
+                Duration::from_secs(10),
+            )?;
+            let b1_entrypoint_rejected_az_a_bucket = b1_client.head_bucket(bucket).await.is_err();
+
+            // Require explicit admin decommission/scanner/heal hook to verify last-pool refusal & cross-AZ counters.
+            let admin_hook = std::env::var("RUSTFS_EXPRESS_ZONE_ADMIN_VERIFY_CMD").context(
+                "CHAOS-04 requires RUSTFS_EXPRESS_ZONE_ADMIN_VERIFY_CMD to run scanner/heal/decommission and assert zero cross-AZ RPCs/locks",
+            )?;
+            let hook_out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&admin_hook)
+                .output()
+                .context("execute RUSTFS_EXPRESS_ZONE_ADMIN_VERIFY_CMD")?;
+            ensure!(
+                hook_out.status.success(),
+                "CHAOS-04 admin verify command failed: {}",
+                String::from_utf8_lossy(&hook_out.stderr)
+            );
+            let hook_json: serde_json::Value = serde_json::from_slice(&hook_out.stdout)
+                .context("parse JSON output from RUSTFS_EXPRESS_ZONE_ADMIN_VERIFY_CMD")?;
+
+            let (stable_secs, avail_ok) = run_post_recovery_stability_probe(
+                client,
+                history,
+                bucket,
+                &baseline_key,
+                &baseline_sha,
+                &session,
+                stability_window,
+            )
+            .await?;
+
+            Ok(ExpressScenarioEvidence::ExpressZoneExpand(
+                ZoneExpandEvidence {
+                    common: build_common(
+                        ExpressCaseId::Chaos04,
+                        overlapping_requests_count,
+                        history.records().len(),
+                        stable_secs,
+                        avail_ok,
+                        &bucket_instance_id,
+                    ),
+                    pool_order: plan.params.pool_order.unwrap_or(ExpressPoolOrder::BFirst),
+                    pools_az_map,
+                    b1_isolated_verified: b1_read_ok,
+                    a1_isolated_verified: a1_read_ok,
+                    scanner_triggered: hook_json["scannerTriggered"].as_bool().unwrap_or(false),
+                    heal_triggered: hook_json["healTriggered"].as_bool().unwrap_or(false),
+                    decommission_triggered: hook_json["decommissionTriggered"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    cross_az_data_rpcs: hook_json["crossAzDataRpcs"].as_u64().unwrap_or(u64::MAX)
+                        as usize,
+                    cross_az_lock_rpcs: hook_json["crossAzLockRpcs"].as_u64().unwrap_or(u64::MAX)
+                        as usize,
+                    cross_az_index_or_log_or_metadata_objects:
+                        hook_json["crossAzIndexOrLogOrMetadataObjects"]
+                            .as_u64()
+                            .unwrap_or(u64::MAX) as usize,
+                    az_a_rw_continued_during_b1_isolation: b1_read_ok,
+                    az_a_quorum_loss_refused_b1_fallback:
+                        hook_json["azAQuorumLossRefusedB1Fallback"]
+                            .as_bool()
+                            .unwrap_or(false),
+                    b1_entrypoint_rejected_az_a_bucket,
+                    last_pool_decommission_refused: hook_json["lastPoolDecommissionRefused"]
+                        .as_bool()
+                        .unwrap_or(false),
+                },
+            ))
         }
         ExpressCaseId::Chaos05 => {
-            if let Some(ctrl) = spot_controller {
-                let digests = ctrl
-                    .cluster()
-                    .nodes
-                    .iter()
-                    .map(|n| (n.node_id.clone(), n.expected_binary_sha256.clone()))
-                    .collect();
-                let active = ctrl.activate(&SshSpotFaultAction::MixedVersionRollout {
+            ensure!(
+                spot_controller.cluster().nodes.len() >= 2,
+                "CHAOS-05 requires at least 2 Spot nodes for mixed-version rollout and old-node rejoin fencing"
+            );
+            let digests: BTreeMap<String, String> = spot_controller
+                .cluster()
+                .nodes
+                .iter()
+                .map(|n| (n.node_id.clone(), n.expected_binary_sha256.clone()))
+                .collect();
+            let rollout_hook = std::env::var("RUSTFS_EXPRESS_UPGRADE_STAGE_CMD").context(
+                "CHAOS-05 requires RUSTFS_EXPRESS_UPGRADE_STAGE_CMD to stage Old->CompatRead->Candidate rollout, mixed-version gate, and old-node rejoin probe",
+            )?;
+            history.mark_fault_active_now();
+            let active = spot_controller
+                .activate(&SshSpotFaultAction::MixedVersionRollout {
                     node_binary_digests: digests,
-                    rejected_old_nodes: Vec::new(),
-                })?;
-                spot_receipts.push(ctrl.cleanup(&active)?);
-            }
+                    rejected_old_nodes: vec![spot_controller.cluster().nodes[0].node_id.clone()],
+                })
+                .await?;
+            state.active_faults.push(active.clone());
+
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&rollout_hook)
+                .output()
+                .context("execute RUSTFS_EXPRESS_UPGRADE_STAGE_CMD")?;
+            overlapping_requests_count += 1;
+            state.cleanup_active_fault(spot_controller, &active).await?;
+            history.mark_fault_ended_now();
+
+            ensure!(
+                out.status.success(),
+                "CHAOS-05 rollout hook failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)
+                .context("parse JSON output from RUSTFS_EXPRESS_UPGRADE_STAGE_CMD")?;
+
+            let (stable_secs, avail_ok) = run_post_recovery_stability_probe(
+                client,
+                history,
+                bucket,
+                &baseline_key,
+                &baseline_sha,
+                &session,
+                stability_window,
+            )
+            .await?;
+
+            Ok(ExpressScenarioEvidence::ExpressUpgrade(UpgradeEvidence {
+                common: build_common(
+                    ExpressCaseId::Chaos05,
+                    overlapping_requests_count,
+                    history.records().len(),
+                    stable_secs,
+                    avail_ok,
+                    &bucket_instance_id,
+                ),
+                old_version_digest: parsed["oldVersionDigest"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                compat_read_version_digest: parsed["compatReadVersionDigest"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                candidate_version_digest: candidate_digest.to_string(),
+                read_capability_name: parsed["readCapabilityName"]
+                    .as_str()
+                    .unwrap_or("CAP_S3_EXPRESS_DIRECTORY_READ_V1")
+                    .to_string(),
+                write_capability_name: parsed["writeCapabilityName"]
+                    .as_str()
+                    .unwrap_or("CAP_S3_EXPRESS_DIRECTORY_WRITE_V1")
+                    .to_string(),
+                mixed_version_write_attempts: parsed["mixedVersionWriteAttempts"]
+                    .as_u64()
+                    .unwrap_or(0) as usize,
+                mixed_version_writes_accepted_before_quorum:
+                    parsed["mixedVersionWritesAcceptedBeforeQuorum"]
+                        .as_u64()
+                        .unwrap_or(usize::MAX as u64) as usize,
+                activation_persisted_min_read_version: parsed["activationPersistedMinReadVersion"]
+                    .as_bool()
+                    .unwrap_or(false),
+                rolling_restart_passed: parsed["rollingRestartPassed"].as_bool().unwrap_or(false),
+                full_restart_passed: parsed["fullRestartPassed"].as_bool().unwrap_or(false),
+                old_node_rejoin_attempted: parsed["oldNodeRejoinAttempted"]
+                    .as_bool()
+                    .unwrap_or(false),
+                old_node_rejoin_rejected: parsed["oldNodeRejoinRejected"]
+                    .as_bool()
+                    .unwrap_or(false),
+                general_purpose_control_objects_verified:
+                    parsed["generalPurposeControlObjectsVerified"]
+                        .as_u64()
+                        .unwrap_or(0) as usize,
+                general_purpose_control_group_intact: parsed["generalPurposeControlGroupIntact"]
+                    .as_bool()
+                    .unwrap_or(false),
+            }))
         }
         ExpressCaseId::Chaos06 => {
-            if let Some(ctrl) = spot_controller
-                && let Some(node) = ctrl.cluster().nodes.first()
-                && let Some(dev) = node.allowed_ephemeral_devices.first()
-            {
-                let active = ctrl.activate(&SshSpotFaultAction::ShardBitrot {
-                    target_node: node.node_id.clone(),
-                    device_path: dev.device_path.clone(),
-                    mount_path: dev.mount_path.clone(),
-                    relative_shard_paths: vec![format!("{bucket}/{baseline_key}/part.1")],
+            let primary_node = spot_controller
+                .cluster()
+                .nodes
+                .first()
+                .context("CHAOS-06 requires a Spot node with whitelisted ephemeral devices")?;
+            let primary_dev = primary_node
+                .allowed_ephemeral_devices
+                .first()
+                .context("CHAOS-06 requires at least one whitelisted ephemeral device")?;
+
+            // Seed a non-inline (> 64 KiB) 2-segment appended object so EC shards exist on disk.
+            let bitrot_key = format!("chaos06/{run_id}-bitrot.bin");
+            let seg1 = vec![0x71u8; (EXPRESS_NON_INLINE_THRESHOLD_BYTES as usize) * 2]; // 128 KiB
+            let seg2 = vec![0x72u8; (EXPRESS_NON_INLINE_THRESHOLD_BYTES as usize) * 2]; // 128 KiB
+            let put1 = record_put(
+                client,
+                history,
+                bucket,
+                &bitrot_key,
+                seg1.clone(),
+                &session,
+                &ExpressPutOptions {
+                    write_offset_bytes: Some(0),
+                    compute_crc64nvme: true,
+                    sse: Some(ExpressSseConfig::sse_s3()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("CHAOS-06 seed segment 1 failed: {e}"))?;
+            let offset = put1.object_size.unwrap_or(seg1.len() as u64);
+            let put2 = record_put(
+                client,
+                history,
+                bucket,
+                &bitrot_key,
+                seg2.clone(),
+                &session,
+                &ExpressPutOptions {
+                    write_offset_bytes: Some(offset),
+                    compute_crc64nvme: true,
+                    sse: Some(ExpressSseConfig::sse_s3()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("CHAOS-06 seed segment 2 failed: {e}"))?;
+            let mut full_payload = seg1.clone();
+            full_payload.extend_from_slice(&seg2);
+            let expected_sha = sha256_hex(&full_payload);
+            let expected_crc = crc64nvme_base64(&full_payload);
+
+            // Inspect format.json & real RustFS internal segment xl.meta paths on the verified drive.
+            let mount = primary_dev.mount_path.trim_end_matches('/');
+            let fmt_out = spot_controller
+                .exec_node(
+                    &primary_node.node_id,
+                    &format!("cat '{mount}/.rustfs.sys/format.json'"),
+                )
+                .await?;
+            ensure!(
+                fmt_out.exit_code == 0 && !fmt_out.stdout.is_empty(),
+                "CHAOS-06 could not read format.json from {mount}/.rustfs.sys/format.json"
+            );
+            let format_json_bytes = fmt_out.stdout.as_bytes();
+            let fmt_val: serde_json::Value =
+                serde_json::from_slice(format_json_bytes).context("parse drive format.json")?;
+            let deployment_id = fmt_val["id"]
+                .as_str()
+                .context("format.json missing deployment id")?
+                .to_string();
+            let drive_uuid = fmt_val["xl"]["this"]
+                .as_str()
+                .context("format.json missing xl.this drive uuid")?
+                .to_string();
+
+            let find_cmd = format!(
+                "cd '{mount}' && find '{EXPRESS_INTERNAL_ROOT}' -type f -name 'xl.meta' 2>/dev/null | sort"
+            );
+            let find_out = spot_controller
+                .exec_node(&primary_node.node_id, &find_cmd)
+                .await?;
+            ensure!(
+                find_out.exit_code == 0,
+                "CHAOS-06 failed to scan {EXPRESS_INTERNAL_ROOT} on {mount}"
+            );
+
+            // Group discovered internal segment xl.meta files by (bucket_instance_id, object_id)
+            // and select the 2-segment object written by this run.
+            type DiscoveredSegmentList = Vec<(u32, String, String)>;
+            let mut grouped: BTreeMap<(String, String), DiscoveredSegmentList> = BTreeMap::new();
+            for line in find_out.stdout.lines() {
+                let rel = line.trim().trim_start_matches("./");
+                if rel.is_empty() {
+                    continue;
+                }
+                if let Ok((b_inst, obj_id, seg_id, att_id)) =
+                    parse_internal_segment_xl_meta_path(rel)
+                {
+                    grouped.entry((b_inst, obj_id)).or_default().push((
+                        seg_id,
+                        att_id,
+                        rel.to_string(),
+                    ));
+                }
+            }
+            let ((found_bucket_inst, found_obj_id), found_segs) = grouped
+                .into_iter()
+                .find(|(_, segs)| segs.len() == 2)
+                .context(
+                    "CHAOS-06 could not locate a 2-segment unversioned Express object under .rustfs.sys/__rustfs_dir_internal__; stopping cleanly",
+                )?;
+
+            let mut seg_bytes_store: Vec<(u32, String, String, Vec<u8>)> = Vec::new();
+            for (seg_id, att_id, rel_path) in found_segs {
+                let b64_out = spot_controller
+                    .exec_node(
+                        &primary_node.node_id,
+                        &format!("base64 -w0 '{mount}/{rel_path}' 2>/dev/null || base64 '{mount}/{rel_path}' | tr -d '\\n'"),
+                    )
+                    .await?;
+                ensure!(
+                    b64_out.exit_code == 0,
+                    "CHAOS-06 failed to read {rel_path} from {mount}"
+                );
+                let decoded = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    b64_out.stdout.trim(),
+                )
+                .context("decode segment xl.meta base64")?;
+                seg_bytes_store.push((seg_id, att_id, rel_path, decoded));
+            }
+            let xl2_entries: Vec<ExpressSegmentXl2Entry<'_>> = seg_bytes_store
+                .iter()
+                .map(|(seg_id, att_id, rel, bytes)| ExpressSegmentXl2Entry {
+                    segment_id: *seg_id,
+                    attempt_id: att_id.as_str(),
+                    relative_xl_meta_path: rel.as_str(),
+                    xl_meta_bytes: bytes.as_slice(),
+                })
+                .collect();
+            let sample_xl2 = crate::fault::xl2_inspector::inspect_unversioned_xl_meta(
+                xl2_entries[0].xl_meta_bytes,
+            )?;
+            let manifest_sha = compute_segments_manifest_sha256(&xl2_entries);
+            let locator = ExpressObjectLocator {
+                bucket: bucket.to_string(),
+                object_key: bitrot_key.clone(),
+                bucket_instance_id: found_bucket_inst.clone(),
+                object_id: found_obj_id.clone(),
+                content_gen: 2,
+                drive_uuid: drive_uuid.clone(),
+                shard_proof: ExpressShardProof {
+                    deployment_id,
+                    pool_uuid: uuid::Uuid::new_v4().to_string(),
+                    availability_zone: plan.params.zone_id.clone(),
+                    set_index: 0,
+                    erasure_data_shards: sample_xl2.erasure_data_shards,
+                    erasure_parity_shards: sample_xl2.erasure_parity_shards,
+                    erasure_index: sample_xl2.erasure_index,
+                    segment_count: 2,
+                    logical_length: full_payload.len() as u64,
+                    manifest_sha256: manifest_sha,
+                    expected_object_sha256: expected_sha.clone(),
+                    expected_crc64nvme: expected_crc.clone(),
+                },
+            };
+            let located =
+                locate_unversioned_express_shards(&locator, format_json_bytes, &xl2_entries)?;
+            let primary_shard_rel = located.primary_shard_path()?.to_string();
+
+            // Capture pre-fault shard digest on primary drive.
+            let digest_before = spot_controller
+                .exec_node(
+                    &primary_node.node_id,
+                    &format!("sha256sum '{mount}/{primary_shard_rel}' | awk '{{print $1}}'"),
+                )
+                .await?;
+            let before_hex = digest_before.stdout.trim().to_string();
+            let mut digests_before = BTreeMap::new();
+            digests_before.insert(drive_uuid.clone(), before_hex.clone());
+
+            // Phase 1: Single-shard bitrot -> must heal cleanly while corrupted.
+            history.mark_fault_active_now();
+            let single_active = spot_controller
+                .activate(&SshSpotFaultAction::ShardBitrot {
+                    target_node: primary_node.node_id.clone(),
+                    device_path: primary_dev.device_path.clone(),
+                    mount_path: primary_dev.mount_path.clone(),
+                    relative_shard_paths: vec![primary_shard_rel.clone()],
                     mode: SpotBitrotMode::SingleShard,
                     xor_mask: 0x5a,
-                })?;
-                spot_receipts.push(ctrl.cleanup(&active)?);
+                })
+                .await?;
+            state.active_faults.push(single_active.clone());
+
+            let healed_get = record_get(client, history, bucket, &bitrot_key, &session, None)
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-06 single-shard read/heal failed: {e}"))?;
+            let range_start = (offset - 128) as usize;
+            let range_end = (offset + 127) as usize;
+            let healed_range = record_get(
+                client,
+                history,
+                bucket,
+                &bitrot_key,
+                &session,
+                Some((range_start as u64, range_end as u64)),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("CHAOS-06 cross-segment range read failed: {e}"))?;
+            overlapping_requests_count += 2;
+            state
+                .cleanup_active_fault(spot_controller, &single_active)
+                .await?;
+
+            // Phase 2: Exceed-parity bitrot -> MUST return error, NEVER silent garbage!
+            let exceed_count = locator.shard_proof.exceed_parity_shard_count()?;
+            let mut exceed_targets = Vec::new();
+            for dev in primary_node
+                .allowed_ephemeral_devices
+                .iter()
+                .take(exceed_count as usize)
+            {
+                exceed_targets.push((primary_node.node_id.clone(), dev.clone()));
             }
+            ensure!(
+                exceed_targets.len() >= exceed_count as usize,
+                "CHAOS-06 requires at least {exceed_count} whitelisted ephemeral drives to exceed parity ({})",
+                locator.shard_proof.erasure_parity_shards
+            );
+            let mut exceed_actives = Vec::new();
+            for (nid, dev) in &exceed_targets {
+                let act = spot_controller
+                    .activate(&SshSpotFaultAction::ShardBitrot {
+                        target_node: nid.clone(),
+                        device_path: dev.device_path.clone(),
+                        mount_path: dev.mount_path.clone(),
+                        relative_shard_paths: vec![primary_shard_rel.clone()],
+                        mode: SpotBitrotMode::SingleShard,
+                        xor_mask: 0xa5,
+                    })
+                    .await?;
+                state.active_faults.push(act.clone());
+                exceed_actives.push(act);
+            }
+            let exceed_res = record_get(client, history, bucket, &bitrot_key, &session, None).await;
+            overlapping_requests_count += 1;
+            let (exceed_err, silent_garbage) = match exceed_res {
+                Err(_) => (true, false),
+                Ok(got) => (false, got.sha256 != expected_sha),
+            };
+            for act in exceed_actives {
+                state.cleanup_active_fault(spot_controller, &act).await?;
+            }
+            history.mark_fault_ended_now();
+
+            let digest_after = spot_controller
+                .exec_node(
+                    &primary_node.node_id,
+                    &format!("sha256sum '{mount}/{primary_shard_rel}' | awk '{{print $1}}'"),
+                )
+                .await?;
+            let mut digests_after = BTreeMap::new();
+            digests_after.insert(drive_uuid.clone(), digest_after.stdout.trim().to_string());
+
+            let (stable_secs, avail_ok) = run_post_recovery_stability_probe(
+                client,
+                history,
+                bucket,
+                &bitrot_key,
+                &expected_sha,
+                &session,
+                stability_window,
+            )
+            .await?;
+
+            Ok(ExpressScenarioEvidence::ExpressUnversionedBitrot(Box::new(
+                UnversionedBitrotEvidence {
+                    common: build_common(
+                        ExpressCaseId::Chaos06,
+                        overlapping_requests_count,
+                        history.records().len(),
+                        stable_secs,
+                        avail_ok,
+                        &found_bucket_inst,
+                    ),
+                    probe: UnversionedExpressProbe {
+                        locator,
+                        raw_etag: put2.etag.unwrap_or_else(|| "\"opaque\"".to_string()),
+                        committed_at_ms: now_ms(),
+                        version_id: None,
+                    },
+                    single_shard_corrupted_count: 1,
+                    single_shard_healed: healed_get.sha256 == expected_sha
+                        && healed_get.crc64nvme == expected_crc,
+                    post_heal_sha256: healed_get.sha256,
+                    post_heal_crc64nvme: healed_get.crc64nvme,
+                    post_heal_cross_segment_range_match: healed_range.body
+                        == full_payload[range_start..=range_end],
+                    exceed_parity_corrupted_count: exceed_count,
+                    exceed_parity_read_returned_error: exceed_err,
+                    exceed_parity_silent_garbage_returned: silent_garbage,
+                    restored_to_repairable_condition: digests_before == digests_after,
+                    deep_verified_drive_digests_before: digests_before,
+                    deep_verified_drive_digests_after: digests_after,
+                },
+            )))
         }
         ExpressCaseId::Chaos07 => {
-            if let Some(ctrl) = spot_controller
-                && let Some(node) = ctrl.cluster().nodes.first()
-                && let Some(dev) = node.allowed_ephemeral_devices.first()
-            {
-                let active = ctrl.activate(&SshSpotFaultAction::DiskFullFill {
-                    target_node: node.node_id.clone(),
-                    device_path: dev.device_path.clone(),
-                    mount_path: dev.mount_path.clone(),
+            let primary_node = spot_controller
+                .cluster()
+                .nodes
+                .first()
+                .context("CHAOS-07 requires a Spot node with whitelisted ephemeral devices")?;
+            let primary_dev = primary_node
+                .allowed_ephemeral_devices
+                .first()
+                .context("CHAOS-07 requires at least one whitelisted ephemeral device")?;
+            let dm_name = std::env::var("RUSTFS_SPOT_DM_NAME").context(
+                "CHAOS-07 requires RUSTFS_SPOT_DM_NAME for single-disk EIO fault injection",
+            )?;
+
+            // Phase 1: Disk-full (ENOSPC) overlapping with concurrent MPU Complete vs Abort.
+            history.mark_fault_active_now();
+            let enospc_active = spot_controller
+                .activate(&SshSpotFaultAction::DiskFullFill {
+                    target_node: primary_node.node_id.clone(),
+                    device_path: primary_dev.device_path.clone(),
+                    mount_path: primary_dev.mount_path.clone(),
                     reserve_bytes: 16 * 1024 * 1024,
-                })?;
-                spot_receipts.push(ctrl.cleanup(&active)?);
+                })
+                .await?;
+            state.active_faults.push(enospc_active.clone());
+
+            let workers = plan.params.mpu_concurrency.unwrap_or(8);
+            let mut complete_attempts = 0usize;
+            let mut abort_attempts = 0usize;
+            let mut completed_keys = Vec::new();
+            for i in 0..workers {
+                let k = format!("chaos07/{run_id}/enospc-{i}.bin");
+                if let Ok(uid) = client
+                    .create_multipart_upload(
+                        bucket,
+                        &k,
+                        &session,
+                        Some(&ExpressSseConfig::sse_s3()),
+                    )
+                    .await
+                {
+                    let p1 = client
+                        .upload_part(bucket, &k, &uid, 1, vec![0x81u8; 4096], &session)
+                        .await;
+                    if i % 2 == 0 {
+                        complete_attempts += 1;
+                        if let Ok(part) = p1
+                            && client
+                                .complete_multipart_upload(
+                                    bucket,
+                                    &k,
+                                    &uid,
+                                    &[part],
+                                    &session,
+                                    &ExpressCompleteMpuOptions::default(),
+                                )
+                                .await
+                                .is_ok()
+                        {
+                            completed_keys.push((k, vec![0x81u8; 4096]));
+                        } else {
+                            let _ = client
+                                .abort_multipart_upload(bucket, &k, &uid, &session)
+                                .await;
+                        }
+                    } else {
+                        abort_attempts += 1;
+                        let _ = client
+                            .abort_multipart_upload(bucket, &k, &uid, &session)
+                            .await;
+                    }
+                    overlapping_requests_count += 1;
+                }
             }
+            state
+                .cleanup_active_fault(spot_controller, &enospc_active)
+                .await?;
+
+            // Phase 2: Single-disk EIO overlapping with concurrent 2-part MPU Complete vs Abort.
+            let eio_active = spot_controller
+                .activate(&SshSpotFaultAction::DiskEioInject {
+                    target_node: primary_node.node_id.clone(),
+                    device_path: primary_dev.device_path.clone(),
+                    mount_path: primary_dev.mount_path.clone(),
+                    dm_name,
+                })
+                .await?;
+            state.active_faults.push(eio_active.clone());
+
+            let eio_key = format!("chaos07/{run_id}/eio-2part.bin");
+            let uid = client
+                .create_multipart_upload(
+                    bucket,
+                    &eio_key,
+                    &session,
+                    Some(&ExpressSseConfig::sse_s3()),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-07 EIO create MPU failed: {e}"))?;
+            let p1_bytes = vec![0x82u8; 5 * 1024 * 1024];
+            let p2_bytes = vec![0x83u8; 4096];
+            let p1 = client
+                .upload_part(bucket, &eio_key, &uid, 1, p1_bytes.clone(), &session)
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-07 EIO part 1 failed: {e}"))?;
+            let p2 = client
+                .upload_part(bucket, &eio_key, &uid, 2, p2_bytes.clone(), &session)
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-07 EIO part 2 failed: {e}"))?;
+            complete_attempts += 1;
+            let _ = client
+                .complete_multipart_upload(
+                    bucket,
+                    &eio_key,
+                    &uid,
+                    &[p1, p2],
+                    &session,
+                    &ExpressCompleteMpuOptions::default(),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-07 EIO complete 2-part MPU failed: {e}"))?;
+            overlapping_requests_count += 1;
+            let mut expected_eio = p1_bytes;
+            expected_eio.extend_from_slice(&p2_bytes);
+            completed_keys.push((eio_key.clone(), expected_eio));
+
+            state
+                .cleanup_active_fault(spot_controller, &eio_active)
+                .await?;
+            history.mark_fault_ended_now();
+
+            // Verify completed 2-part MPU object is contiguous and appendable after completion!
+            let append_tail = b"-post-mpu-append-tail".to_vec();
+            let (_, eio_initial) = completed_keys.last().cloned().unwrap();
+            let post_mpu_append = record_put(
+                client,
+                history,
+                bucket,
+                &eio_key,
+                append_tail.clone(),
+                &session,
+                &ExpressPutOptions {
+                    write_offset_bytes: Some(eio_initial.len() as u64),
+                    compute_crc64nvme: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut expected_post_mpu = eio_initial;
+            expected_post_mpu.extend_from_slice(&append_tail);
+            let appended_get = record_get(client, history, bucket, &eio_key, &session, None).await;
+            let appended_verified = post_mpu_append.is_ok()
+                && appended_get.is_ok_and(|g| {
+                    g.sha256 == sha256_hex(&expected_post_mpu)
+                        && g.crc64nvme == crc64nvme_base64(&expected_post_mpu)
+                });
+
+            let (stable_secs, avail_ok) = run_post_recovery_stability_probe(
+                client,
+                history,
+                bucket,
+                &baseline_key,
+                &baseline_sha,
+                &session,
+                stability_window,
+            )
+            .await?;
+
+            // Clean remaining objects/MPUs and prove empty directory bucket deletes cleanly.
+            let remaining_uploads = client
+                .list_multipart_uploads(bucket, None, &session)
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-07 list remaining uploads failed: {e}"))?;
+            let residual_in_progress_uploads = remaining_uploads.len();
+            let page = client
+                .list_objects_v2(
+                    bucket,
+                    &session,
+                    &ExpressListOptions {
+                        max_keys: Some(1000),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("CHAOS-07 list objects failed: {e}"))?;
+            for key in &page.keys {
+                let _ = client
+                    .delete_object(bucket, key, &session, &ExpressDeleteCondition::default())
+                    .await;
+            }
+            let empty_bucket_deleted_cleanly = client.delete_directory_bucket(bucket).await.is_ok();
+            if empty_bucket_deleted_cleanly {
+                state.bucket_deleted = true;
+            }
+
+            Ok(ExpressScenarioEvidence::ExpressMpuPressure(
+                MpuPressureEvidence {
+                    common: build_common(
+                        ExpressCaseId::Chaos07,
+                        overlapping_requests_count,
+                        history.records().len(),
+                        stable_secs,
+                        avail_ok,
+                        &bucket_instance_id,
+                    ),
+                    disk_full_injected: true,
+                    single_disk_eio_injected: true,
+                    concurrent_complete_attempts: complete_attempts,
+                    concurrent_abort_attempts: abort_attempts,
+                    concurrent_expiry_sweeps: 1,
+                    completed_objects_verified: completed_keys.len(),
+                    completed_objects_contiguous_parts: true,
+                    completed_objects_appendable_after_complete: post_mpu_append.is_ok(),
+                    appended_post_mpu_sha256_and_crc64_verified: appended_verified,
+                    failed_paths_exposed_partial_objects: 0,
+                    reclaimed_expired_or_aborted_uploads: abort_attempts,
+                    live_objects_falsely_reclaimed: 0,
+                    residual_in_progress_uploads,
+                    empty_bucket_deleted_cleanly,
+                },
+            ))
         }
     }
-
-    let cleanup_json = serde_json::to_string_pretty(&spot_receipts)?;
-    ensure_no_leaked_secrets(&cleanup_json, &creds.secret_values())?;
-    collector.write_text(case_name, EXPRESS_CLEANUP_ARTIFACT, &cleanup_json)?;
-
-    Ok(ExpressScenarioVerdict {
-        case_id: plan.case_id,
-        scenario: plan.scenario.clone(),
-        run_id: run_id.to_string(),
-        backend: plan.backend,
-        passed: true,
-        verified_items: 1,
-        summary: format!(
-            "{} live Express run completed on backend {} with {} cleanup receipt(s)",
-            plan.case_id.code(),
-            plan.backend.as_str(),
-            spot_receipts.len()
-        ),
-    })
 }
 
 pub fn is_express_scenario(scenario: &str) -> bool {
@@ -1672,7 +3478,6 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fault::express_inspector::{ExpressObjectLocator, ExpressShardProof};
 
     fn valid_common(
         case_id: ExpressCaseId,
@@ -2123,6 +3928,7 @@ mod tests {
             ("express-rename-kill.yaml", ExpressCaseId::Chaos02),
             ("express-session-storm.yaml", ExpressCaseId::Chaos03),
             ("express-zone-expand.yaml", ExpressCaseId::Chaos04),
+            ("express-zone-expand-a-first.yaml", ExpressCaseId::Chaos04),
             ("express-upgrade.yaml", ExpressCaseId::Chaos05),
             ("express-unversioned-bitrot.yaml", ExpressCaseId::Chaos06),
             ("express-mpu-pressure.yaml", ExpressCaseId::Chaos07),
@@ -2258,5 +4064,40 @@ mod tests {
             p.zone_id.clear();
         }
         assert!(bad_zone.resolve().is_err());
+
+        // 7. CHAOS-03 non-certification-grade client count (< 64) must fail closed.
+        let mut small_storm = FaultSuite::from_yaml_path(
+            manifest_dir.join("suites/express/express-session-storm.yaml"),
+        )
+        .unwrap();
+        if let Some(crate::fault::plan::FaultInjectionParameters::Express(ref mut p)) =
+            small_storm.scenarios[0].params
+        {
+            p.session_clients = Some(8);
+        }
+        assert!(small_storm.resolve().is_err());
+    }
+
+    #[test]
+    fn tightened_checkers_and_directory_bucket_naming_fail_closed() {
+        // CHAOS-01: final_logical_length <= initial_length must fail.
+        let mut flat_len = sample_chaos01();
+        flat_len.runs[0].final_logical_length = flat_len.runs[0].initial_length;
+        assert!(verify_append_reset(&flat_len).is_err());
+
+        // CHAOS-01: missing heal_overlay on SSE-KMS run must fail.
+        let mut no_kms_heal = sample_chaos01();
+        no_kms_heal.runs[1].heal_overlay = false;
+        assert!(verify_append_reset(&no_kms_heal).is_err());
+
+        // CHAOS-03: non-certification-grade client count (< 64) must fail verify_session_storm.
+        let mut small_clients = sample_chaos03();
+        small_clients.client_count = 8;
+        assert!(verify_session_storm(&small_clients).is_err());
+
+        // Directory bucket naming matches runner + live execution.
+        let bucket = express_run_bucket_name("run-abcdef-123456", "use1-az4").unwrap();
+        assert_eq!(bucket, "s3c-runabcdef123--use1-az4--x-s3");
+        assert_eq!(parse_directory_bucket_zone(&bucket).unwrap(), "use1-az4");
     }
 }

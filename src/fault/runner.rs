@@ -95,6 +95,13 @@ pub async fn run_scenario_with_config(mut config: FaultTestConfig) -> Result<()>
 }
 
 fn standalone_run_deadline(config: &FaultTestConfig) -> Result<RunDeadline> {
+    if config.scenario == crate::fault::scenarios::EXPRESS_UNVERSIONED_BITROT_SCENARIO {
+        let secs = config
+            .duration
+            .as_secs()
+            .min(crate::fault::express_scenarios::MAX_EXPRESS_STORAGE_BUDGET_SECONDS);
+        return RunDeadline::new(Some(secs));
+    }
     let bounded = config
         .storage_recovery_case
         .is_some_and(|case| case.is_fresh_volume_replacement() || case.is_corruption_recovery());
@@ -187,10 +194,15 @@ pub(crate) async fn run_prepared_scenario_with_config_and_reference_root(
     };
 
     if let Err(error) = &result {
+        let redacted_error =
+            crate::protocol::clients::s3_express::redact_express_sensitive_material(
+                &error.to_string(),
+                &[],
+            );
         write_failure_summary_if_absent(
             &collector,
             scenario.case_name,
-            FailureSummary::new(&scenario.name, "scenario", "unknown", error.to_string())?
+            FailureSummary::new(&scenario.name, "scenario", "unknown", redacted_error)?
                 .with_run_id(run_id),
         )
         .ok();
@@ -643,7 +655,14 @@ pub(crate) fn initialize_fault_run(
         config.workload_hotspot,
     )
     .context("build workload plan")?;
-    let bucket = bucket_name(&run_id);
+    let bucket = if let Some(express_plan) = execution_plan.express() {
+        crate::fault::express_scenarios::express_run_bucket_name(
+            &run_id,
+            &express_plan.params.zone_id,
+        )?
+    } else {
+        bucket_name(&run_id)
+    };
     let events_path = collector
         .case_dir(scenario.case_name)
         .join("run-events.jsonl");

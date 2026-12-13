@@ -5602,6 +5602,7 @@ pub fn verify_express_single_page_rename_view(
     is_truncated: bool,
     source_key: &str,
     dest_key: &str,
+    target_existed_before: bool,
     source_recreated: bool,
     rename_committed: bool,
 ) -> Result<()> {
@@ -5617,15 +5618,29 @@ pub fn verify_express_single_page_rename_view(
         set.len() == page_keys.len(),
         "express single LIST page contains duplicate keys"
     );
-    if source_key == dest_key {
-        return Ok(());
-    }
     let has_src = set.contains(source_key);
     let has_dst = set.contains(dest_key);
-    if rename_committed && !source_recreated {
+    if source_key == dest_key {
+        ensure!(
+            has_src,
+            "self-rename key {source_key:?} disappeared from complete LIST page"
+        );
+        return Ok(());
+    }
+    if !rename_committed {
+        ensure!(
+            has_src && (has_dst == target_existed_before),
+            "uncommitted atomic rename must preserve source ({source_key:?}) and prior dest state (expected dst={target_existed_before}), saw src={has_src} dst={has_dst}"
+        );
+    } else if !source_recreated {
         ensure!(
             !has_src && has_dst,
             "committed atomic rename without source recreation must expose only dest ({dest_key:?}), saw src={has_src} dst={has_dst}"
+        );
+    } else {
+        ensure!(
+            has_src && has_dst,
+            "committed atomic rename with source recreation must expose both src ({source_key:?}) and dest ({dest_key:?}), saw src={has_src} dst={has_dst}"
         );
     }
     Ok(())
@@ -5665,9 +5680,8 @@ pub fn verify_express_append_offset_history(
             }
         } else if step.offset != cur_len && !step.payload.is_empty() {
             ensure!(
-                step.error_code.as_deref() == Some("InvalidWriteOffset")
-                    || step.error_code.is_none(),
-                "stale-offset non-empty append step {idx} returned unexpected error code {:?}",
+                step.error_code.as_deref() == Some("InvalidWriteOffset"),
+                "stale-offset non-empty append step {idx} must return InvalidWriteOffset, got {:?}",
                 step.error_code
             );
         }
@@ -5694,9 +5708,66 @@ mod express_checker_tests {
                 "src",
                 "dst",
                 false,
+                false,
                 true,
             )
             .is_ok()
+        );
+        // Uncommitted rename into absent target must keep only src.
+        assert!(
+            verify_express_single_page_rename_view(
+                &["src".to_string()],
+                false,
+                "src",
+                "dst",
+                false,
+                false,
+                false,
+            )
+            .is_ok()
+        );
+        // Negative: uncommitted rename exposing both src and dst (illegal copy+delete visibility)
+        assert!(
+            verify_express_single_page_rename_view(
+                &["src".to_string(), "dst".to_string()],
+                false,
+                "src",
+                "dst",
+                false,
+                false,
+                false,
+            )
+            .is_err()
+        );
+        // Negative: uncommitted rename losing source data
+        assert!(
+            verify_express_single_page_rename_view(&[], false, "src", "dst", false, false, false,)
+                .is_err()
+        );
+        // Committed + recreated source must expose BOTH src and dst.
+        assert!(
+            verify_express_single_page_rename_view(
+                &["src".to_string(), "dst".to_string()],
+                false,
+                "src",
+                "dst",
+                false,
+                true,
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_express_single_page_rename_view(
+                &["src".to_string()],
+                false,
+                "src",
+                "dst",
+                false,
+                true,
+                true,
+            )
+            .is_err()
         );
         // Negative: truncated page cannot assert atomic double-key view
         assert!(
@@ -5705,6 +5776,7 @@ mod express_checker_tests {
                 true,
                 "src",
                 "dst",
+                false,
                 false,
                 true,
             )
@@ -5717,6 +5789,7 @@ mod express_checker_tests {
                 false,
                 "src",
                 "dst",
+                false,
                 false,
                 true,
             )
@@ -5750,6 +5823,11 @@ mod express_checker_tests {
             },
         ];
         assert!(verify_express_append_offset_history(&valid, b"aaabbb").is_ok());
+
+        // Negative: missing error code (e.g. transport timeout/500) must NOT pass as InvalidWriteOffset
+        let mut missing_code = valid.clone();
+        missing_code[2].error_code = None;
+        assert!(verify_express_append_offset_history(&missing_code, b"aaabbb").is_err());
 
         // Negative: duplicate delta materialized in final bytes
         assert!(verify_express_append_offset_history(&valid, b"aaabbbbbb").is_err());

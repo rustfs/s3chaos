@@ -521,6 +521,7 @@ impl FaultRunArtifactSpec {
                 "run-metadata.json",
                 "workload-plan.json",
                 "history.jsonl",
+                crate::fault::express_scenarios::EXPRESS_EVIDENCE_ARTIFACT,
                 crate::fault::express_scenarios::EXPRESS_VERDICT_ARTIFACT,
                 crate::fault::express_scenarios::EXPRESS_CLEANUP_ARTIFACT,
             ]

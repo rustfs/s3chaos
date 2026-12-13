@@ -24,12 +24,13 @@
 //! 5. Unconditional cleanup receipt with zero-residual verification.
 
 use anyhow::{Context, Result, bail, ensure};
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    process::Command,
+    process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -174,6 +175,9 @@ impl SshSpotNodeSpec {
         validate_host_token(&self.host)?;
         ensure!(self.ssh_port > 0, "ssh_port must be positive");
         validate_identifier(&self.ssh_user, "sshUser")?;
+        if let Some(identity) = &self.ssh_identity_file {
+            validate_safe_abs_path(identity, "sshIdentityFile")?;
+        }
         validate_identifier(&self.availability_zone, "availabilityZone")?;
         validate_identifier(&self.pool_id, "poolId")?;
         validate_service_name(&self.rustfs_service)?;
@@ -213,6 +217,24 @@ pub fn verify_ownership_tags(
     Ok(())
 }
 
+/// Strips partition suffixes to obtain the underlying parent block device path
+/// (e.g., `/dev/vdb1` -> `/dev/vdb`, `/dev/nvme1n1p2` -> `/dev/nvme1n1`).
+pub fn parent_block_device(device_path: &str) -> &str {
+    if let Some((prefix, suffix)) = device_path.rsplit_once('p')
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && prefix.as_bytes().last().is_some_and(u8::is_ascii_digit)
+    {
+        return prefix;
+    }
+    let trimmed = device_path.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed.len() > "/dev/".len() && trimmed.len() < device_path.len() {
+        trimmed
+    } else {
+        device_path
+    }
+}
+
 /// Strictly validates that a target block device and mount path are whitelisted
 /// ephemeral test disks and NEVER a root OS disk or system mount point.
 pub fn validate_spot_ephemeral_device(
@@ -227,11 +249,14 @@ pub fn validate_spot_ephemeral_device(
         device_path.starts_with("/dev/"),
         "ssh_spot device guard refused non-device path {device_path:?}"
     );
+    let dev_parent = parent_block_device(device_path);
+    let root_parent = parent_block_device(root_block_device);
     ensure!(
         device_path != root_block_device
+            && dev_parent != root_parent
             && !device_path.starts_with(&format!("{root_block_device}p"))
             && !root_block_device.starts_with(device_path),
-        "ssh_spot device guard refused root OS backing device {device_path:?} (root={root_block_device:?})"
+        "ssh_spot device guard refused root OS backing device {device_path:?} (parent={dev_parent:?}, root={root_block_device:?}, root_parent={root_parent:?})"
     );
     for forbidden in ROOT_OS_DEVICE_PREFIXES {
         ensure!(
@@ -562,31 +587,42 @@ impl SpotFaultLease {
         now_ms >= self.expires_at_ms
     }
 
+    pub fn watchdog_pid_file(&self) -> String {
+        format!("/run/s3chaos-spot/{}.watchdog.pid", self.lease_id)
+    }
+
     /// Renders a detached POSIX shell watchdog script that sleeps for
     /// `lease_seconds` and unconditionally runs `rollback_cmd` if the lease
-    /// file is still present (e.g., if the controller disconnected).
+    /// file is still present (e.g., if the controller disconnected), while
+    /// storing its PID so `render_watchdog_disarm_command` can kill and reap it.
     pub fn render_watchdog_arm_command(&self, rollback_cmd: &str) -> String {
         let escaped_rollback = shell_single_quote(rollback_cmd);
         let escaped_lease = shell_single_quote(&self.lease_file);
+        let escaped_pid = shell_single_quote(&self.watchdog_pid_file());
         format!(
             "mkdir -p /run/s3chaos-spot && printf '%s\\n' {} > {} && \
-             nohup sh -c 'sleep {}; if [ -f {} ]; then sh -c {}; rm -f {}; fi' \
-             >/dev/null 2>&1 </dev/null & echo $!",
+             (nohup sh -c 'sleep {}; if [ -f {} ]; then sh -c {}; rm -f {} {}; fi' \
+             >/dev/null 2>&1 </dev/null & wpid=$!; printf '%s\\n' \"$wpid\" > {}; echo \"$wpid\")",
             shell_single_quote(&self.lease_id),
             escaped_lease,
             self.lease_seconds,
             escaped_lease,
             escaped_rollback,
-            escaped_lease
+            escaped_lease,
+            escaped_pid,
+            escaped_pid
         )
     }
 
     pub fn render_watchdog_disarm_command(&self, rollback_cmd: &str) -> String {
+        let escaped_lease = shell_single_quote(&self.lease_file);
+        let escaped_pid = shell_single_quote(&self.watchdog_pid_file());
         format!(
-            "rm -f {} && ({}) && test ! -f {}",
-            shell_single_quote(&self.lease_file),
-            rollback_cmd,
-            shell_single_quote(&self.lease_file)
+            "if [ -f {escaped_pid} ]; then wpid=$(cat {escaped_pid} 2>/dev/null || true); \
+             if [ -n \"$wpid\" ] && [ \"$wpid\" -gt 1 ] 2>/dev/null; then \
+             kill -TERM \"$wpid\" 2>/dev/null || true; sleep 0.1; kill -KILL \"$wpid\" 2>/dev/null || true; \
+             fi; fi; rm -f {escaped_lease} {escaped_pid} && ({rollback_cmd}) && \
+             test ! -f {escaped_lease} && test ! -f {escaped_pid}"
         )
     }
 }
@@ -703,10 +739,12 @@ pub struct SshExecOutput {
     pub stderr: String,
 }
 
-/// Pluggable SSH command transport so `SshSpotController` can execute over real
-/// OpenSSH against Aliyun Spot clusters or run deterministic mock tests.
+/// Pluggable async SSH command transport so `SshSpotController` can execute over
+/// real OpenSSH against Aliyun Spot clusters without blocking Tokio workers or
+/// run deterministic mock tests.
+#[async_trait]
 pub trait SshTransport: Send + Sync {
-    fn exec(
+    async fn exec(
         &self,
         node: &SshSpotNodeSpec,
         remote_cmd: &str,
@@ -717,16 +755,19 @@ pub trait SshTransport: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemSshTransport;
 
+#[async_trait]
 impl SshTransport for SystemSshTransport {
-    fn exec(
+    async fn exec(
         &self,
         node: &SshSpotNodeSpec,
         remote_cmd: &str,
         timeout: Duration,
     ) -> Result<SshExecOutput> {
         let connect_secs = timeout.as_secs().clamp(3, 30);
-        let mut command = Command::new("ssh");
+        let mut command = tokio::process::Command::new("ssh");
         command
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
             .arg("-o")
             .arg("BatchMode=yes")
             .arg("-o")
@@ -743,10 +784,18 @@ impl SshTransport for SystemSshTransport {
             command.arg("-i").arg(identity);
         }
         command
+            .arg("--")
             .arg(format!("{}@{}", node.ssh_user, node.host))
             .arg(remote_cmd);
-        let output = command
-            .output()
+        let output = tokio::time::timeout(timeout, command.output())
+            .await
+            .with_context(|| {
+                format!(
+                    "ssh command timed out after {}s on Spot node {}",
+                    timeout.as_secs(),
+                    node.node_id
+                )
+            })?
             .with_context(|| format!("execute ssh on Spot node {}", node.node_id))?;
         Ok(SshExecOutput {
             exit_code: output.status.code().unwrap_or(-1),
@@ -802,18 +851,50 @@ impl<T: SshTransport> SshSpotController<T> {
         &self.cluster
     }
 
-    /// Preflights every Spot node: verifies ownership tags, root block device,
-    /// ephemeral whitelist mounts, and candidate RustFS binary SHA-256 digest.
-    pub fn preflight(&self) -> Result<SshSpotPreflightProof> {
+    pub async fn exec_node(&self, node_id: &str, remote_cmd: &str) -> Result<SshExecOutput> {
+        let node = self.cluster.node(node_id)?;
+        self.transport.exec(node, remote_cmd, self.timeout).await
+    }
+
+    /// Preflights every Spot node over SSH: verifies remote host ownership tags,
+    /// candidate RustFS binary SHA-256 digest, root block device & parent disk
+    /// (`findmnt` + `lsblk`), and confirms every whitelisted ephemeral mount is
+    /// actively backed by its declared non-root physical device.
+    pub async fn preflight(&self) -> Result<SshSpotPreflightProof> {
         let mut verified_nodes = Vec::new();
         let mut verified_binary_digests = BTreeMap::new();
         for node in &self.cluster.nodes {
             verify_ownership_tags(&node.node_id, &node.tags, &self.cluster.required_tags)?;
+            let mut mount_probes = Vec::new();
+            for dev in &node.allowed_ephemeral_devices {
+                let mq = shell_single_quote(&dev.mount_path);
+                mount_probes.push(format!(
+                    "msrc=$(findmnt -n -o SOURCE --target {mq} 2>/dev/null || true); \
+                     mpk=$(lsblk -no PKNAME \"$msrc\" 2>/dev/null | head -n1 || true); \
+                     printf 'MOUNT_SRC:%s=%s\\nMOUNT_PARENT:%s=%s\\n' {mq} \"$msrc\" {mq} \"$mpk\""
+                ));
+            }
+            let mount_probe_script = if mount_probes.is_empty() {
+                String::new()
+            } else {
+                format!(" && {}", mount_probes.join(" && "))
+            };
             let cmd = format!(
-                "sha256sum {} && findmnt -n -o SOURCE /",
-                shell_single_quote(&node.rustfs_binary_path)
+                "sha256sum {bin} && \
+                 rsrc=$(findmnt -n -o SOURCE --target / 2>/dev/null || true) && \
+                 rpk=$(lsblk -no PKNAME \"$rsrc\" 2>/dev/null | head -n1 || true) && \
+                 printf 'ROOT_SRC=%s\\nROOT_PARENT=%s\\n' \"$rsrc\" \"$rpk\" && \
+                 if [ -f /etc/rustfs-rsi/node-tags ]; then \
+                   while IFS= read -r line; do [ -n \"$line\" ] && printf 'TAG:%s\\n' \"$line\"; done < /etc/rustfs-rsi/node-tags; \
+                 else \
+                   for tk in Project Owner; do \
+                     tv=$(curl -fsS --max-time 2 \"http://100.100.100.200/latest/meta-data/tags/instance/$tk\" 2>/dev/null || true); \
+                     [ -n \"$tv\" ] && printf 'TAG:%s=%s\\n' \"$tk\" \"$tv\"; \
+                   done; \
+                 fi{mount_probe_script}",
+                bin = shell_single_quote(&node.rustfs_binary_path),
             );
-            let output = self.transport.exec(node, &cmd, self.timeout)?;
+            let output = self.transport.exec(node, &cmd, self.timeout).await?;
             ensure!(
                 output.exit_code == 0,
                 "ssh_spot preflight failed on node {}: {}",
@@ -823,15 +904,91 @@ impl<T: SshTransport> SshSpotController<T> {
             let mut lines = output.stdout.lines();
             let digest_line = lines.next().unwrap_or_default();
             verify_binary_digest(&node.node_id, &node.expected_binary_sha256, digest_line)?;
-            if let Some(observed_root) = lines.next().map(str::trim).filter(|s| !s.is_empty()) {
-                for dev in &node.allowed_ephemeral_devices {
-                    validate_spot_ephemeral_device(
-                        &dev.device_path,
-                        &dev.mount_path,
-                        observed_root,
-                        &node.allowed_ephemeral_devices,
-                    )?;
+
+            let mut root_src: Option<String> = None;
+            let mut root_parent: Option<String> = None;
+            let mut remote_tags = BTreeMap::new();
+            let mut mount_sources = BTreeMap::new();
+            let mut mount_parents = BTreeMap::new();
+            for line in lines {
+                let line = line.trim();
+                if let Some(val) = line.strip_prefix("ROOT_SRC=") {
+                    if !val.is_empty() {
+                        root_src = Some(val.to_string());
+                    }
+                } else if let Some(val) = line.strip_prefix("ROOT_PARENT=") {
+                    if !val.is_empty() {
+                        root_parent = Some(normalize_lsblk_pkname(val));
+                    }
+                } else if let Some(rest) = line.strip_prefix("TAG:") {
+                    if let Some((k, v)) = rest.split_once('=') {
+                        remote_tags.insert(k.trim().to_string(), v.trim().to_string());
+                    }
+                } else if let Some(rest) = line.strip_prefix("MOUNT_SRC:") {
+                    if let Some((m, s)) = rest.split_once('=') {
+                        mount_sources.insert(m.to_string(), s.trim().to_string());
+                    }
+                } else if let Some(rest) = line.strip_prefix("MOUNT_PARENT:")
+                    && let Some((m, p)) = rest.split_once('=')
+                    && !p.trim().is_empty()
+                {
+                    mount_parents.insert(m.to_string(), normalize_lsblk_pkname(p.trim()));
                 }
+            }
+
+            verify_ownership_tags(&node.node_id, &remote_tags, &self.cluster.required_tags)
+                .with_context(|| {
+                    format!(
+                        "remote host ownership verification failed on Spot node {} (expected /etc/rustfs-rsi/node-tags or instance metadata tags)",
+                        node.node_id
+                    )
+                })?;
+
+            let observed_root = root_src.with_context(|| {
+                format!(
+                    "ssh_spot preflight on {} could not determine root '/' backing device via findmnt",
+                    node.node_id
+                )
+            })?;
+            let effective_root_parent =
+                root_parent.unwrap_or_else(|| parent_block_device(&observed_root).to_string());
+
+            for dev in &node.allowed_ephemeral_devices {
+                validate_spot_ephemeral_device(
+                    &dev.device_path,
+                    &dev.mount_path,
+                    &observed_root,
+                    &node.allowed_ephemeral_devices,
+                )?;
+                let observed_mount_src = mount_sources
+                    .get(&dev.mount_path)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .with_context(|| {
+                        format!(
+                            "ssh_spot preflight on {}: mount {} is not actively mounted",
+                            node.node_id, dev.mount_path
+                        )
+                    })?;
+                ensure!(
+                    observed_mount_src == dev.device_path,
+                    "ssh_spot preflight on {}: mount {} is backed by {:?}, not whitelisted device {:?}",
+                    node.node_id,
+                    dev.mount_path,
+                    observed_mount_src,
+                    dev.device_path
+                );
+                let effective_dev_parent = mount_parents
+                    .get(&dev.mount_path)
+                    .cloned()
+                    .unwrap_or_else(|| parent_block_device(observed_mount_src).to_string());
+                ensure!(
+                    effective_dev_parent != effective_root_parent
+                        && observed_mount_src != observed_root,
+                    "ssh_spot preflight on {}: mount {} ({observed_mount_src}, parent={effective_dev_parent}) shares physical root disk ({observed_root}, parent={effective_root_parent})",
+                    node.node_id,
+                    dev.mount_path
+                );
             }
             verified_nodes.push(node.node_id.clone());
             verified_binary_digests
@@ -847,7 +1004,7 @@ impl<T: SshTransport> SshSpotController<T> {
     }
 
     /// Arms the remote auto-rollback lease watchdog and activates `action`.
-    pub fn activate(&self, action: &SshSpotFaultAction) -> Result<SshSpotActiveReceipt> {
+    pub async fn activate(&self, action: &SshSpotFaultAction) -> Result<SshSpotActiveReceipt> {
         action.validate(&self.cluster)?;
         let node_id = action
             .primary_node_id()
@@ -862,17 +1019,17 @@ impl<T: SshTransport> SshSpotController<T> {
         )?;
         let (apply_cmd, rollback_cmd) = render_action_commands(node, action, &lease)?;
         let arm_cmd = lease.render_watchdog_arm_command(&rollback_cmd);
-        let arm_out = self.transport.exec(node, &arm_cmd, self.timeout)?;
+        let arm_out = self.transport.exec(node, &arm_cmd, self.timeout).await?;
         ensure!(
             arm_out.exit_code == 0,
             "failed to arm ssh_spot auto-rollback watchdog on {}: {}",
             node.node_id,
             arm_out.stderr
         );
-        let apply_out = self.transport.exec(node, &apply_cmd, self.timeout)?;
+        let apply_out = self.transport.exec(node, &apply_cmd, self.timeout).await?;
         if apply_out.exit_code != 0 {
             let disarm = lease.render_watchdog_disarm_command(&rollback_cmd);
-            let _ = self.transport.exec(node, &disarm, self.timeout);
+            let _ = self.transport.exec(node, &disarm, self.timeout).await;
             bail!(
                 "ssh_spot fault activation failed on {}: {}",
                 node.node_id,
@@ -890,42 +1047,118 @@ impl<T: SshTransport> SshSpotController<T> {
         })
     }
 
-    /// Unconditionally rolls back the active fault, disarms the watchdog lease,
-    /// verifies zero residuals on the target node, and returns a signed receipt.
-    pub fn cleanup(&self, active: &SshSpotActiveReceipt) -> Result<SshSpotCleanupReceipt> {
+    /// Unconditionally rolls back the active fault, kills & disarms the watchdog
+    /// lease, verifies zero residuals (lease files, watchdogs, iptables chains,
+    /// bitrot backups, ENOSPC fill files, dmsetup error targets, and exact
+    /// `active` systemd service status), and returns a signed receipt.
+    pub async fn cleanup(&self, active: &SshSpotActiveReceipt) -> Result<SshSpotCleanupReceipt> {
         let started_at_ms = now_ms();
         let node = self.cluster.node(&active.lease.node_id)?;
         let disarm_cmd = active
             .lease
             .render_watchdog_disarm_command(&active.rollback_command);
-        let disarm_out = self.transport.exec(node, &disarm_cmd, self.timeout)?;
-        let verify_cmd = format!(
-            "test ! -f {} && (iptables -L {} >/dev/null 2>&1 && echo CHAIN_LEFT || echo CHAIN_CLEAN) && \
-             systemctl is-active {}",
-            shell_single_quote(&active.lease.lease_file),
-            active.lease.iptables_chain,
-            shell_single_quote(&node.rustfs_service)
-        );
-        let verify_out = self.transport.exec(node, &verify_cmd, self.timeout)?;
-        let chain_clean = verify_out.stdout.contains("CHAIN_CLEAN");
-        let service_healthy = verify_out.stdout.contains("active") || verify_out.exit_code == 0;
-        let residual_artifacts = if disarm_out.exit_code == 0 && chain_clean {
-            Vec::new()
+        let disarm_out = self.transport.exec(node, &disarm_cmd, self.timeout).await?;
+
+        let enospc_checks = if node.allowed_ephemeral_devices.is_empty() {
+            "echo ENOSPC_CLEAN".to_string()
         } else {
-            vec![format!(
-                "cleanup_exit={} stderr={}",
+            let checks = node
+                .allowed_ephemeral_devices
+                .iter()
+                .map(|d| {
+                    let sentinel = format!(
+                        "{}/.s3chaos-spot-enospc-{}.fill",
+                        d.mount_path.trim_end_matches('/'),
+                        active.lease.lease_id
+                    );
+                    format!("test ! -e {}", shell_single_quote(&sentinel))
+                })
+                .collect::<Vec<_>>()
+                .join(" && ");
+            format!("(({checks}) && echo ENOSPC_CLEAN || echo ENOSPC_LEFT)")
+        };
+        let bitrot_dir = format!("/run/s3chaos-spot/{}.bitrot", active.lease.lease_id);
+        let dm_backup = format!("/run/s3chaos-spot/{}.dmtable", active.lease.lease_id);
+        let verify_cmd = format!(
+            "(test ! -f {lease} && test ! -f {wpid} && echo LEASE_CLEAN || echo LEASE_LEFT); \
+             (ps -eo args= 2>/dev/null | grep -F {lease_id_q} | grep -v grep >/dev/null 2>&1 && echo WATCHDOG_LEFT || echo WATCHDOG_CLEAN); \
+             (iptables -L {chain} >/dev/null 2>&1 && echo CHAIN_LEFT || echo CHAIN_CLEAN); \
+             (test ! -e {bitrot_dir} && echo BITROT_CLEAN || echo BITROT_LEFT); \
+             {enospc_checks}; \
+             (test ! -f {dm_backup} && !(dmsetup table 2>/dev/null | grep -qE '[[:space:]]error$') && echo DM_CLEAN || echo DM_LEFT); \
+             systemctl is-active {svc}",
+            lease = shell_single_quote(&active.lease.lease_file),
+            wpid = shell_single_quote(&active.lease.watchdog_pid_file()),
+            lease_id_q = shell_single_quote(&active.lease.lease_id),
+            chain = active.lease.iptables_chain,
+            bitrot_dir = shell_single_quote(&bitrot_dir),
+            dm_backup = shell_single_quote(&dm_backup),
+            svc = shell_single_quote(&node.rustfs_service),
+        );
+        let verify_out = self.transport.exec(node, &verify_cmd, self.timeout).await?;
+
+        let has_line = |token: &str| verify_out.stdout.lines().any(|l| l.trim() == token);
+        let lease_clean = has_line("LEASE_CLEAN");
+        let watchdog_clean = has_line("WATCHDOG_CLEAN");
+        let chain_clean = has_line("CHAIN_CLEAN");
+        let bitrot_clean = has_line("BITROT_CLEAN");
+        let enospc_clean = has_line("ENOSPC_CLEAN");
+        let dm_clean = has_line("DM_CLEAN");
+        // Strictly match exact line "active" AND exit code 0 ("inactive" must never match!).
+        let service_healthy = verify_out.exit_code == 0 && has_line("active");
+
+        let mut residual_artifacts = Vec::new();
+        if disarm_out.exit_code != 0 {
+            residual_artifacts.push(format!(
+                "disarm_exit={} stderr={}",
                 disarm_out.exit_code,
                 disarm_out.stderr.trim()
-            )]
-        };
+            ));
+        }
+        if !lease_clean {
+            residual_artifacts.push(format!("residual lease file {}", active.lease.lease_file));
+        }
+        if !watchdog_clean {
+            residual_artifacts.push(format!(
+                "watchdog process still running for {}",
+                active.lease.lease_id
+            ));
+        }
+        if !chain_clean {
+            residual_artifacts.push(format!(
+                "residual iptables chain {}",
+                active.lease.iptables_chain
+            ));
+        }
+        if !bitrot_clean {
+            residual_artifacts.push(format!("residual bitrot backup dir {bitrot_dir}"));
+        }
+        if !enospc_clean {
+            residual_artifacts.push(format!(
+                "residual ENOSPC fill file for {}",
+                active.lease.lease_id
+            ));
+        }
+        if !dm_clean {
+            residual_artifacts.push(format!(
+                "residual dmsetup error target or backup file {dm_backup}"
+            ));
+        }
+        if !service_healthy {
+            residual_artifacts.push(format!(
+                "service {} not active (exit={})",
+                node.rustfs_service, verify_out.exit_code
+            ));
+        }
+
         let status = SshSpotNodeCleanupStatus {
             node_id: node.node_id.clone(),
             iptables_clean: chain_clean,
-            watchdog_disarmed: disarm_out.exit_code == 0,
-            bitrot_restored_or_healed: disarm_out.exit_code == 0,
-            enospc_sentinel_removed: disarm_out.exit_code == 0,
-            dm_table_restored: disarm_out.exit_code == 0,
-            proxy_stopped: disarm_out.exit_code == 0,
+            watchdog_disarmed: disarm_out.exit_code == 0 && lease_clean && watchdog_clean,
+            bitrot_restored_or_healed: disarm_out.exit_code == 0 && bitrot_clean,
+            enospc_sentinel_removed: disarm_out.exit_code == 0 && enospc_clean,
+            dm_table_restored: disarm_out.exit_code == 0 && dm_clean,
+            proxy_stopped: disarm_out.exit_code == 0 && chain_clean,
             service_healthy,
             residual_artifacts,
         };
@@ -938,6 +1171,15 @@ impl<T: SshTransport> SshSpotController<T> {
         )?;
         receipt.validate()?;
         Ok(receipt)
+    }
+}
+
+fn normalize_lsblk_pkname(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("/dev/") {
+        trimmed.to_string()
+    } else {
+        format!("/dev/{trimmed}")
     }
 }
 
@@ -971,9 +1213,13 @@ pub fn render_action_commands(
             ..
         } => {
             let chain = &lease.iptables_chain;
+            // Match ONLY established HTTP response packets carrying "HTTP/1.1 "
+            // so the TCP handshake and PUT body commit complete before dropping
+            // the post-commit response back to the client.
             let apply = format!(
                 "iptables -N {chain} && \
-                 iptables -A {chain} -p tcp --sport {upstream_port} -j DROP && \
+                 iptables -A {chain} -p tcp --sport {upstream_port} -m conntrack --ctstate ESTABLISHED \
+                 -m string --algo bm --string 'HTTP/1.1 ' -j DROP && \
                  iptables -I OUTPUT 1 -j {chain} && echo drop_proxy_listen={listen_port}"
             );
             let rollback = format!(
@@ -1119,18 +1365,17 @@ pub fn render_action_commands(
             let rollback = format!("rm -f {sentinel_q}");
             Ok((apply, rollback))
         }
-        SshSpotFaultAction::DiskEioInject {
-            device_path,
-            dm_name,
-            ..
-        } => {
+        SshSpotFaultAction::DiskEioInject { dm_name, .. } => {
             let dm_q = shell_single_quote(dm_name);
-            let dev_q = shell_single_quote(device_path);
             let backup = format!("/run/s3chaos-spot/{}.dmtable", lease.lease_id);
             let backup_q = shell_single_quote(&backup);
+            // Persist the exact live dmsetup table before reloading with an error
+            // target so rollback restores non-zero offsets and multi-segment maps.
             let apply = format!(
-                "sectors=$(blockdev --getsz {dev_q}) && \
-                 printf '0 %s linear %s 0\\n' \"$sectors\" {dev_q} > {backup_q} && \
+                "mkdir -p /run/s3chaos-spot && \
+                 dmsetup table {dm_q} > {backup_q} && test -s {backup_q} && \
+                 sectors=$(awk '{{sum += $2}} END {{print sum}}' {backup_q}) && \
+                 test \"$sectors\" -gt 0 && \
                  printf '0 %s error\\n' \"$sectors\" | dmsetup reload {dm_q} && \
                  dmsetup resume {dm_q}"
             );
@@ -1170,15 +1415,15 @@ pub struct SshSpotFaultHandle<T: SshTransport = SystemSshTransport> {
 }
 
 impl<T: SshTransport> SshSpotFaultHandle<T> {
-    pub fn arm(
+    pub async fn arm(
         cluster: SshSpotClusterConfig,
         transport: T,
         action: &SshSpotFaultAction,
         timeout: Duration,
     ) -> Result<Self> {
         let controller = SshSpotController::new(cluster, transport, timeout)?;
-        let _preflight = controller.preflight()?;
-        let active = controller.activate(action)?;
+        let _preflight = controller.preflight().await?;
+        let active = controller.activate(action).await?;
         Ok(Self {
             controller,
             active,
@@ -1188,6 +1433,18 @@ impl<T: SshTransport> SshSpotFaultHandle<T> {
 
     pub fn active_receipt(&self) -> &SshSpotActiveReceipt {
         &self.active
+    }
+}
+
+fn block_on_ssh_future<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(fut))
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build runtime for ssh_spot cleanup")?
+            .block_on(fut)
     }
 }
 
@@ -1214,8 +1471,11 @@ impl<T: SshTransport + 'static> FaultLifecyclePort for SshSpotFaultHandle<T> {
         if self.cleaned {
             return Ok(());
         }
-        let receipt = self.controller.cleanup(&self.active)?;
-        receipt.validate()?;
+        block_on_ssh_future(async {
+            let receipt = self.controller.cleanup(&self.active).await?;
+            receipt.validate()?;
+            Ok(())
+        })?;
         self.cleaned = true;
         Ok(())
     }
@@ -1242,10 +1502,11 @@ fn validate_identifier(value: &str, field: &str) -> Result<()> {
     ensure!(
         !value.is_empty()
             && value.len() <= 128
+            && !value.starts_with('-')
             && value
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
-        "ssh_spot {field} {value:?} contains invalid characters"
+        "ssh_spot {field} {value:?} contains invalid characters or starts with '-'"
     );
     Ok(())
 }
@@ -1254,6 +1515,7 @@ fn validate_service_name(value: &str) -> Result<()> {
     ensure!(
         !value.is_empty()
             && value.len() <= 128
+            && !value.starts_with('-')
             && value
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@')),
@@ -1266,6 +1528,7 @@ fn validate_host_token(value: &str) -> Result<()> {
     ensure!(
         !value.is_empty()
             && value.len() <= 255
+            && !value.starts_with('-')
             && value
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':')),
@@ -1319,6 +1582,13 @@ mod tests {
     struct MockSshTransport {
         commands: Arc<Mutex<Vec<(String, String)>>>,
         binary_sha: String,
+        remote_tags: Vec<String>,
+        root_src: String,
+        root_parent: String,
+        mount_src: String,
+        mount_parent: String,
+        cleanup_verify_exit: i32,
+        cleanup_verify_stdout: String,
     }
 
     impl MockSshTransport {
@@ -1326,12 +1596,25 @@ mod tests {
             Self {
                 commands: Arc::new(Mutex::new(Vec::new())),
                 binary_sha: binary_sha.to_string(),
+                remote_tags: vec![
+                    "TAG:Project=rustfs-rsi".to_string(),
+                    "TAG:Owner=rustfs-rsi-harness".to_string(),
+                ],
+                root_src: "/dev/vda1".to_string(),
+                root_parent: "vda".to_string(),
+                mount_src: "/dev/vdb".to_string(),
+                mount_parent: "vdb".to_string(),
+                cleanup_verify_exit: 0,
+                cleanup_verify_stdout:
+                    "LEASE_CLEAN\nWATCHDOG_CLEAN\nCHAIN_CLEAN\nBITROT_CLEAN\nENOSPC_CLEAN\nDM_CLEAN\nactive\n"
+                        .to_string(),
             }
         }
     }
 
+    #[async_trait]
     impl SshTransport for MockSshTransport {
-        fn exec(
+        async fn exec(
             &self,
             node: &SshSpotNodeSpec,
             remote_cmd: &str,
@@ -1342,18 +1625,29 @@ mod tests {
                 .unwrap()
                 .push((node.node_id.clone(), remote_cmd.to_string()));
             if remote_cmd.starts_with("sha256sum ") {
+                let mut out = format!(
+                    "{}  {}\nROOT_SRC={}\nROOT_PARENT={}\n",
+                    self.binary_sha, node.rustfs_binary_path, self.root_src, self.root_parent
+                );
+                for tag in &self.remote_tags {
+                    out.push_str(tag);
+                    out.push('\n');
+                }
+                for dev in &node.allowed_ephemeral_devices {
+                    out.push_str(&format!(
+                        "MOUNT_SRC:{}={}\nMOUNT_PARENT:{}={}\n",
+                        dev.mount_path, self.mount_src, dev.mount_path, self.mount_parent
+                    ));
+                }
                 Ok(SshExecOutput {
                     exit_code: 0,
-                    stdout: format!(
-                        "{}  {}\n/dev/vda1\n",
-                        self.binary_sha, node.rustfs_binary_path
-                    ),
+                    stdout: out,
                     stderr: String::new(),
                 })
             } else if remote_cmd.contains("CHAIN_CLEAN") {
                 Ok(SshExecOutput {
-                    exit_code: 0,
-                    stdout: "CHAIN_CLEAN\nactive\n".to_string(),
+                    exit_code: self.cleanup_verify_exit,
+                    stdout: self.cleanup_verify_stdout.clone(),
                     stderr: String::new(),
                 })
             } else {
@@ -1394,15 +1688,27 @@ mod tests {
     }
 
     #[test]
-    fn device_whitelist_blocks_root_disks_system_mounts_and_unwhitelisted_devices() {
-        let whitelist = vec![SshSpotEphemeralDevice {
-            device_path: "/dev/vdb".to_string(),
-            mount_path: "/data/rustfs0".to_string(),
-            drive_uuid: None,
-        }];
+    fn device_whitelist_blocks_root_disks_shared_parents_system_mounts_and_option_flags() {
+        let whitelist = vec![
+            SshSpotEphemeralDevice {
+                device_path: "/dev/vdb".to_string(),
+                mount_path: "/data/rustfs0".to_string(),
+                drive_uuid: None,
+            },
+            SshSpotEphemeralDevice {
+                device_path: "/dev/vdb2".to_string(),
+                mount_path: "/data/rustfs1".to_string(),
+                drive_uuid: None,
+            },
+        ];
         assert!(
             validate_spot_ephemeral_device("/dev/vdb", "/data/rustfs0", "/dev/vda1", &whitelist)
                 .is_ok()
+        );
+        // Shared parent physical disk (/dev/vdb1 root vs /dev/vdb2 target) MUST fail closed!
+        assert!(
+            validate_spot_ephemeral_device("/dev/vdb2", "/data/rustfs1", "/dev/vdb1", &whitelist)
+                .is_err()
         );
         for (dev, mount) in [
             ("/dev/vda", "/data/rustfs0"),
@@ -1421,10 +1727,18 @@ mod tests {
                 "expected refusal for ({dev}, {mount})"
             );
         }
+        // Leading '-' in host/user/node_id or unsafe sshIdentityFile must be rejected.
+        let mut bad_host = sample_cluster(&"a".repeat(64));
+        bad_host.nodes[0].host = "-oProxyCommand=id".to_string();
+        assert!(bad_host.validate().is_err());
+
+        let mut bad_key = sample_cluster(&"a".repeat(64));
+        bad_key.nodes[0].ssh_identity_file = Some("../id_rsa".to_string());
+        assert!(bad_key.validate().is_err());
     }
 
-    #[test]
-    fn ownership_tags_and_binary_digest_fail_closed() {
+    #[tokio::test]
+    async fn ownership_tags_remote_mount_and_binary_digest_fail_closed() {
         let sha = "a".repeat(64);
         let mut cluster = sample_cluster(&sha);
         cluster.nodes[0]
@@ -1432,25 +1746,52 @@ mod tests {
             .insert("Owner".to_string(), "foreign-owner".to_string());
         assert!(cluster.validate().is_err());
 
-        let good_cluster = sample_cluster(&sha);
+        // Binary digest mismatch fails preflight.
         let wrong_digest_transport = MockSshTransport::new(&"f".repeat(64));
-        let ctrl =
-            SshSpotController::new(good_cluster, wrong_digest_transport, Duration::from_secs(5))
-                .unwrap();
+        let ctrl = SshSpotController::new(
+            sample_cluster(&sha),
+            wrong_digest_transport,
+            Duration::from_secs(5),
+        )
+        .unwrap();
         let err = ctrl
             .preflight()
+            .await
             .expect_err("binary digest mismatch must fail preflight");
         assert!(err.to_string().contains("binary digest mismatch"));
+
+        // Missing remote host ownership tag fails preflight.
+        let mut missing_tag_transport = MockSshTransport::new(&sha);
+        missing_tag_transport.remote_tags.clear();
+        let ctrl = SshSpotController::new(
+            sample_cluster(&sha),
+            missing_tag_transport,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(ctrl.preflight().await.is_err());
+
+        // Unmounted directory falling back to root '/' fails preflight.
+        let mut root_mount_transport = MockSshTransport::new(&sha);
+        root_mount_transport.mount_src = "/dev/vda1".to_string();
+        root_mount_transport.mount_parent = "vda".to_string();
+        let ctrl = SshSpotController::new(
+            sample_cluster(&sha),
+            root_mount_transport,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(ctrl.preflight().await.is_err());
     }
 
-    #[test]
-    fn lease_watchdog_arms_auto_rollback_and_produces_verified_cleanup_receipt() {
+    #[tokio::test]
+    async fn lease_watchdog_arms_auto_rollback_and_rejects_inactive_service_or_residuals() {
         let sha = "b".repeat(64);
         let cluster = sample_cluster(&sha);
         let transport = MockSshTransport::new(&sha);
         let log = Arc::clone(&transport.commands);
         let ctrl = SshSpotController::new(cluster, transport, Duration::from_secs(5)).unwrap();
-        let preflight = ctrl.preflight().expect("preflight");
+        let preflight = ctrl.preflight().await.expect("preflight");
         assert_eq!(preflight.verified_nodes, vec!["spot-a1-0"]);
 
         let action = SshSpotFaultAction::ShardBitrot {
@@ -1461,28 +1802,96 @@ mod tests {
             mode: SpotBitrotMode::SingleShard,
             xor_mask: 0x5a,
         };
-        let active = ctrl.activate(&action).expect("activate bitrot");
-        assert!(active.lease.lease_seconds == 120);
+        let active = ctrl.activate(&action).await.expect("activate bitrot");
+        assert_eq!(active.lease.lease_seconds, 120);
         assert!(!active.lease.is_expired(active.lease.acquired_at_ms));
         assert!(active.lease.is_expired(active.lease.expires_at_ms));
 
-        let receipt = ctrl.cleanup(&active).expect("cleanup");
+        let receipt = ctrl.cleanup(&active).await.expect("cleanup");
         assert!(receipt.all_clean);
         receipt.validate().expect("valid cleanup receipt");
 
-        let commands = log.lock().unwrap();
+        {
+            let commands = log.lock().unwrap();
+            assert!(
+                commands
+                    .iter()
+                    .any(|(_, cmd)| cmd.contains("nohup sh -c 'sleep 120;")),
+                "auto-rollback watchdog must be armed before fault injection"
+            );
+            assert!(
+                commands
+                    .iter()
+                    .any(|(_, cmd)| cmd.contains(".watchdog.pid")),
+                "watchdog PID must be tracked and killed on disarm"
+            );
+        }
+
+        // Regression test for P0-4: "inactive" contains substring "active" and MUST fail cleanup!
+        let mut dead_service_transport = MockSshTransport::new(&sha);
+        dead_service_transport.cleanup_verify_exit = 3;
+        dead_service_transport.cleanup_verify_stdout =
+            "LEASE_CLEAN\nWATCHDOG_CLEAN\nCHAIN_CLEAN\nBITROT_CLEAN\nENOSPC_CLEAN\nDM_CLEAN\ninactive\n"
+                .to_string();
+        let ctrl_dead = SshSpotController::new(
+            sample_cluster(&sha),
+            dead_service_transport,
+            Duration::from_secs(5),
+        )
+        .unwrap();
         assert!(
-            commands
-                .iter()
-                .any(|(_, cmd)| cmd.contains("nohup sh -c 'sleep 120;")),
-            "auto-rollback watchdog must be armed before fault injection"
+            ctrl_dead.cleanup(&active).await.is_err(),
+            "dead service reporting 'inactive' must NEVER pass cleanup"
         );
-        assert!(
-            commands
-                .iter()
-                .any(|(_, cmd)| cmd.contains("rm -f '/run/s3chaos-spot/")),
-            "watchdog lease must be disarmed on cleanup"
-        );
+
+        // Residual dmsetup error target or ENOSPC fill file MUST fail cleanup!
+        let mut residual_dm_transport = MockSshTransport::new(&sha);
+        residual_dm_transport.cleanup_verify_stdout =
+            "LEASE_CLEAN\nWATCHDOG_CLEAN\nCHAIN_CLEAN\nBITROT_CLEAN\nENOSPC_CLEAN\nDM_LEFT\nactive\n"
+                .to_string();
+        let ctrl_dm = SshSpotController::new(
+            sample_cluster(&sha),
+            residual_dm_transport,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(ctrl_dm.cleanup(&active).await.is_err());
+    }
+
+    #[test]
+    fn response_drop_proxy_and_dm_eio_preserve_handshake_and_real_dm_table() {
+        let sha = "c".repeat(64);
+        let cluster = sample_cluster(&sha);
+        let node = &cluster.nodes[0];
+        let lease = SpotFaultLease::new("run-1", &node.node_id, 60, 1_000).unwrap();
+
+        let (drop_apply, _) = render_action_commands(
+            node,
+            &SshSpotFaultAction::ResponseDropProxy {
+                target_node: node.node_id.clone(),
+                listen_port: 19000,
+                upstream_port: 9000,
+            },
+            &lease,
+        )
+        .unwrap();
+        assert!(drop_apply.contains("ESTABLISHED"));
+        assert!(drop_apply.contains("HTTP/1.1 "));
+
+        let (dm_apply, dm_rollback) = render_action_commands(
+            node,
+            &SshSpotFaultAction::DiskEioInject {
+                target_node: node.node_id.clone(),
+                device_path: "/dev/vdb".to_string(),
+                mount_path: "/data/rustfs0".to_string(),
+                dm_name: "rustfs-data0".to_string(),
+            },
+            &lease,
+        )
+        .unwrap();
+        assert!(dm_apply.contains("dmsetup table 'rustfs-data0' >"));
+        assert!(!dm_apply.contains("0 %s linear"));
+        assert!(dm_rollback.contains("dmsetup reload 'rustfs-data0' <"));
     }
 
     #[test]

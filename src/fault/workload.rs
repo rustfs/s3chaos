@@ -680,8 +680,11 @@ impl WorkloadPlan {
             .size_distribution
             .iter()
             .try_fold(0u64, |total, class| {
-                if class.size_bytes == 0 {
-                    return Err("workload size class size_bytes must be positive".to_string());
+                if class.size_bytes > WorkloadPayloadDistribution::MAX_SIZE_BYTES {
+                    return Err(format!(
+                        "workload size class size_bytes exceeds {}",
+                        WorkloadPayloadDistribution::MAX_SIZE_BYTES
+                    ));
                 }
                 let class_payload = (class.size_bytes as u64)
                     .checked_mul(class.object_count as u64)
@@ -690,6 +693,12 @@ impl WorkloadPlan {
                     "workload size_distribution total payload overflowed".to_string()
                 })
             })?;
+        if distributed_payload == 0 {
+            return Err(
+                "workload size_distribution must include at least one non-empty object class"
+                    .to_string(),
+            );
+        }
         if distributed_payload != raw.total_payload_bytes {
             return Err(format!(
                 "workload size_distribution payload {} does not match total_payload_bytes {}",
@@ -734,8 +743,8 @@ impl WorkloadPayloadDistribution {
         );
         for class in &self.classes {
             ensure!(
-                (1..=Self::MAX_SIZE_BYTES).contains(&class.size_bytes),
-                "workload.payloadDistribution.sizeBytes must be between 1 and {}",
+                class.size_bytes <= Self::MAX_SIZE_BYTES,
+                "workload.payloadDistribution.sizeBytes must be between 0 and {}",
                 Self::MAX_SIZE_BYTES
             );
             ensure!(
@@ -744,6 +753,10 @@ impl WorkloadPayloadDistribution {
                 Self::MAX_WEIGHT
             );
         }
+        ensure!(
+            self.classes.iter().any(|class| class.size_bytes > 0),
+            "workload.payloadDistribution.sizeBytes must include at least one non-zero class"
+        );
         Ok(())
     }
 

@@ -16,17 +16,20 @@
 //!
 //! Existing `on_disk_bitrot.rs` and `xl2_inspector::inspect_xl_meta` require an
 //! explicit non-null version UUID. S3 Express directory buckets are strictly
-//! unversioned and physically address objects by immutable identity:
-//! `(bucket_instance_id, object_id, content_gen, drive_uuid, shard_proof)`.
+//! unversioned and store each segment directly in ECStore at:
+//! `.rustfs.sys/__rustfs_dir_internal__/<bucket_instance_id>/<object_id>/seg-<segment_id:05>/<attempt_id>/xl.meta`
+//! with non-inline EC shard files alongside each segment's `xl.meta`.
 //!
-//! This inspector fails closed immediately on any unknown layout profile,
-//! unexpected versioned metadata, mismatched drive/deployment identity, or
-//! unsafe relative shard path.
+//! This inspector binds `(bucket_instance_id, object_id, content_gen, drive_uuid, shard_proof)`,
+//! validates `format.json` drive identity and per-segment unversioned XL2 metadata,
+//! accounts for AEAD encryption overhead (`ciphertext_bytes >= logical_length`),
+//! and fails closed immediately on any unknown layout profile, unrelated object path,
+//! explicit non-null version ID, or unsafe shard path.
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use crate::fault::xl2_inspector::{
@@ -34,29 +37,29 @@ use crate::fault::xl2_inspector::{
     inspect_unversioned_xl_meta, validate_format_json_drive,
 };
 
-pub const EXPRESS_INSPECTOR_REVISION: &str = "express-unversioned-v1";
-pub const EXPRESS_MANIFEST_MAGIC: &str = "RUSTFS-EXPRESS-MANIFEST-V1";
-const MAX_EXPRESS_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+pub const EXPRESS_INSPECTOR_REVISION: &str = "express-unversioned-v2";
+pub const EXPRESS_INTERNAL_NAMESPACE_PREFIX: &str = "__rustfs_dir_internal__";
+pub const EXPRESS_INTERNAL_ROOT: &str = ".rustfs.sys/__rustfs_dir_internal__";
+/// Minimum logical object size that guarantees non-inline EC shard storage on disk.
+pub const EXPRESS_NON_INLINE_THRESHOLD_BYTES: u64 = 64 * 1024;
 const MAX_EXPRESS_SEGMENTS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExpressLayoutKind {
-    ExpressSegmentManifestV1,
-    Xl2UnversionedNullV1,
+    RustfsInternalSegmentsXl2V1,
 }
 
 impl ExpressLayoutKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ExpressSegmentManifestV1 => "express-segment-manifest-v1",
-            Self::Xl2UnversionedNullV1 => "xl2-unversioned-null-v1",
+            Self::RustfsInternalSegmentsXl2V1 => "rustfs-internal-segments-xl2-v1",
         }
     }
 }
 
 /// Cryptographic and placement proof binding an unversioned S3 Express object
-/// generation to a specific physical erasure shard on a verified drive.
+/// generation to specific physical erasure shards on a verified drive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExpressShardProof {
@@ -173,45 +176,14 @@ impl ExpressObjectLocator {
     }
 }
 
-/// On-disk segment record inside an Express unversioned manifest envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ExpressOnDiskSegment {
-    pub segment_index: u32,
-    pub attempt_id: String,
-    pub offset_bytes: u64,
-    pub length_bytes: u64,
-    pub relative_shard_path: String,
-    pub shard_sha256: String,
-    pub inline: bool,
-}
-
-/// Read-only on-disk Express manifest parsed before any shard mutation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ExpressOnDiskManifest {
-    pub magic: String,
-    pub layout_profile: String,
-    pub bucket_instance_id: String,
-    pub object_id: String,
-    pub content_gen: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_id: Option<String>,
-    pub pool_uuid: String,
-    pub availability_zone: String,
-    pub set_index: u32,
-    pub erasure_data_shards: u32,
-    pub erasure_parity_shards: u32,
-    pub erasure_index: u32,
-    pub logical_length: u64,
-    pub segments: Vec<ExpressOnDiskSegment>,
-}
-
-/// Input payload read from the physical drive for unversioned inspection.
+/// Per-segment unversioned `xl.meta` payload read from RustFS's internal Express
+/// segment directory on a verified drive.
 #[derive(Debug, Clone, Copy)]
-pub enum ExpressDiskMetadataInput<'a> {
-    ManifestJson(&'a [u8]),
-    Xl2Meta(&'a [u8]),
+pub struct ExpressSegmentXl2Entry<'a> {
+    pub segment_id: u32,
+    pub attempt_id: &'a str,
+    pub relative_xl_meta_path: &'a str,
+    pub xl_meta_bytes: &'a [u8],
 }
 
 /// Verified, fail-closed shard targeting result for an unversioned directory
@@ -229,9 +201,9 @@ pub struct ExpressLocatedShards {
     pub erasure_parity_shards: u32,
     pub erasure_index: u32,
     pub logical_length: u64,
+    pub ciphertext_bytes: u64,
     pub relative_shard_paths: Vec<String>,
-    pub shard_sha256_by_path: std::collections::BTreeMap<String, String>,
-    pub xl2_layout: Option<Xl2ObjectVersionLayout>,
+    pub xl2_layouts_by_segment: BTreeMap<u32, Xl2ObjectVersionLayout>,
 }
 
 impl ExpressLocatedShards {
@@ -243,20 +215,118 @@ impl ExpressLocatedShards {
     }
 }
 
-/// Locates non-inline shard files for an unversioned S3 Express object by
-/// `(bucket_instance_id, object_id, content_gen, drive_uuid, shard_proof)`.
+/// Returns the canonical RustFS internal physical segment directory relative to
+/// the drive mount root:
+/// `.rustfs.sys/__rustfs_dir_internal__/<bucket_instance_id>/<object_id>/seg-<segment_id:05>/<attempt_id>`.
+pub fn expected_segment_dir(
+    bucket_instance_id: &str,
+    object_id: &str,
+    segment_id: u32,
+    attempt_id: &str,
+) -> Result<String> {
+    validate_non_nil_uuid(bucket_instance_id, "bucketInstanceId")?;
+    validate_non_nil_uuid(object_id, "objectId")?;
+    ensure!(
+        segment_id >= 1 && segment_id as usize <= MAX_EXPRESS_SEGMENTS,
+        "express segment_id {segment_id} out of range 1..={MAX_EXPRESS_SEGMENTS}"
+    );
+    validate_non_nil_uuid(attempt_id, "attemptId")?;
+    Ok(format!(
+        "{EXPRESS_INTERNAL_ROOT}/{bucket_instance_id}/{object_id}/seg-{segment_id:05}/{attempt_id}"
+    ))
+}
+
+/// Returns the canonical RustFS internal segment `xl.meta` path relative to the
+/// drive mount root.
+pub fn expected_segment_xl_meta_path(
+    bucket_instance_id: &str,
+    object_id: &str,
+    segment_id: u32,
+    attempt_id: &str,
+) -> Result<String> {
+    let dir = expected_segment_dir(bucket_instance_id, object_id, segment_id, attempt_id)?;
+    Ok(format!("{dir}/xl.meta"))
+}
+
+/// Parses and strictly validates a drive-relative internal Express segment
+/// `xl.meta` path, returning `(bucket_instance_id, object_id, segment_id, attempt_id)`.
+pub fn parse_internal_segment_xl_meta_path(
+    relative_path: &str,
+) -> Result<(String, String, u32, String)> {
+    validate_relative_shard_path(relative_path)?;
+    let parts: Vec<&str> = relative_path.split('/').collect();
+    ensure!(
+        parts.len() == 7
+            && parts[0] == ".rustfs.sys"
+            && parts[1] == EXPRESS_INTERNAL_NAMESPACE_PREFIX
+            && parts[6] == "xl.meta",
+        "path {relative_path:?} does not match RustFS internal Express segment layout \
+         '.rustfs.sys/__rustfs_dir_internal__/<bucket_instance_id>/<object_id>/seg-<id:05>/<attempt_id>/xl.meta'; stopping cleanly"
+    );
+    let bucket_instance_id = parts[2];
+    let object_id = parts[3];
+    let seg_part = parts[4];
+    let attempt_id = parts[5];
+    validate_non_nil_uuid(bucket_instance_id, "bucketInstanceId")?;
+    validate_non_nil_uuid(object_id, "objectId")?;
+    validate_non_nil_uuid(attempt_id, "attemptId")?;
+    let seg_digits = seg_part.strip_prefix("seg-").with_context(|| {
+        format!("segment component {seg_part:?} in {relative_path:?} must start with 'seg-'")
+    })?;
+    ensure!(
+        seg_digits.len() == 5 && seg_digits.bytes().all(|b| b.is_ascii_digit()),
+        "segment component {seg_part:?} must use zero-padded 5-digit formatting (seg-00001)"
+    );
+    let segment_id: u32 = seg_digits
+        .parse()
+        .with_context(|| format!("invalid segment number in {seg_part:?}"))?;
+    ensure!(
+        segment_id >= 1 && segment_id as usize <= MAX_EXPRESS_SEGMENTS,
+        "segment id {segment_id} out of range"
+    );
+    Ok((
+        bucket_instance_id.to_string(),
+        object_id.to_string(),
+        segment_id,
+        attempt_id.to_string(),
+    ))
+}
+
+/// Computes the deterministic canonical SHA-256 digest committing to the exact
+/// set of per-segment `xl.meta` files observed on a drive.
+pub fn compute_segments_manifest_sha256(segments: &[ExpressSegmentXl2Entry<'_>]) -> String {
+    let mut ordered: Vec<&ExpressSegmentXl2Entry<'_>> = segments.iter().collect();
+    ordered.sort_by_key(|entry| (entry.segment_id, entry.relative_xl_meta_path));
+    let mut hasher = Sha256::new();
+    for entry in ordered {
+        hasher.update(entry.segment_id.to_be_bytes());
+        hasher.update(b":");
+        hasher.update(entry.relative_xl_meta_path.as_bytes());
+        hasher.update(b":");
+        hasher.update((entry.xl_meta_bytes.len() as u64).to_be_bytes());
+        hasher.update(entry.xl_meta_bytes);
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Locates non-inline EC shard files for an unversioned S3 Express object by
+/// `(bucket_instance_id, object_id, content_gen, drive_uuid, shard_proof)`
+/// strictly under RustFS's internal segment path layout:
+/// `.rustfs.sys/__rustfs_dir_internal__/<bucket_instance_id>/<object_id>/seg-<segment_id:05>/<attempt_id>/xl.meta`.
 ///
 /// Fails closed immediately if:
 /// - `format.json` does not match `deployment_id` + `drive_uuid`
-/// - the on-disk layout profile/magic is unrecognized
-/// - a non-null version ID is present on disk
-/// - any coordinate (`bucket_instance_id`, `object_id`, `content_gen`, pool,
-///   AZ, set, EC geometry, logical length, or manifest SHA-256) disagrees
-/// - all segments are inline or any relative shard path escapes the volume root
+/// - any segment path deviates from the exact RustFS internal segment path
+/// - any segment belongs to a different `(bucket_instance_id, object_id)`
+/// - segment IDs are missing, duplicate, or out of sequence
+/// - aggregate `manifest_sha256` disagrees with `shard_proof.manifest_sha256`
+/// - any segment `xl.meta` uses an unknown XL2 profile, non-null version ID,
+///   inline-only payload, or mismatched erasure geometry
+/// - total ciphertext shard bytes are less than `logical_length`
 pub fn locate_unversioned_express_shards(
     locator: &ExpressObjectLocator,
     format_json_bytes: &[u8],
-    disk_input: ExpressDiskMetadataInput<'_>,
+    segments: &[ExpressSegmentXl2Entry<'_>],
 ) -> Result<ExpressLocatedShards> {
     locator.validate()?;
     validate_format_json_drive(
@@ -266,174 +336,141 @@ pub fn locate_unversioned_express_shards(
     )
     .context("express on-disk inspector rejected drive identity from format.json")?;
 
-    match disk_input {
-        ExpressDiskMetadataInput::ManifestJson(bytes) => inspect_express_manifest(locator, bytes),
-        ExpressDiskMetadataInput::Xl2Meta(bytes) => inspect_express_xl2_unversioned(locator, bytes),
-    }
-}
-
-fn inspect_express_manifest(
-    locator: &ExpressObjectLocator,
-    bytes: &[u8],
-) -> Result<ExpressLocatedShards> {
     ensure!(
-        !bytes.is_empty() && bytes.len() <= MAX_EXPRESS_MANIFEST_BYTES,
-        "unknown or oversized express manifest ({} bytes); stopping cleanly",
-        bytes.len()
+        !segments.is_empty() && segments.len() == locator.shard_proof.segment_count as usize,
+        "expected {} Express segment xl.meta files on drive {}, found {}; stopping cleanly",
+        locator.shard_proof.segment_count,
+        locator.drive_uuid,
+        segments.len()
     );
-    let observed_sha = hex::encode(Sha256::digest(bytes));
+
+    let observed_manifest_sha = compute_segments_manifest_sha256(segments);
     ensure!(
-        observed_sha == locator.shard_proof.manifest_sha256,
-        "express manifest SHA-256 mismatch: expected {}, observed {}",
+        observed_manifest_sha == locator.shard_proof.manifest_sha256,
+        "express segment manifest SHA-256 mismatch: expected {}, observed {}",
         locator.shard_proof.manifest_sha256,
-        observed_sha
-    );
-    let manifest: ExpressOnDiskManifest = serde_json::from_slice(bytes)
-        .context("unknown express on-disk manifest layout; stopping cleanly")?;
-    ensure!(
-        manifest.magic == EXPRESS_MANIFEST_MAGIC
-            && manifest.layout_profile == EXPRESS_INSPECTOR_REVISION,
-        "unknown express layout profile magic={:?} profile={:?}; stopping cleanly",
-        manifest.magic,
-        manifest.layout_profile
-    );
-    if let Some(version_id) = &manifest.version_id {
-        let nil = Uuid::nil().to_string();
-        ensure!(
-            version_id.is_empty() || version_id == "null" || version_id == &nil,
-            "unversioned express inspector refused versioned object with version_id={version_id:?}"
-        );
-    }
-    ensure!(
-        manifest.bucket_instance_id == locator.bucket_instance_id
-            && manifest.object_id == locator.object_id
-            && manifest.content_gen == locator.content_gen
-            && manifest.pool_uuid == locator.shard_proof.pool_uuid
-            && manifest.availability_zone == locator.shard_proof.availability_zone
-            && manifest.set_index == locator.shard_proof.set_index
-            && manifest.erasure_data_shards == locator.shard_proof.erasure_data_shards
-            && manifest.erasure_parity_shards == locator.shard_proof.erasure_parity_shards
-            && manifest.erasure_index == locator.shard_proof.erasure_index
-            && manifest.logical_length == locator.shard_proof.logical_length
-            && manifest.segments.len() == locator.shard_proof.segment_count as usize,
-        "express on-disk manifest coordinates disagree with verified shard proof"
-    );
-    ensure!(
-        !manifest.segments.is_empty() && manifest.segments.len() <= MAX_EXPRESS_SEGMENTS,
-        "express manifest has no bounded segment list"
+        observed_manifest_sha
     );
 
-    let mut expected_offset = 0u64;
+    let mut ordered: Vec<&ExpressSegmentXl2Entry<'_>> = segments.iter().collect();
+    ordered.sort_by_key(|entry| entry.segment_id);
+
     let mut seen_segments = BTreeSet::new();
     let mut relative_shard_paths = Vec::new();
-    let mut shard_sha256_by_path = std::collections::BTreeMap::new();
-    for segment in &manifest.segments {
+    let mut xl2_layouts_by_segment = BTreeMap::new();
+    let mut total_ciphertext_bytes = 0u64;
+
+    for (expected_idx, entry) in ordered.into_iter().enumerate() {
+        let expected_segment_id = (expected_idx + 1) as u32;
         ensure!(
-            segment.segment_index > 0 && seen_segments.insert(segment.segment_index),
-            "express manifest contains zero or duplicate segment index {}",
-            segment.segment_index
+            entry.segment_id == expected_segment_id && seen_segments.insert(entry.segment_id),
+            "express segments must be contiguous 1..={}; found unexpected segment_id {}",
+            locator.shard_proof.segment_count,
+            entry.segment_id
+        );
+        let (parsed_bucket_instance, parsed_object_id, parsed_seg_id, parsed_attempt) =
+            parse_internal_segment_xl_meta_path(entry.relative_xl_meta_path)?;
+        ensure!(
+            parsed_bucket_instance == locator.bucket_instance_id
+                && parsed_object_id == locator.object_id
+                && parsed_seg_id == entry.segment_id
+                && parsed_attempt == entry.attempt_id,
+            "segment path {:?} disagrees with verified Express coordinates ({}/{}/seg-{:05}/{}); stopping cleanly",
+            entry.relative_xl_meta_path,
+            locator.bucket_instance_id,
+            locator.object_id,
+            entry.segment_id,
+            entry.attempt_id
+        );
+        let expected_meta_path = expected_segment_xl_meta_path(
+            &locator.bucket_instance_id,
+            &locator.object_id,
+            entry.segment_id,
+            entry.attempt_id,
+        )?;
+        ensure!(
+            entry.relative_xl_meta_path == expected_meta_path,
+            "segment path {:?} did not match exact canonical path {:?}; stopping cleanly",
+            entry.relative_xl_meta_path,
+            expected_meta_path
+        );
+
+        let xl2 = inspect_unversioned_xl_meta(entry.xl_meta_bytes).with_context(|| {
+            format!(
+                "unknown or unsupported unversioned XL2 layout in {}; stopping cleanly",
+                entry.relative_xl_meta_path
+            )
+        })?;
+        ensure!(
+            xl2.profile == Xl2FormatProfile::LATEST_RUSTFS
+                && xl2.inspector_revision == OFFLINE_XL2_INSPECTOR_REVISION,
+            "unknown XL2 layout profile in {}; stopping cleanly",
+            entry.relative_xl_meta_path
         );
         ensure!(
-            !segment.attempt_id.trim().is_empty(),
-            "express segment {} lacks attempt_id",
-            segment.segment_index
+            xl2.erasure_data_shards == locator.shard_proof.erasure_data_shards
+                && xl2.erasure_parity_shards == locator.shard_proof.erasure_parity_shards
+                && xl2.erasure_index == locator.shard_proof.erasure_index,
+            "segment {} XL2 erasure geometry ({}/{} idx {}) disagrees with shard proof ({}/{} idx {})",
+            entry.segment_id,
+            xl2.erasure_data_shards,
+            xl2.erasure_parity_shards,
+            xl2.erasure_index,
+            locator.shard_proof.erasure_data_shards,
+            locator.shard_proof.erasure_parity_shards,
+            locator.shard_proof.erasure_index
         );
+        let seg_dir = expected_segment_dir(
+            &locator.bucket_instance_id,
+            &locator.object_id,
+            entry.segment_id,
+            entry.attempt_id,
+        )?;
+        let seg_ciphertext_bytes: u64 = xl2.part_sizes.iter().copied().sum();
         ensure!(
-            segment.offset_bytes == expected_offset && segment.length_bytes > 0,
-            "express segment {} is non-contiguous: expected offset {expected_offset}, got {} (len {})",
-            segment.segment_index,
-            segment.offset_bytes,
-            segment.length_bytes
+            seg_ciphertext_bytes > 0 && !xl2.relative_part_paths.is_empty(),
+            "segment {} has no non-inline EC shard bytes on disk",
+            entry.segment_id
         );
-        expected_offset = expected_offset
-            .checked_add(segment.length_bytes)
-            .context("express segment offset overflow")?;
-        if !segment.inline {
-            validate_relative_shard_path(&segment.relative_shard_path)?;
-            validate_sha256_hex(&segment.shard_sha256, "segment.shardSha256")?;
-            relative_shard_paths.push(segment.relative_shard_path.clone());
-            shard_sha256_by_path.insert(
-                segment.relative_shard_path.clone(),
-                segment.shard_sha256.clone(),
-            );
+        total_ciphertext_bytes = total_ciphertext_bytes
+            .checked_add(seg_ciphertext_bytes)
+            .context("express ciphertext byte sum overflow")?;
+
+        for part_rel in &xl2.relative_part_paths {
+            validate_relative_shard_path(part_rel)?;
+            let full_rel = format!("{seg_dir}/{part_rel}");
+            validate_relative_shard_path(&full_rel)?;
+            relative_shard_paths.push(full_rel);
         }
+        xl2_layouts_by_segment.insert(entry.segment_id, xl2);
     }
+
+    // Encrypted ECStore segments include AEAD nonce/tag framing so on-disk
+    // ciphertext length is >= plaintext logical_length, never smaller.
     ensure!(
-        expected_offset == manifest.logical_length,
-        "express manifest segment sum ({expected_offset}) disagrees with logical_length ({})",
-        manifest.logical_length
+        total_ciphertext_bytes >= locator.shard_proof.logical_length,
+        "express segment ciphertext sum ({total_ciphertext_bytes}) is smaller than logical_length ({}); refusing suspect layout",
+        locator.shard_proof.logical_length
     );
     ensure!(
         !relative_shard_paths.is_empty(),
-        "express object has only inline segments and no non-inline shard path to mutate"
+        "express object has no non-inline shard paths to target"
     );
 
     Ok(ExpressLocatedShards {
         inspector_revision: EXPRESS_INSPECTOR_REVISION.to_string(),
-        layout_kind: ExpressLayoutKind::ExpressSegmentManifestV1,
+        layout_kind: ExpressLayoutKind::RustfsInternalSegmentsXl2V1,
         bucket_instance_id: locator.bucket_instance_id.clone(),
         object_id: locator.object_id.clone(),
         content_gen: locator.content_gen,
         drive_uuid: locator.drive_uuid.clone(),
-        erasure_data_shards: manifest.erasure_data_shards,
-        erasure_parity_shards: manifest.erasure_parity_shards,
-        erasure_index: manifest.erasure_index,
-        logical_length: manifest.logical_length,
+        erasure_data_shards: locator.shard_proof.erasure_data_shards,
+        erasure_parity_shards: locator.shard_proof.erasure_parity_shards,
+        erasure_index: locator.shard_proof.erasure_index,
+        logical_length: locator.shard_proof.logical_length,
+        ciphertext_bytes: total_ciphertext_bytes,
         relative_shard_paths,
-        shard_sha256_by_path,
-        xl2_layout: None,
-    })
-}
-
-fn inspect_express_xl2_unversioned(
-    locator: &ExpressObjectLocator,
-    bytes: &[u8],
-) -> Result<ExpressLocatedShards> {
-    let observed_sha = hex::encode(Sha256::digest(bytes));
-    ensure!(
-        observed_sha == locator.shard_proof.manifest_sha256,
-        "unversioned xl.meta SHA-256 mismatch: expected {}, observed {}",
-        locator.shard_proof.manifest_sha256,
-        observed_sha
-    );
-    let xl2 = inspect_unversioned_xl_meta(bytes)
-        .context("unknown or unsupported unversioned XL2 layout; stopping cleanly")?;
-    ensure!(
-        xl2.profile == Xl2FormatProfile::LATEST_RUSTFS
-            && xl2.inspector_revision == OFFLINE_XL2_INSPECTOR_REVISION,
-        "unknown XL2 layout profile; stopping cleanly"
-    );
-    ensure!(
-        xl2.erasure_data_shards == locator.shard_proof.erasure_data_shards
-            && xl2.erasure_parity_shards == locator.shard_proof.erasure_parity_shards
-            && xl2.erasure_index == locator.shard_proof.erasure_index
-            && xl2.part_numbers.len() == locator.shard_proof.segment_count as usize,
-        "unversioned XL2 erasure geometry or part count disagrees with shard proof"
-    );
-    let sum_sizes: u64 = xl2.part_sizes.iter().copied().sum();
-    ensure!(
-        sum_sizes == locator.shard_proof.logical_length,
-        "unversioned XL2 part sizes ({sum_sizes}) disagree with logical_length ({})",
-        locator.shard_proof.logical_length
-    );
-    for path in &xl2.relative_part_paths {
-        validate_relative_shard_path(path)?;
-    }
-
-    Ok(ExpressLocatedShards {
-        inspector_revision: EXPRESS_INSPECTOR_REVISION.to_string(),
-        layout_kind: ExpressLayoutKind::Xl2UnversionedNullV1,
-        bucket_instance_id: locator.bucket_instance_id.clone(),
-        object_id: locator.object_id.clone(),
-        content_gen: locator.content_gen,
-        drive_uuid: locator.drive_uuid.clone(),
-        erasure_data_shards: xl2.erasure_data_shards,
-        erasure_parity_shards: xl2.erasure_parity_shards,
-        erasure_index: xl2.erasure_index,
-        logical_length: sum_sizes,
-        relative_shard_paths: xl2.relative_part_paths.clone(),
-        shard_sha256_by_path: std::collections::BTreeMap::new(),
-        xl2_layout: Some(xl2),
+        xl2_layouts_by_segment,
     })
 }
 
@@ -515,6 +552,8 @@ mod tests {
     const OBJECT_ID: &str = "22222222-2222-2222-2222-222222222222";
     const POOL_UUID: &str = "33333333-3333-3333-3333-333333333333";
     const DRIVE_UUID: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    const ATTEMPT_1: &str = "44444444-4444-4444-4444-444444444444";
+    const ATTEMPT_2: &str = "55555555-5555-5555-5555-555555555555";
 
     fn sample_format_json() -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
@@ -531,103 +570,41 @@ mod tests {
         .unwrap()
     }
 
-    fn sample_manifest_and_locator() -> (Vec<u8>, ExpressObjectLocator) {
-        let manifest = ExpressOnDiskManifest {
-            magic: EXPRESS_MANIFEST_MAGIC.to_string(),
-            layout_profile: EXPRESS_INSPECTOR_REVISION.to_string(),
-            bucket_instance_id: BUCKET_INSTANCE_ID.to_string(),
-            object_id: OBJECT_ID.to_string(),
-            content_gen: 3,
-            version_id: Some("null".to_string()),
-            pool_uuid: POOL_UUID.to_string(),
-            availability_zone: "use1-az4".to_string(),
-            set_index: 0,
-            erasure_data_shards: 4,
-            erasure_parity_shards: 2,
-            erasure_index: 1,
-            logical_length: 12_288,
-            segments: vec![
-                ExpressOnDiskSegment {
-                    segment_index: 1,
-                    attempt_id: "att-1".to_string(),
-                    offset_bytes: 0,
-                    length_bytes: 4_096,
-                    relative_shard_path: format!(
-                        ".express/{BUCKET_INSTANCE_ID}/{OBJECT_ID}/gen3/seg1/part.1"
-                    ),
-                    shard_sha256: "a".repeat(64),
-                    inline: false,
-                },
-                ExpressOnDiskSegment {
-                    segment_index: 2,
-                    attempt_id: "att-2".to_string(),
-                    offset_bytes: 4_096,
-                    length_bytes: 8_192,
-                    relative_shard_path: format!(
-                        ".express/{BUCKET_INSTANCE_ID}/{OBJECT_ID}/gen3/seg2/part.1"
-                    ),
-                    shard_sha256: "b".repeat(64),
-                    inline: false,
-                },
-            ],
-        };
-        let bytes = serde_json::to_vec(&manifest).unwrap();
-        let manifest_sha = hex::encode(Sha256::digest(&bytes));
+    fn sample_two_segment_fixture() -> (String, Vec<u8>, String, Vec<u8>, ExpressObjectLocator) {
+        let nil_id = Uuid::nil().to_string();
+        let data_dir_1 = "fedcba98-7654-3210-fedc-ba9876543210";
+        let data_dir_2 = "01234567-89ab-cdef-0123-456789abcdef";
+        // Each test fixture produces a single 1024-byte part; total ciphertext = 2048 bytes,
+        // representing an encrypted 1984-byte logical object (64 bytes AEAD framing overhead).
+        let xl1 =
+            crate::fault::xl2_inspector::test_unversioned_fixture(&nil_id, Some(data_dir_1), &[1]);
+        let xl2 =
+            crate::fault::xl2_inspector::test_unversioned_fixture(&nil_id, Some(data_dir_2), &[1]);
+        let path1 =
+            expected_segment_xl_meta_path(BUCKET_INSTANCE_ID, OBJECT_ID, 1, ATTEMPT_1).unwrap();
+        let path2 =
+            expected_segment_xl_meta_path(BUCKET_INSTANCE_ID, OBJECT_ID, 2, ATTEMPT_2).unwrap();
+        let entries = [
+            ExpressSegmentXl2Entry {
+                segment_id: 1,
+                attempt_id: ATTEMPT_1,
+                relative_xl_meta_path: &path1,
+                xl_meta_bytes: &xl1,
+            },
+            ExpressSegmentXl2Entry {
+                segment_id: 2,
+                attempt_id: ATTEMPT_2,
+                relative_xl_meta_path: &path2,
+                xl_meta_bytes: &xl2,
+            },
+        ];
+        let manifest_sha = compute_segments_manifest_sha256(&entries);
         let locator = ExpressObjectLocator {
             bucket: "data--use1-az4--x-s3".to_string(),
             object_key: "appends/log.bin".to_string(),
             bucket_instance_id: BUCKET_INSTANCE_ID.to_string(),
             object_id: OBJECT_ID.to_string(),
-            content_gen: 3,
-            drive_uuid: DRIVE_UUID.to_string(),
-            shard_proof: ExpressShardProof {
-                deployment_id: DEPLOYMENT_ID.to_string(),
-                pool_uuid: POOL_UUID.to_string(),
-                availability_zone: "use1-az4".to_string(),
-                set_index: 0,
-                erasure_data_shards: 4,
-                erasure_parity_shards: 2,
-                erasure_index: 1,
-                segment_count: 2,
-                logical_length: 12_288,
-                manifest_sha256: manifest_sha,
-                expected_object_sha256: "c".repeat(64),
-                expected_crc64nvme: "rosUhgp5mIg=".to_string(),
-            },
-        };
-        (bytes, locator)
-    }
-
-    #[test]
-    fn locates_unversioned_express_manifest_without_failing_on_null_version() {
-        let (bytes, locator) = sample_manifest_and_locator();
-        let located = locate_unversioned_express_shards(
-            &locator,
-            &sample_format_json(),
-            ExpressDiskMetadataInput::ManifestJson(&bytes),
-        )
-        .expect("locate unversioned express shards");
-        assert_eq!(
-            located.layout_kind,
-            ExpressLayoutKind::ExpressSegmentManifestV1
-        );
-        assert_eq!(located.relative_shard_paths.len(), 2);
-        assert_eq!(locator.shard_proof.exceed_parity_shard_count().unwrap(), 3);
-    }
-
-    #[test]
-    fn locates_unversioned_xl2_null_uuid_object() {
-        let nil_id = Uuid::nil().to_string();
-        let data_dir = "fedcba98-7654-3210-fedc-ba9876543210";
-        let xl_bytes =
-            crate::fault::xl2_inspector::test_unversioned_fixture(&nil_id, Some(data_dir), &[1, 2]);
-        let xl_sha = hex::encode(Sha256::digest(&xl_bytes));
-        let locator = ExpressObjectLocator {
-            bucket: "data--use1-az4--x-s3".to_string(),
-            object_key: "appends/xl2.bin".to_string(),
-            bucket_instance_id: BUCKET_INSTANCE_ID.to_string(),
-            object_id: OBJECT_ID.to_string(),
-            content_gen: 1,
+            content_gen: 2,
             drive_uuid: DRIVE_UUID.to_string(),
             shard_proof: ExpressShardProof {
                 deployment_id: DEPLOYMENT_ID.to_string(),
@@ -638,50 +615,118 @@ mod tests {
                 erasure_parity_shards: 4,
                 erasure_index: 2,
                 segment_count: 2,
-                logical_length: 2048,
-                manifest_sha256: xl_sha,
-                expected_object_sha256: "d".repeat(64),
+                logical_length: 1_984,
+                manifest_sha256: manifest_sha,
+                expected_object_sha256: "c".repeat(64),
                 expected_crc64nvme: "rosUhgp5mIg=".to_string(),
             },
         };
-        let located = locate_unversioned_express_shards(
-            &locator,
-            &sample_format_json(),
-            ExpressDiskMetadataInput::Xl2Meta(&xl_bytes),
-        )
-        .expect("locate unversioned XL2 null version");
-        assert_eq!(located.layout_kind, ExpressLayoutKind::Xl2UnversionedNullV1);
-        assert_eq!(
-            located.relative_shard_paths,
-            vec![format!("{data_dir}/part.1"), format!("{data_dir}/part.2")]
-        );
+        (path1, xl1, path2, xl2, locator)
     }
 
     #[test]
-    fn stops_cleanly_on_unknown_layout_or_mismatched_coordinates() {
-        let (_, mut locator) = sample_manifest_and_locator();
-        let unknown = br#"{"magic":"UNKNOWN-V99","layoutProfile":"unknown"}"#;
-        locator.shard_proof.manifest_sha256 = hex::encode(Sha256::digest(unknown));
-        let err = locate_unversioned_express_shards(
-            &locator,
-            &sample_format_json(),
-            ExpressDiskMetadataInput::ManifestJson(unknown),
-        )
-        .expect_err("unknown layout must fail closed");
+    fn locates_rustfs_internal_multi_segment_encrypted_layout() {
+        let (path1, xl1, path2, xl2, locator) = sample_two_segment_fixture();
+        let entries = [
+            ExpressSegmentXl2Entry {
+                segment_id: 1,
+                attempt_id: ATTEMPT_1,
+                relative_xl_meta_path: &path1,
+                xl_meta_bytes: &xl1,
+            },
+            ExpressSegmentXl2Entry {
+                segment_id: 2,
+                attempt_id: ATTEMPT_2,
+                relative_xl_meta_path: &path2,
+                xl_meta_bytes: &xl2,
+            },
+        ];
+        let located = locate_unversioned_express_shards(&locator, &sample_format_json(), &entries)
+            .expect("locate multi-segment RustFS internal Express shards");
+        assert_eq!(
+            located.layout_kind,
+            ExpressLayoutKind::RustfsInternalSegmentsXl2V1
+        );
+        assert_eq!(located.logical_length, 1_984);
+        assert_eq!(located.ciphertext_bytes, 2_048);
+        assert_eq!(located.relative_shard_paths.len(), 2);
+        assert!(located.relative_shard_paths[0].starts_with(&format!(
+            ".rustfs.sys/__rustfs_dir_internal__/{BUCKET_INSTANCE_ID}/{OBJECT_ID}/seg-00001/{ATTEMPT_1}/"
+        )));
+        assert!(located.relative_shard_paths[1].starts_with(&format!(
+            ".rustfs.sys/__rustfs_dir_internal__/{BUCKET_INSTANCE_ID}/{OBJECT_ID}/seg-00002/{ATTEMPT_2}/"
+        )));
+        assert_eq!(locator.shard_proof.exceed_parity_shard_count().unwrap(), 5);
+    }
+
+    #[test]
+    fn stops_cleanly_on_unrelated_public_path_unknown_xl_meta_or_smaller_ciphertext() {
+        let (path1, xl1, path2, xl2, mut locator) = sample_two_segment_fixture();
+
+        // 1. Public bucket path (not .rustfs.sys/__rustfs_dir_internal__/...) must fail closed.
+        let wrong_path = "data--use1-az4--x-s3/appends/log.bin/xl.meta";
+        let wrong_entries = [
+            ExpressSegmentXl2Entry {
+                segment_id: 1,
+                attempt_id: ATTEMPT_1,
+                relative_xl_meta_path: wrong_path,
+                xl_meta_bytes: &xl1,
+            },
+            ExpressSegmentXl2Entry {
+                segment_id: 2,
+                attempt_id: ATTEMPT_2,
+                relative_xl_meta_path: &path2,
+                xl_meta_bytes: &xl2,
+            },
+        ];
+        locator.shard_proof.manifest_sha256 = compute_segments_manifest_sha256(&wrong_entries);
+        let err =
+            locate_unversioned_express_shards(&locator, &sample_format_json(), &wrong_entries)
+                .expect_err("public bucket path must fail closed");
+        assert!(err.to_string().contains("__rustfs_dir_internal__"));
+
+        // 2. Unknown/corrupt xl.meta bytes must stop cleanly.
+        let garbage = b"UNKNOWN-LAYOUT-BYTES";
+        let bad_meta_entries = [
+            ExpressSegmentXl2Entry {
+                segment_id: 1,
+                attempt_id: ATTEMPT_1,
+                relative_xl_meta_path: &path1,
+                xl_meta_bytes: garbage,
+            },
+            ExpressSegmentXl2Entry {
+                segment_id: 2,
+                attempt_id: ATTEMPT_2,
+                relative_xl_meta_path: &path2,
+                xl_meta_bytes: &xl2,
+            },
+        ];
+        locator.shard_proof.manifest_sha256 = compute_segments_manifest_sha256(&bad_meta_entries);
         assert!(
-            err.to_string()
-                .contains("unknown express on-disk manifest layout")
+            locate_unversioned_express_shards(&locator, &sample_format_json(), &bad_meta_entries)
+                .is_err()
         );
 
-        let (bytes, mut wrong_gen) = sample_manifest_and_locator();
-        wrong_gen.content_gen = 99;
+        // 3. Ciphertext smaller than plaintext logical_length must fail closed.
+        let (_, _, _, _, mut too_large) = sample_two_segment_fixture();
+        too_large.shard_proof.logical_length = 4_096;
+        let valid_entries = [
+            ExpressSegmentXl2Entry {
+                segment_id: 1,
+                attempt_id: ATTEMPT_1,
+                relative_xl_meta_path: &path1,
+                xl_meta_bytes: &xl1,
+            },
+            ExpressSegmentXl2Entry {
+                segment_id: 2,
+                attempt_id: ATTEMPT_2,
+                relative_xl_meta_path: &path2,
+                xl_meta_bytes: &xl2,
+            },
+        ];
         assert!(
-            locate_unversioned_express_shards(
-                &wrong_gen,
-                &sample_format_json(),
-                ExpressDiskMetadataInput::ManifestJson(&bytes),
-            )
-            .is_err()
+            locate_unversioned_express_shards(&too_large, &sample_format_json(), &valid_entries)
+                .is_err()
         );
     }
 
@@ -691,7 +736,7 @@ mod tests {
         assert!(validate_relative_shard_path("a/../b").is_err());
         assert!(validate_relative_shard_path("dir/part.1").is_ok());
 
-        let (_, locator) = sample_manifest_and_locator();
+        let (_, _, _, _, locator) = sample_two_segment_fixture();
         let versioned_probe = UnversionedExpressProbe {
             locator,
             raw_etag: "\"etag-1\"".to_string(),

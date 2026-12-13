@@ -3522,9 +3522,17 @@ fn validate_express_execution_artifacts(
     identity: ArtifactIdentityPolicy<'_>,
     case_name: &str,
 ) -> Result<ArtifactValidationReport> {
-    use crate::fault::express_scenarios::{
-        EXPRESS_CLEANUP_ARTIFACT, EXPRESS_VERDICT_ARTIFACT, ExpressScenarioVerdict,
+    use crate::fault::{
+        backends::ssh_spot::SshSpotCleanupReceipt,
+        express_scenarios::{
+            EXPRESS_CLEANUP_ARTIFACT, EXPRESS_EVIDENCE_ARTIFACT, EXPRESS_VERDICT_ARTIFACT,
+            ExpressFaultBackend, ExpressScenarioEvidence, ExpressScenarioVerdict,
+            verify_express_scenario_evidence,
+        },
+        history::validate_history_scope_and_order,
     };
+    use crate::protocol::clients::s3_express::ensure_no_leaked_secrets;
+
     let artifacts =
         locate_required_artifacts(&options.artifact_root, case_name, &options.scenario)?;
     let metadata = read_json::<RunMetadataArtifact>(required(&artifacts, "run-metadata.json")?)?;
@@ -3554,21 +3562,100 @@ fn validate_express_execution_artifacts(
         workload == json_spec.workload.plan,
         "express workload plan differs from run spec"
     );
-    let verdict =
-        read_json::<ExpressScenarioVerdict>(required(&artifacts, EXPRESS_VERDICT_ARTIFACT)?)?;
+
+    let preflight = read_json::<PreflightSummary>(required(&artifacts, "preflight-summary.json")?)?;
+    ensure!(
+        preflight.schema_version == 1
+            && preflight.status == PreflightStatus::Passed
+            && preflight.run_id.as_deref() == Some(metadata.run_id.as_str())
+            && preflight.scenario_set == [options.scenario.clone()]
+            && preflight.phases.iter().any(|phase| {
+                phase.name == "express-fault-preflight"
+                    && phase.status == PreflightStatus::Passed
+                    && !phase.checks.is_empty()
+                    && phase
+                        .checks
+                        .iter()
+                        .all(|check| check.status == PreflightStatus::Passed)
+            }),
+        "express preflight-summary.json lacks passing express-fault-preflight proof"
+    );
+
+    let history_records = read_jsonl::<OperationRecord>(required(&artifacts, "history.jsonl")?)?;
+    ensure!(
+        !history_records.is_empty(),
+        "express history.jsonl is empty; live client operations were not recorded"
+    );
+    validate_history_scope_and_order(
+        &history_records,
+        &options.scenario,
+        &metadata.run_id,
+        &json_spec.metadata.bucket,
+    )?;
+
+    let evidence_path = required(&artifacts, EXPRESS_EVIDENCE_ARTIFACT)?;
+    let evidence_raw = fs::read_to_string(evidence_path)?;
+    ensure_no_leaked_secrets(&evidence_raw, &[])?;
+    let evidence: ExpressScenarioEvidence =
+        serde_json::from_str(&evidence_raw).context("deserialize express-fault-evidence.json")?;
+    let recomputed_verdict = verify_express_scenario_evidence(&evidence)
+        .context("re-verify express-fault-evidence.json")?;
+
+    let verdict_path = required(&artifacts, EXPRESS_VERDICT_ARTIFACT)?;
+    let verdict_raw = fs::read_to_string(verdict_path)?;
+    ensure_no_leaked_secrets(&verdict_raw, &[])?;
+    let verdict: ExpressScenarioVerdict =
+        serde_json::from_str(&verdict_raw).context("deserialize express-verdict.json")?;
     ensure!(
         verdict.passed
+            && verdict == recomputed_verdict
             && verdict.scenario == options.scenario
             && verdict.run_id == metadata.run_id
             && verdict.verified_items > 0,
-        "express verdict did not pass with verified items"
+        "express verdict does not match verified express-fault-evidence.json"
     );
-    let cleanup_raw = fs::read_to_string(required(&artifacts, EXPRESS_CLEANUP_ARTIFACT)?)?;
-    ensure!(
-        !cleanup_raw.trim().is_empty(),
-        "express cleanup receipt artifact is empty"
-    );
-    let events = read_jsonl::<RunEvent>(required(&artifacts, "run-events.jsonl")?)?;
+
+    let cleanup_path = required(&artifacts, EXPRESS_CLEANUP_ARTIFACT)?;
+    let cleanup_raw = fs::read_to_string(cleanup_path)?;
+    ensure_no_leaked_secrets(&cleanup_raw, &[])?;
+    match verdict.backend {
+        ExpressFaultBackend::SshSpot => {
+            let receipts: Vec<SshSpotCleanupReceipt> = serde_json::from_str(&cleanup_raw).context(
+                "deserialize ssh_spot cleanup receipts from express-cleanup-receipt.json",
+            )?;
+            ensure!(
+                !receipts.is_empty(),
+                "ssh_spot express-cleanup-receipt.json contains zero cleanup receipts"
+            );
+            for receipt in &receipts {
+                receipt.validate()?;
+                ensure!(
+                    receipt.run_id == metadata.run_id,
+                    "ssh_spot cleanup receipt run_id ({}) differs from run ({})",
+                    receipt.run_id,
+                    metadata.run_id
+                );
+            }
+        }
+        ExpressFaultBackend::Kubernetes => {
+            let receipts: Vec<serde_json::Value> = serde_json::from_str(&cleanup_raw).context(
+                "deserialize kubernetes cleanup receipts from express-cleanup-receipt.json",
+            )?;
+            ensure!(
+                !receipts.is_empty()
+                    && receipts
+                        .iter()
+                        .all(|r| r.get("allClean").and_then(serde_json::Value::as_bool)
+                            == Some(true)),
+                "kubernetes express-cleanup-receipt.json lacks verified allClean=true receipts"
+            );
+        }
+    }
+
+    let events_path = required(&artifacts, "run-events.jsonl")?;
+    let events_raw = fs::read_to_string(events_path)?;
+    ensure_no_leaked_secrets(&events_raw, &[])?;
+    let events = read_jsonl::<RunEvent>(events_path)?;
     ensure!(
         events
             .iter()

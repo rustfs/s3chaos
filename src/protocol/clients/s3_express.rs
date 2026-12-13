@@ -36,8 +36,10 @@ use http::{Method, Request};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
+    io::{Read, Write},
+    net::{TcpStream as StdTcpStream, ToSocketAddrs},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -148,9 +150,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Validates a directory bucket name (`<base>--<az-id>--x-s3`) and returns the
-/// parsed Availability Zone ID.
+/// Validates a directory bucket name (`<base>--<az-id>--x-s3`) per AWS S3
+/// Express One Zone and RustFS `naming.rs` rules and returns the parsed
+/// Availability Zone ID.
 pub fn parse_directory_bucket_zone(bucket: &str) -> Result<String> {
+    const RESERVED_PREFIXES: &[&str] = &["xn--", "sthree-", "amzn-s3-demo-"];
     ensure!(
         (3..=63).contains(&bucket.len()),
         "directory bucket name length must be 3..=63, got {}",
@@ -162,13 +166,23 @@ pub fn parse_directory_bucket_zone(bucket: &str) -> Result<String> {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
         "directory bucket name {bucket:?} contains invalid characters"
     );
-    let first = bucket.as_bytes()[0];
-    let last = bucket.as_bytes()[bucket.len() - 1];
+    let starts_and_ends_alnum = |s: &str| {
+        let bytes = s.as_bytes();
+        !bytes.is_empty()
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+            && (bytes[bytes.len() - 1].is_ascii_lowercase()
+                || bytes[bytes.len() - 1].is_ascii_digit())
+    };
     ensure!(
-        (first.is_ascii_lowercase() || first.is_ascii_digit())
-            && (last.is_ascii_lowercase() || last.is_ascii_digit()),
+        starts_and_ends_alnum(bucket),
         "directory bucket name {bucket:?} must start and end with a lowercase letter or digit"
     );
+    for prefix in RESERVED_PREFIXES {
+        ensure!(
+            !bucket.starts_with(prefix),
+            "directory bucket name {bucket:?} must not start with reserved prefix {prefix:?}"
+        );
+    }
     let without_suffix = bucket
         .strip_suffix("--x-s3")
         .with_context(|| format!("directory bucket {bucket:?} must end with --x-s3"))?;
@@ -176,7 +190,13 @@ pub fn parse_directory_bucket_zone(bucket: &str) -> Result<String> {
         .rsplit_once("--")
         .with_context(|| format!("directory bucket {bucket:?} must contain --<az-id>--x-s3"))?;
     ensure!(
-        !base.is_empty() && !base.ends_with('-') && !az_id.is_empty() && !az_id.starts_with('-'),
+        !base.is_empty()
+            && !az_id.is_empty()
+            && !base.contains("--")
+            && !az_id.contains("--")
+            && starts_and_ends_alnum(base)
+            && starts_and_ends_alnum(az_id)
+            && az_id.len() >= 3,
         "directory bucket {bucket:?} has an invalid base or availability zone id"
     );
     Ok(az_id.to_string())
@@ -199,7 +219,8 @@ pub fn validate_client_token(token: &str) -> Result<()> {
 
 /// Redacts all S3 Express session tokens, SigV4 credentials/signatures, XML
 /// credential elements, presigned query tokens, and caller-supplied secrets
-/// before text is emitted to logs, error messages, or artifacts.
+/// case-insensitively across all occurrences before text is emitted to logs,
+/// error messages, or artifacts.
 pub fn redact_express_sensitive_material(input: &str, extra_secrets: &[&str]) -> String {
     let mut output = input.to_string();
     for secret in extra_secrets {
@@ -208,46 +229,63 @@ pub fn redact_express_sensitive_material(input: &str, extra_secrets: &[&str]) ->
         }
     }
     for tag in ["SecretAccessKey", "SessionToken", "AccessKeyId"] {
-        output = redact_xml_tag_values(&output, tag);
+        output = redact_xml_tag_values_ci(&output, tag);
     }
     for header in [
         "x-amz-s3session-token",
-        "X-Amz-S3session-Token",
         "x-amz-security-token",
-        "X-Amz-Security-Token",
         "authorization",
-        "Authorization",
     ] {
-        output = redact_header_lines(&output, header);
+        output = redact_header_lines_ci(&output, header);
     }
     for query_key in [
-        "X-Amz-S3session-Token",
-        "X-Amz-Security-Token",
-        "X-Amz-Signature",
-        "X-Amz-Credential",
         "x-amz-s3session-token",
         "x-amz-security-token",
         "x-amz-signature",
         "x-amz-credential",
     ] {
-        output = redact_query_param(&output, query_key);
+        output = redact_query_param_ci(&output, query_key);
     }
     output
 }
 
-fn redact_xml_tag_values(input: &str, tag: &str) -> String {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len())
+        .position(|window| window.eq_ignore_ascii_case(n))
+}
+
+fn redact_xml_tag_values_ci(input: &str, tag: &str) -> String {
+    let open_prefix = format!("<{}", tag.to_ascii_lowercase());
+    let close_lower = format!("</{}>", tag.to_ascii_lowercase());
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(start) = rest.find(&open) {
-        let value_start = start + open.len();
+    while let Some(start) = find_ascii_ci(rest, &open_prefix) {
+        let after_name = &rest[start + open_prefix.len()..];
+        let Some(first) = after_name.as_bytes().first().copied() else {
+            break;
+        };
+        if !matches!(first, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+            result.push_str(&rest[..start + open_prefix.len()]);
+            rest = after_name;
+            continue;
+        }
+        let Some(gt_rel) = after_name.find('>') else {
+            result.push_str(&rest[..start + open_prefix.len()]);
+            result.push_str("[REDACTED]");
+            return result;
+        };
+        let value_start = start + open_prefix.len() + gt_rel + 1;
         result.push_str(&rest[..value_start]);
         let after_open = &rest[value_start..];
-        if let Some(end) = after_open.find(&close) {
+        if let Some(end) = find_ascii_ci(after_open, &close_lower) {
             result.push_str("[REDACTED]");
-            result.push_str(&close);
-            rest = &after_open[end + close.len()..];
+            result.push_str(&after_open[end..end + close_lower.len()]);
+            rest = &after_open[end + close_lower.len()..];
         } else {
             result.push_str("[REDACTED]");
             return result;
@@ -257,11 +295,11 @@ fn redact_xml_tag_values(input: &str, tag: &str) -> String {
     result
 }
 
-fn redact_header_lines(input: &str, header_name: &str) -> String {
-    let needle = format!("{header_name}:");
+fn redact_header_lines_ci(input: &str, header_name_lower: &str) -> String {
+    let needle = format!("{header_name_lower}:");
     let mut out = Vec::new();
     for line in input.lines() {
-        if let Some(idx) = line.find(&needle) {
+        if let Some(idx) = find_ascii_ci(line, &needle) {
             let prefix = &line[..idx + needle.len()];
             out.push(format!("{prefix} [REDACTED]"));
         } else {
@@ -276,11 +314,11 @@ fn redact_header_lines(input: &str, header_name: &str) -> String {
     }
 }
 
-fn redact_query_param(input: &str, param_name: &str) -> String {
-    let needle = format!("{param_name}=");
+fn redact_query_param_ci(input: &str, param_name_lower: &str) -> String {
+    let needle = format!("{param_name_lower}=");
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(idx) = rest.find(&needle) {
+    while let Some(idx) = find_ascii_ci(rest, &needle) {
         let value_start = idx + needle.len();
         result.push_str(&rest[..value_start]);
         let after = &rest[value_start..];
@@ -442,7 +480,7 @@ impl ExpressSseConfig {
 #[derive(Clone)]
 pub struct ExpressSessionCredentials {
     pub bucket: String,
-    pub mode: ExpressSessionMode,
+    pub mode: Option<ExpressSessionMode>,
     pub expiration: String,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
@@ -456,7 +494,7 @@ impl ExpressSessionCredentials {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         bucket: impl Into<String>,
-        mode: ExpressSessionMode,
+        mode: Option<ExpressSessionMode>,
         access_key: impl Into<String>,
         secret_key: impl Into<String>,
         session_token: impl Into<String>,
@@ -498,6 +536,10 @@ impl ExpressSessionCredentials {
         self.session_token.expose()
     }
 
+    pub fn secret_values(&self) -> Vec<&str> {
+        vec![self.access_key(), self.secret_key(), self.session_token()]
+    }
+
     pub fn redacted_artifact(&self) -> ExpressSessionArtifact {
         ExpressSessionArtifact {
             bucket: self.bucket.clone(),
@@ -532,7 +574,8 @@ impl fmt::Debug for ExpressSessionCredentials {
 #[serde(rename_all = "camelCase")]
 pub struct ExpressSessionArtifact {
     pub bucket: String,
-    pub mode: ExpressSessionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ExpressSessionMode>,
     pub expiration: String,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
@@ -976,8 +1019,17 @@ impl S3ExpressClient {
             request_timeout > Duration::ZERO,
             "S3 Express client timeout must be positive"
         );
-        let http = reqwest::Client::builder()
-            .timeout(request_timeout)
+        let mut http_builder = reqwest::Client::builder().timeout(request_timeout);
+        if let Ok(ca_path) = std::env::var("RUSTFS_EXPRESS_CA_CERT")
+            && !ca_path.trim().is_empty()
+        {
+            let pem = std::fs::read(ca_path.trim())
+                .with_context(|| format!("read RUSTFS_EXPRESS_CA_CERT {}", ca_path.trim()))?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .context("parse RUSTFS_EXPRESS_CA_CERT PEM certificate")?;
+            http_builder = http_builder.add_root_certificate(cert);
+        }
+        let http = http_builder
             .build()
             .context("build S3 Express HTTP client")?;
         Ok(Self {
@@ -1117,7 +1169,7 @@ impl S3ExpressClient {
     ) -> Result<ExpressSessionCredentials, ExpressApiError> {
         let target = self
             .endpoint
-            .resolve_zonal_request(bucket, "/", Some("session="))
+            .resolve_zonal_request(bucket, "/", Some("session"))
             .map_err(|error| local_express_error("InvalidEndpoint", error.to_string()))?;
         let mut headers = Vec::new();
         if let Some(mode) = mode {
@@ -1139,14 +1191,8 @@ impl S3ExpressClient {
                 AuthMaterial::Iam(&self.iam_credentials),
             )
             .await?;
-        parse_create_session_xml(
-            bucket,
-            mode.unwrap_or(ExpressSessionMode::ReadWrite),
-            sse.cloned(),
-            issued_at_ms,
-            &response.body,
-        )
-        .map_err(|error| local_express_error("InvalidCreateSessionResponse", error.to_string()))
+        parse_create_session_xml(bucket, mode, sse.cloned(), issued_at_ms, &response.body)
+            .map_err(|error| local_express_error("InvalidCreateSessionResponse", error.to_string()))
     }
 
     /// Zonal `PutObject` with optional `x-amz-write-offset-bytes` and optional
@@ -1248,7 +1294,7 @@ impl S3ExpressClient {
         let path = encode_s3_key_path(destination_key);
         let target = self
             .endpoint
-            .resolve_zonal_request(bucket, &path, Some("renameObject="))
+            .resolve_zonal_request(bucket, &path, Some("renameObject"))
             .map_err(|error| local_express_error("InvalidEndpoint", error.to_string()))?;
         let encoded_source = encode_s3_key_path(&options.source_key);
         let rename_source = if options.include_leading_slash {
@@ -1312,7 +1358,7 @@ impl S3ExpressClient {
             .endpoint
             .resolve_zonal_request(bucket, &path, None)
             .map_err(|error| local_express_error("InvalidEndpoint", error.to_string()))?;
-        let mut headers = Vec::new();
+        let mut headers = vec![("x-amz-checksum-mode", "ENABLED".to_string())];
         if let Some((start, end)) = range {
             headers.push(("range", format!("bytes={start}-{end}")));
         }
@@ -1369,7 +1415,7 @@ impl S3ExpressClient {
             .send_signed_request(
                 Method::HEAD,
                 &target,
-                &[],
+                &[("x-amz-checksum-mode", "ENABLED".to_string())],
                 Vec::new(),
                 AuthMaterial::Session(session),
             )
@@ -1548,7 +1594,7 @@ impl S3ExpressClient {
         let checksum = crc64nvme_base64(&body);
         let target = self
             .endpoint
-            .resolve_zonal_request(bucket, "/", Some("delete="))
+            .resolve_zonal_request(bucket, "/", Some("delete"))
             .map_err(|error| local_express_error("InvalidEndpoint", error.to_string()))?;
         let response = self
             .send_signed_request(
@@ -1582,7 +1628,7 @@ impl S3ExpressClient {
         let path = encode_s3_key_path(key);
         let target = self
             .endpoint
-            .resolve_zonal_request(bucket, &path, Some("uploads="))
+            .resolve_zonal_request(bucket, &path, Some("uploads"))
             .map_err(|error| local_express_error("InvalidEndpoint", error.to_string()))?;
         let mut headers = vec![("x-amz-checksum-algorithm", "CRC64NVME".to_string())];
         if let Some(sse) = sse {
@@ -1866,17 +1912,20 @@ impl S3ExpressClient {
     ) -> Result<ExpressStreamFaultOutcome, ExpressApiError> {
         let parsed = reqwest::Url::parse(&target.transport_url)
             .map_err(|error| local_express_error("InvalidTransportUrl", error.to_string()))?;
-        if parsed.scheme() != "http" {
+        let scheme = parsed.scheme().to_string();
+        if scheme != "http" && scheme != "https" {
             return Err(local_express_error(
                 "UnsupportedFaultTransport",
-                "raw TCP stream fault hook requires an http:// transport endpoint (or Spot proxy)"
-                    .to_string(),
+                format!("raw stream fault hook requires http:// or https://, got {scheme}://"),
             ));
         }
         let host = parsed
             .host_str()
-            .ok_or_else(|| local_express_error("MissingHost", "transport URL lacks host".into()))?;
-        let port = parsed.port_or_known_default().unwrap_or(80);
+            .ok_or_else(|| local_express_error("MissingHost", "transport URL lacks host".into()))?
+            .to_string();
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
         let request =
             self.build_signed_http_request(method, target, extra_headers, body.clone(), auth)?;
         let (parts, signed_body) = request.into_parts();
@@ -1900,11 +1949,36 @@ impl S3ExpressClient {
         }
         head.push_str("connection: close\r\n\r\n");
 
-        let mut stream =
-            tokio::time::timeout(self.request_timeout, TcpStream::connect((host, port)))
-                .await
-                .map_err(|_| local_express_error("Timeout", "TCP connect timed out".into()))?
-                .map_err(|error| local_express_error("ConnectFailure", error.to_string()))?;
+        if scheme == "https" {
+            let sni_host = target
+                .canonical_host
+                .split(':')
+                .next()
+                .unwrap_or(&host)
+                .to_string();
+            let timeout = self.request_timeout;
+            return tokio::task::spawn_blocking(move || {
+                send_raw_tls_with_fault_blocking(
+                    &host,
+                    port,
+                    &sni_host,
+                    head.into_bytes(),
+                    signed_body,
+                    hook,
+                    timeout,
+                )
+            })
+            .await
+            .map_err(|error| local_express_error("TlsFaultTaskJoinError", error.to_string()))?;
+        }
+
+        let mut stream = tokio::time::timeout(
+            self.request_timeout,
+            TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| local_express_error("Timeout", "TCP connect timed out".into()))?
+        .map_err(|error| local_express_error("ConnectFailure", error.to_string()))?;
         let _ = stream.set_nodelay(true);
 
         match hook {
@@ -1947,7 +2021,7 @@ impl S3ExpressClient {
                     .flush()
                     .await
                     .map_err(|error| local_express_error("FlushFailure", error.to_string()))?;
-                let mut peek = [0u8; 32];
+                let mut peek = [0u8; 64];
                 let n = tokio::time::timeout(self.request_timeout, stream.read(&mut peek))
                     .await
                     .map_err(|_| {
@@ -1960,6 +2034,14 @@ impl S3ExpressClient {
                 let status_peek = parse_http_status_line(&peek[..n]);
                 set_abortive_tcp_rst(&stream);
                 drop(stream);
+                if n == 0 || status_peek != Some(200) {
+                    return Err(local_express_error(
+                        "PostCommitDropUnconfirmed",
+                        format!(
+                            "post-commit response drop expected HTTP 200 status before RST, observed n={n}, status={status_peek:?}"
+                        ),
+                    ));
+                }
                 Ok(ExpressStreamFaultOutcome::PostCommitResponseDropped {
                     server_status_peeked: status_peek,
                 })
@@ -2248,55 +2330,72 @@ pub struct SessionStormSummary {
     pub total_retries: u64,
     pub healthy_renewals: u64,
     pub failed_issuances: u64,
+    pub data_plane_probes: u64,
+    pub data_plane_failures: u64,
     pub elapsed_ms: u64,
 }
 
 /// Runs concurrent `CreateSession` storm workers against an Express endpoint to
-/// collect peak issuance throughput, retry counts, and renewal health.
+/// collect peak issuance throughput, retry counts, natural TTL-based renewal
+/// health (never bypassing TTL via periodic `force_refresh`), and authenticated
+/// data-plane probe results.
 pub async fn run_session_storm(
     client: S3ExpressClient,
     bucket: &str,
+    probe_key: &str,
     mode: ExpressSessionMode,
     sse: Option<ExpressSseConfig>,
     config: &SessionStormConfig,
+    secret_tracker: Option<Arc<Mutex<BTreeSet<String>>>>,
 ) -> Result<SessionStormSummary> {
     config.validate()?;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(config.total_duration_seconds);
     let bucket = bucket.to_string();
+    let probe_key = probe_key.to_string();
     let total_issuances = Arc::new(AtomicU64::new(0));
     let total_retries = Arc::new(AtomicU64::new(0));
     let healthy_renewals = Arc::new(AtomicU64::new(0));
     let failed_issuances = Arc::new(AtomicU64::new(0));
+    let data_plane_probes = Arc::new(AtomicU64::new(0));
+    let data_plane_failures = Arc::new(AtomicU64::new(0));
     let per_second_buckets = Arc::new(Mutex::new(BTreeMap::<u64, u64>::new()));
 
     let mut handles = Vec::with_capacity(config.client_count);
-    for worker_idx in 0..config.client_count {
+    for _worker_idx in 0..config.client_count {
         let client = client.clone();
         let bucket = bucket.clone();
+        let probe_key = probe_key.clone();
         let sse = sse.clone();
         let total_issuances = Arc::clone(&total_issuances);
         let total_retries = Arc::clone(&total_retries);
         let healthy_renewals = Arc::clone(&healthy_renewals);
         let failed_issuances = Arc::clone(&failed_issuances);
+        let data_plane_probes = Arc::clone(&data_plane_probes);
+        let data_plane_failures = Arc::clone(&data_plane_failures);
         let per_second_buckets = Arc::clone(&per_second_buckets);
+        let secret_tracker = secret_tracker.clone();
         let probe_interval = Duration::from_millis(config.probe_interval_ms);
         let refresh_lead = Duration::from_secs(config.refresh_lead_seconds);
 
         handles.push(tokio::spawn(async move {
-            let manager = ExpressSessionManager::new(client, bucket, mode, sse, refresh_lead)?;
+            let manager = ExpressSessionManager::new(
+                client.clone(),
+                bucket.clone(),
+                mode,
+                sse,
+                refresh_lead,
+            )?;
             let mut prev_issuances = 0u64;
-            let mut iteration = 0u64;
             while Instant::now() < deadline {
-                let res = if iteration == 0 {
-                    manager.session().await
-                } else if (iteration + worker_idx as u64).is_multiple_of(3) {
-                    manager.force_refresh().await
-                } else {
-                    manager.session().await
-                };
-                match res {
-                    Ok(_) => {
+                match manager.session().await {
+                    Ok(session) => {
+                        if let Some(tracker) = &secret_tracker {
+                            let mut guard = tracker.lock().await;
+                            for secret in session.secret_values() {
+                                guard.insert(secret.to_string());
+                            }
+                        }
                         let now_issuances = manager.issuance_count();
                         if now_issuances > prev_issuances {
                             let delta = now_issuances - prev_issuances;
@@ -2309,13 +2408,20 @@ pub async fn run_session_storm(
                             *buckets.entry(sec).or_insert(0) += delta;
                             prev_issuances = now_issuances;
                         }
+                        data_plane_probes.fetch_add(1, Ordering::Relaxed);
+                        if client
+                            .head_object(&bucket, &probe_key, &session)
+                            .await
+                            .is_err()
+                        {
+                            data_plane_failures.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     Err(_) => {
                         failed_issuances.fetch_add(1, Ordering::Relaxed);
                         total_retries.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                iteration += 1;
                 tokio::time::sleep(probe_interval).await;
             }
             Ok::<(), anyhow::Error>(())
@@ -2341,13 +2447,15 @@ pub async fn run_session_storm(
         total_retries: total_retries.load(Ordering::Relaxed),
         healthy_renewals: healthy_renewals.load(Ordering::Relaxed),
         failed_issuances: failed_issuances.load(Ordering::Relaxed),
+        data_plane_probes: data_plane_probes.load(Ordering::Relaxed),
+        data_plane_failures: data_plane_failures.load(Ordering::Relaxed),
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
 
 fn parse_create_session_xml(
     bucket: &str,
-    mode: ExpressSessionMode,
+    mode: Option<ExpressSessionMode>,
     sse: Option<ExpressSseConfig>,
     issued_at_ms: u64,
     body: &[u8],
@@ -2393,7 +2501,7 @@ fn detect_embedded_xml_error(
     request_id: Option<String>,
 ) -> Option<ExpressApiError> {
     let text = String::from_utf8_lossy(body);
-    if !text.contains("<Error>") {
+    if !contains_xml_open_tag(&text, "Error") {
         return None;
     }
     let code = extract_xml_tag(body, "Code").unwrap_or_else(|| "InternalError".to_string());
@@ -2405,6 +2513,31 @@ fn detect_embedded_xml_error(
         status: Some(status),
         request_id,
     })
+}
+
+fn find_xml_open_tag_value_start(text: &str, tag: &str) -> Option<usize> {
+    let prefix = format!("<{tag}");
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find(&prefix) {
+        let start = offset + rel;
+        let after = &text[start + prefix.len()..];
+        let next = after.as_bytes().first().copied()?;
+        if next == b'>' {
+            return Some(start + prefix.len() + 1);
+        }
+        if matches!(next, b' ' | b'\t' | b'\r' | b'\n') {
+            if let Some(gt) = after.find('>') {
+                return Some(start + prefix.len() + gt + 1);
+            }
+            return None;
+        }
+        offset = start + prefix.len();
+    }
+    None
+}
+
+fn contains_xml_open_tag(text: &str, tag: &str) -> bool {
+    find_xml_open_tag_value_start(text, tag).is_some()
 }
 
 fn parse_delete_objects_response(body: &[u8]) -> (Vec<String>, Vec<ExpressBatchDeleteError>) {
@@ -2448,9 +2581,8 @@ fn extract_common_prefixes(body: &[u8]) -> Vec<String> {
 
 fn extract_xml_tag(body: &[u8], tag: &str) -> Option<String> {
     let text = std::str::from_utf8(body).ok()?;
-    let open = format!("<{tag}>");
+    let start = find_xml_open_tag_value_start(text, tag)?;
     let close = format!("</{tag}>");
-    let start = text.find(&open)? + open.len();
     let end = text[start..].find(&close)?;
     Some(xml_unescape(&text[start..start + end]))
 }
@@ -2459,12 +2591,10 @@ fn extract_all_xml_tags(body: &[u8], tag: &str) -> Vec<String> {
     let Ok(text) = std::str::from_utf8(body) else {
         return Vec::new();
     };
-    let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let mut results = Vec::new();
     let mut rest = text;
-    while let Some(start) = rest.find(&open) {
-        let value_start = start + open.len();
+    while let Some(value_start) = find_xml_open_tag_value_start(rest, tag) {
         let after = &rest[value_start..];
         let Some(end) = after.find(&close) else {
             break;
@@ -2476,12 +2606,10 @@ fn extract_all_xml_tags(body: &[u8], tag: &str) -> Vec<String> {
 }
 
 fn extract_xml_blocks<'a>(text: &'a str, tag: &str) -> Vec<&'a str> {
-    let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let mut results = Vec::new();
     let mut rest = text;
-    while let Some(start) = rest.find(&open) {
-        let content_start = start + open.len();
+    while let Some(content_start) = find_xml_open_tag_value_start(rest, tag) {
         let after = &rest[content_start..];
         let Some(end) = after.find(&close) else {
             break;
@@ -2510,6 +2638,18 @@ fn xml_unescape(input: &str) -> String {
         .replace("&amp;", "&")
 }
 
+fn percent_encode_rfc3986(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn encode_query_pairs(pairs: &[(&str, String)]) -> Option<String> {
     if pairs.is_empty() {
         return None;
@@ -2517,18 +2657,161 @@ fn encode_query_pairs(pairs: &[(&str, String)]) -> Option<String> {
     let encoded = pairs
         .iter()
         .map(|(k, v)| {
-            let enc_k = serde_urlencoded::to_string([(k, "")]).unwrap_or_default();
-            let enc_k = enc_k.trim_end_matches('=');
+            let enc_k = percent_encode_rfc3986(k);
             if v.is_empty() {
-                format!("{enc_k}=")
+                enc_k
             } else {
-                serde_urlencoded::to_string([(k, v.as_str())]).unwrap_or_default()
+                format!("{enc_k}={}", percent_encode_rfc3986(v))
             }
         })
         .collect::<Vec<_>>()
         .join("&");
     Some(encoded)
 }
+
+fn send_raw_tls_with_fault_blocking(
+    host: &str,
+    port: u16,
+    sni_host: &str,
+    head: Vec<u8>,
+    signed_body: Vec<u8>,
+    hook: ExpressStreamFaultHook,
+    timeout: Duration,
+) -> Result<ExpressStreamFaultOutcome, ExpressApiError> {
+    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let mut roots = rustls::RootCertStore::empty();
+    let mut candidate_ca_paths = Vec::new();
+    if let Ok(path) = std::env::var("RUSTFS_EXPRESS_CA_CERT")
+        && !path.trim().is_empty()
+    {
+        candidate_ca_paths.push(path);
+    }
+    if let Ok(path) = std::env::var("SSL_CERT_FILE")
+        && !path.trim().is_empty()
+    {
+        candidate_ca_paths.push(path);
+    }
+    for sys_path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ] {
+        candidate_ca_paths.push(sys_path.to_string());
+    }
+    for ca_path in candidate_ca_paths {
+        if let Ok(iter) = CertificateDer::pem_file_iter(&ca_path) {
+            for cert in iter.flatten() {
+                let _ = roots.add(cert);
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Err(local_express_error(
+            "MissingTlsRootCerts",
+            "no PEM CA certificates found for TLS stream fault hook; set RUSTFS_EXPRESS_CA_CERT or SSL_CERT_FILE"
+                .to_string(),
+        ));
+    }
+
+    let tls_config = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let server_name = ServerName::try_from(sni_host.to_string()).map_err(|error| {
+        local_express_error("InvalidTlsServerName", format!("{sni_host}: {error}"))
+    })?;
+    let conn = rustls::ClientConnection::new(tls_config, server_name)
+        .map_err(|error| local_express_error("TlsInitFailure", error.to_string()))?;
+
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| local_express_error("ResolveFailure", error.to_string()))?
+        .next()
+        .ok_or_else(|| {
+            local_express_error("ResolveFailure", format!("unable to resolve {host}:{port}"))
+        })?;
+    let tcp = StdTcpStream::connect_timeout(&addr, timeout)
+        .map_err(|error| local_express_error("ConnectFailure", error.to_string()))?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let _ = tcp.set_nodelay(true);
+
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    match hook {
+        ExpressStreamFaultHook::None => Err(local_express_error(
+            "InvalidFaultHook",
+            "expected active stream fault hook".into(),
+        )),
+        ExpressStreamFaultHook::MidStreamTcpReset { after_bytes } => {
+            let prefix_len = after_bytes.min(signed_body.len().saturating_sub(1));
+            tls.write_all(&head)
+                .map_err(|error| local_express_error("WriteFailure", error.to_string()))?;
+            if prefix_len > 0 {
+                tls.write_all(&signed_body[..prefix_len])
+                    .map_err(|error| local_express_error("WriteFailure", error.to_string()))?;
+            }
+            tls.flush()
+                .map_err(|error| local_express_error("FlushFailure", error.to_string()))?;
+            set_abortive_tcp_rst_std(&tls.sock);
+            drop(tls);
+            Ok(ExpressStreamFaultOutcome::MidStreamTcpResetSent {
+                bytes_sent: prefix_len,
+            })
+        }
+        ExpressStreamFaultHook::PostCommitResponseDrop => {
+            tls.write_all(&head)
+                .map_err(|error| local_express_error("WriteFailure", error.to_string()))?;
+            tls.write_all(&signed_body)
+                .map_err(|error| local_express_error("WriteFailure", error.to_string()))?;
+            tls.flush()
+                .map_err(|error| local_express_error("FlushFailure", error.to_string()))?;
+            let mut peek = [0u8; 64];
+            let n = tls
+                .read(&mut peek)
+                .map_err(|error| local_express_error("ReadFailure", error.to_string()))?;
+            let status_peek = parse_http_status_line(&peek[..n]);
+            set_abortive_tcp_rst_std(&tls.sock);
+            drop(tls);
+            if n == 0 || status_peek != Some(200) {
+                return Err(local_express_error(
+                    "PostCommitDropUnconfirmed",
+                    format!(
+                        "TLS post-commit response drop expected HTTP 200 before RST, observed n={n}, status={status_peek:?}"
+                    ),
+                ));
+            }
+            Ok(ExpressStreamFaultOutcome::PostCommitResponseDropped {
+                server_status_peeked: status_peek,
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_abortive_tcp_rst_std(stream: &StdTcpStream) {
+    use std::os::unix::io::AsRawFd;
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: `stream.as_raw_fd()` is a valid open socket descriptor and
+    // `linger` points to an initialized `libc::linger` value of exact size.
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const linger).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn set_abortive_tcp_rst_std(_stream: &StdTcpStream) {}
 
 fn parse_http_status_line(bytes: &[u8]) -> Option<u16> {
     let line = std::str::from_utf8(bytes).ok()?.lines().next()?;
@@ -2586,14 +2869,67 @@ pub fn ensure_no_leaked_secrets(payload: &str, secrets: &[&str]) -> Result<()> {
             "artifact or log payload leaked raw credential/session material"
         );
     }
-    for forbidden_marker in ["x-amz-s3session-token:", "X-Amz-S3session-Token:"] {
-        if let Some(idx) = payload.find(forbidden_marker) {
-            let tail = &payload[idx + forbidden_marker.len()..];
-            let line = tail.lines().next().unwrap_or_default().trim();
+    for header in [
+        "x-amz-s3session-token:",
+        "x-amz-security-token:",
+        "authorization:",
+    ] {
+        for line in payload.lines() {
+            let mut offset = 0usize;
+            while let Some(rel) = find_ascii_ci(&line[offset..], header) {
+                let start = offset + rel + header.len();
+                let val = line[start..].trim();
+                ensure!(
+                    val == "[REDACTED]",
+                    "unredacted credential header {header} present in payload"
+                );
+                offset = start;
+            }
+        }
+    }
+    for tag in ["SecretAccessKey", "SessionToken"] {
+        let open_prefix = format!("<{}", tag.to_ascii_lowercase());
+        let close_lower = format!("</{}>", tag.to_ascii_lowercase());
+        let mut rest = payload;
+        while let Some(start) = find_ascii_ci(rest, &open_prefix) {
+            let after_name = &rest[start + open_prefix.len()..];
+            let Some(first) = after_name.as_bytes().first().copied() else {
+                break;
+            };
+            if !matches!(first, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+                rest = after_name;
+                continue;
+            }
+            let gt = after_name
+                .find('>')
+                .with_context(|| format!("malformed unredacted XML <{tag} tag in payload"))?;
+            let after_open = &after_name[gt + 1..];
+            let end = find_ascii_ci(after_open, &close_lower)
+                .with_context(|| format!("unclosed XML <{tag}> tag in payload"))?;
             ensure!(
-                line == "[REDACTED]",
-                "unredacted S3 Express session token header present in payload"
+                after_open[..end].trim() == "[REDACTED]",
+                "unredacted XML <{tag}> value present in payload"
             );
+            rest = &after_open[end + close_lower.len()..];
+        }
+    }
+    for query_key in [
+        "x-amz-s3session-token=",
+        "x-amz-security-token=",
+        "x-amz-signature=",
+        "x-amz-credential=",
+    ] {
+        let mut rest = payload;
+        while let Some(idx) = find_ascii_ci(rest, query_key) {
+            let after = &rest[idx + query_key.len()..];
+            let end = after
+                .find(['&', ' ', '\r', '\n', '"', '\'', '>'])
+                .unwrap_or(after.len());
+            ensure!(
+                &after[..end] == "[REDACTED]",
+                "unredacted query credential {query_key} present in payload"
+            );
+            rest = &after[end..];
         }
     }
     Ok(())
@@ -2668,7 +3004,7 @@ mod tests {
         let client = S3ExpressClient::new(endpoint.clone(), iam, Duration::from_secs(5)).unwrap();
         let session = ExpressSessionCredentials::new(
             "app--use1-az4--x-s3",
-            ExpressSessionMode::ReadWrite,
+            Some(ExpressSessionMode::ReadWrite),
             "ASIAEXPRESSKEY",
             "express-session-secret",
             "opaque-express-session-token-xyz",
@@ -2724,7 +3060,7 @@ mod tests {
         .unwrap();
         let session = ExpressSessionCredentials::new(
             "app--use1-az4--x-s3",
-            ExpressSessionMode::ReadOnly,
+            Some(ExpressSessionMode::ReadOnly),
             "ASIATEMPKEY",
             "TEMP_SESSION_SECRET",
             "EXPRESS_SESSION_TOKEN_SECRET",
@@ -2866,7 +3202,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(session.mode, ExpressSessionMode::ReadWrite);
+        assert_eq!(session.mode, Some(ExpressSessionMode::ReadWrite));
 
         let normal = client
             .put_object(
@@ -2957,6 +3293,129 @@ mod tests {
             .await
             .expect_err("HTTP 200 embedded XML error must fail");
         assert_eq!(embedded_err.code, "InternalError");
+
+        let _ = server.await;
+    }
+
+    #[test]
+    fn rfc3986_query_encoding_naming_xml_and_ci_redaction_rules_hold() {
+        // RFC 3986 query encoding: space -> %20, '+' -> %2B, valueless subresources omit '='.
+        let encoded = encode_query_pairs(&[
+            ("uploads", String::new()),
+            ("prefix", "dir a+b/".to_string()),
+        ])
+        .unwrap();
+        assert_eq!(encoded, "uploads&prefix=dir%20a%2Bb%2F");
+
+        // RustFS naming.rs rejections.
+        for bad in [
+            "xn--app--use1-az4--x-s3",
+            "sthree-app--use1-az4--x-s3",
+            "amzn-s3-demo-app--use1-az4--x-s3",
+            "a--b--use1-az4--x-s3",
+            "app--use1-az4---x-s3",
+            "app--az--x-s3",
+            "-app--use1-az4--x-s3",
+        ] {
+            assert!(
+                parse_directory_bucket_zone(bad).is_err(),
+                "expected invalid directory bucket {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(
+            parse_directory_bucket_zone("app-1--use1-az4--x-s3").unwrap(),
+            "use1-az4"
+        );
+
+        // XML <Error xmlns="..."> attribute-aware detection.
+        let xml_with_xmlns =
+            br#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>SlowDown</Code><Message>retry</Message></Error>"#;
+        let err = detect_embedded_xml_error(xml_with_xmlns, 200, None).unwrap();
+        assert_eq!(err.code, "SlowDown");
+        assert_eq!(err.message, "retry");
+
+        // Case-insensitive & all-occurrence leak detection + redaction.
+        let multi_line = "X-Amz-S3Session-Token: [REDACTED]\nX-Amz-S3Session-Token: RAW_LEAK_2\n";
+        assert!(ensure_no_leaked_secrets(multi_line, &[]).is_err());
+        let redacted = redact_express_sensitive_material(multi_line, &["RAW_LEAK_2"]);
+        ensure_no_leaked_secrets(&redacted, &["RAW_LEAK_2"]).unwrap();
+
+        let xml_leak = "<SessionToken xmlns=\"urn:x\">RAW_XML_TOK</SessionToken>";
+        assert!(ensure_no_leaked_secrets(xml_leak, &[]).is_err());
+        let xml_redacted = redact_express_sensitive_material(xml_leak, &[]);
+        ensure_no_leaked_secrets(&xml_redacted, &["RAW_XML_TOK"]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_commit_response_drop_rejects_non_200_and_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1st connection: read request then close with clean EOF (server never committed).
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                drop(sock);
+            }
+            // 2nd connection: HTTP 500 error (server rejected).
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let endpoint = ExpressEndpointConfig::new("http", "us-east-1", "use1-az4", "rustfs.local")
+            .unwrap()
+            .with_transport_override(format!("http://{addr}"))
+            .unwrap();
+        let iam = ExpressCredentials::new("AKIAADMIN", "secret-admin", None).unwrap();
+        let client = S3ExpressClient::new(endpoint, iam, Duration::from_secs(5)).unwrap();
+        let session = ExpressSessionCredentials::new(
+            "data--use1-az4--x-s3",
+            None,
+            "ASIATEST",
+            "secret",
+            "tok",
+            "2099-01-01T00:05:00Z",
+            1,
+            u64::MAX,
+            None,
+        )
+        .unwrap();
+        assert_eq!(session.mode, None);
+
+        let eof_err = client
+            .put_object(
+                "data--use1-az4--x-s3",
+                "obj",
+                b"payload".to_vec(),
+                &session,
+                &ExpressPutOptions {
+                    stream_fault: ExpressStreamFaultHook::PostCommitResponseDrop,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("EOF before 200 must fail PostCommitResponseDrop");
+        assert_eq!(eof_err.code, "PostCommitDropUnconfirmed");
+
+        let http500_err = client
+            .put_object(
+                "data--use1-az4--x-s3",
+                "obj",
+                b"payload".to_vec(),
+                &session,
+                &ExpressPutOptions {
+                    stream_fault: ExpressStreamFaultHook::PostCommitResponseDrop,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("HTTP 500 must fail PostCommitResponseDrop");
+        assert_eq!(http500_err.code, "PostCommitDropUnconfirmed");
 
         let _ = server.await;
     }

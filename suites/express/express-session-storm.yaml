@@ -16,6 +16,13 @@ workloadProfiles:
   express-session-storm:
     objects: 96
     concurrency: 64
+    payloadDistribution:
+      - sizeBytes: 0
+        weight: 15
+      - sizeBytes: 4096
+        weight: 45
+      - sizeBytes: 8388608
+        weight: 40
 scenarios:
   - name: express-session-storm
     repetitions: 1
