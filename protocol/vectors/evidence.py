@@ -7,6 +7,7 @@ from protocol.cross_node import origins
 from protocol.evidence import all_passed, positive_int
 from protocol.tables.smoke import SmokeFailure
 from .readback import digest, readback_receipts, vector_counts
+from .serial_evidence import serial_receipts
 
 
 def vector_history(data):
@@ -196,6 +197,8 @@ def vector_case_complete(key, check, data, history, scheduled):
     if (data["cross_node"] is not (len(endpoints) > 1) or check.get("failure") or check.get("inconclusive")
             or any(r["node"] not in endpoints for r in history)):
         return False
+    if key != "vectors-race" and not serial_receipts(key, data, history, check):
+        return False
     if key == "vectors-bounds":
         expected = {"1": 200, "10000": 200, "0": 400, "10001": 400}
         return (check["0"] == check["4097"] == check["float64"] == 400
@@ -253,12 +256,14 @@ def vector_samples(samples, k):
     return True
 
 
-def recall_complete(data, calls, scheduled):
+def recall_complete(data, calls, scheduled, *, history=None):
     indexes = data["indexes"]
     rows, count, k = data["rows"], data["queries_per_scope"], data["top_k"]
     threshold = data["min_mean_recall_at_k_per_scope"]
     if (set(indexes) != {"cosine", "euclidean"} or not positive_int(count) or not 0 <= threshold <= 1
             or scheduled and (rows, data["dimension"], count, k, threshold) != (1024, 16, 8, 10, 0.95)
+            or not isinstance(data.get("requests"), list) or history is not None and history != data["requests"]
+            or calls != Counter((r["operation"], r["http_status"]) for r in data["requests"])
             or calls["QueryVectors", 200] != 4*count or calls["GetIndex", 404] != 2
             or calls["GetVectors", 200] != 2*math.ceil(rows/100)):
         return False
@@ -272,7 +277,7 @@ def recall_complete(data, calls, scheduled):
                     or not threshold <= group["recall_at_k"] <= 1
                     or not math.isclose(group["recall_at_k"], sum(s["hits"] for s in samples)/(count*k))):
                 return False
-    return True
+    return serial_receipts("s3-vectors-recall", data, data["requests"])
 
 
 def quality_receipts(data, history):

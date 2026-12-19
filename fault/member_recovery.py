@@ -191,13 +191,25 @@ class Controller:
         window['status'] = 'passed'
 
 
+def checkpoint(path, report, *, recovering):
+    try:
+        save(path, report)
+    except (OSError, KeyboardInterrupt) as exc:
+        if not recovering:
+            raise
+        report['failures'].append({'phase': 'recovery-evidence', 'error': describe(exc)})
+        if isinstance(exc, KeyboardInterrupt):
+            report['interrupted'] = True
+
+
 def invoke(args, root, report, action, nodes=()):
     path = root / 'fixtures.json'
     flags = [value for u in args.endpoint for value in ('--endpoint', u)] if action == 'prepare' else []
     flags += [value for n in nodes for value in ('--node', str(n))]
     row = {'action': action, 'nodes': nodes or ALL, 'started_at': now(), 'status': 'running'}
     report['steps'].append(row)
-    save(root / 'summary.json', report)
+    recovering = report['phase'] == 'recover' or action in ('reconcile', 'cleanup')
+    checkpoint(root / 'summary.json', report, recovering=recovering)
     try:
         command = [sys.executable, '-m', 'protocol.cross_node', action, '--state', str(path), *flags]
         result = subprocess.run(command, capture_output=True, text=True, timeout=args.phase_timeout)
@@ -212,7 +224,7 @@ def invoke(args, root, report, action, nodes=()):
         raise
     finally:
         row['finished_at'] = now()
-        save(root / 'summary.json', report)
+        checkpoint(root / 'summary.json', report, recovering=recovering)
 
 
 def member_trial(args, root, report, nodes):
@@ -240,7 +252,7 @@ def member_trial(args, root, report, nodes):
             report['failures'].append({'phase': name, 'error': describe(exc)})
             if isinstance(exc, KeyboardInterrupt):
                 report['interrupted'] = True
-        save(summary, report)
+        checkpoint(summary, report, recovering=report['phase'] == 'recover')
 
     def complete_upload():
         options = {'Key': key, 'UploadId': target['UploadId']}

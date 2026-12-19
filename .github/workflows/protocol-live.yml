@@ -505,7 +505,7 @@ jobs:
         run: |
           rc=0
           python3 -m protocol.qualification run --case deployment-quorum --run-id "$RUN_ID" --output target/distributed/quorum || rc=$?
-          python3 -m protocol.qualification inspect "target/distributed/quorum/$RUN_ID"
+          python3 -m protocol.qualification inspect --case deployment-quorum "target/distributed/quorum/$RUN_ID"
           exit "$rc"
       - name: Check session and policy lifecycle
         if: ${{ !cancelled() }}

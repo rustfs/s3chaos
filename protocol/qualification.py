@@ -20,7 +20,8 @@ from fault.evidence import PROCESS_SCENARIOS, mixed_complete, mixed_readback, pr
 from protocol.cross_node import save
 from protocol.evidence import all_passed
 from protocol.oidc.evidence import oidc_complete, oidc_ranges
-from protocol.tables.evidence import engine_exchanges, engines_complete, publication_complete, table_race_complete
+from protocol.tables.evidence import (engine_exchanges, engines_complete, maintenance_complete, publication_complete,
+                                      table_race_complete)
 from protocol.vectors.evidence import (quality_complete, quality_receipts, readback_receipts, recall_complete,
                                        vector_case_complete, vector_history)
 from protocol.data_smoke import CHECKS, now, valid_evidence, validate_summary
@@ -59,6 +60,19 @@ def prerequisites(case):
     required = [override if key == "S3CHAOS_ENDPOINT" and override and os.getenv(override) else key
                 for key in case["env"]]
     missing = [key for key in required if not os.getenv(key)]
+    if case["id"] == "oidc-console-distributed" and "TARGET" not in missing:
+        # The native worker clears inherited protocol variables and imports the saved target's bindings.
+        key = "RUSTFS_PROTOCOL_OIDC_BACKENDS"
+        try:
+            base = os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config"
+            config = read(Path(base) / "s3chaos/targets.json")
+            source = config["targets"][os.environ["TARGET"]]["protocol"]["oidc"][key]
+            names = [part.strip() for part in os.environ[source].split(",")]
+            if (not 2 <= len(set(names)) == len(names) <= 32
+                    or not all(re.fullmatch("[a-zA-Z0-9_.-]{1,63}", name) for name in names)):
+                missing.append(key)
+        except (KeyError, TypeError, ValueError, OSError):
+            missing.append(key)
     for name in case["packages"]:
         try:
             metadata.version(name)
@@ -113,20 +127,52 @@ def evidence_file(directory, case):
     return directory / "result.json"
 
 
+def native_run_id(directory):
+    with (directory / "stdout.log").open("rb") as log:
+        header = log.readline(256).decode("ascii", errors="replace").strip()
+    match = re.fullmatch(r"Run: ([a-zA-Z0-9][a-zA-Z0-9_.-]*)", header)
+    return match[1] if match else None
+
+
+def native_complete(case, data, root):
+    record = data["record"]
+    if (not root or not record["id"] or record["id"] != native_run_id(root)
+            or record["kind"] != data["kind"] or record["state"] != "finished"
+            or type(record["exitCode"]) is not int or record["exitCode"] != 0
+            or record["result"] != "passed" or data["result"] != "passed" or data["artifactResult"] != "passed"):
+        return False
+    summary = data["summary"]
+    if case["domain"] == "fault":
+        return (data["kind"] == "fault" and summary["artifactValidation"] == "passed"
+                and data["cleanup"]["status"] == "cleaned")
+    # The saved-target CLI runs an individual OIDC case with the custom profile.
+    if case["domain"] == "oidc":
+        suite, profile = "rustfs-oidc-keycloak", "custom"
+    else:
+        suite, profile = {"native-smoke": ("rustfs-smoke", "smoke"),
+                          "native-regression": ("rustfs-full-regression", "full")}[case["id"]]
+    rows = summary["caseResults"]
+    if (data["kind"] != "protocol" or summary["suite"] != suite or summary["profile"] != profile
+            or not rows or summary["status"] != "passed" or data["cleanup"]["succeeded"] is not True
+            or data["cleanup"]["leftovers"] or summary["caseReports"] != [r["report"] for r in rows]
+            or len({r["caseId"] for r in rows}) != len(rows)
+            or (profile == "custom" and [r["caseId"] for r in rows] != [case["id"]])):
+        return False
+    verdict = read(root / "certification.json")
+    metrics, counts = verdict["metrics"], verdict["summary"]
+    return (verdict["status"] == "PASS" and metrics["artifact_validation_valid"] is True
+            and metrics["run_id"] == summary["runId"] and metrics["suite"] == suite
+            and metrics["profile"] == profile and metrics["cleanup_succeeded"] is True
+            and metrics["cleanup_leftovers"] == metrics["expected_divergence_cases"] == metrics["not_run_cases"] == 0
+            and counts["total_checks"] == counts["passed"] == len(rows) and counts["skipped"] == counts["failed"] == 0
+            and all(r["outcome"] == "passed" and r["cleanupSucceeded"] is True for r in rows))
+
+
 def complete(case, data, history, *, scheduled=True, root=None):
     """Require the selected operation, complete subresults and cleanup alongside a zero exit."""
     key = case["id"]
     if case["runner"] == "native":
-        if (data["result"] != "passed" or data["artifactResult"] != "passed"
-                or data["record"]["state"] != "finished" or data["record"]["exitCode"] != 0):
-            return False
-        if case["domain"] == "fault":
-            return (data["kind"] == "fault" and data["summary"]["artifactValidation"] == "passed"
-                    and data["cleanup"]["status"] == "cleaned")
-        rows = data["summary"]["caseResults"]
-        return (data["kind"] == "protocol" and data["cleanup"]["succeeded"] is True
-                and rows and all(r["outcome"] == "passed" and r["cleanupSucceeded"] is True
-                                 and (case["domain"] != "oidc" or r["caseId"] == key) for r in rows))
+        return native_complete(case, data, root)
     if data.get("status") != "passed" or any(data.get(k) for k in ("failure", "cleanup_failure", "error")):
         return False
     if case["runner"] == "oidc":
@@ -197,7 +243,7 @@ def complete(case, data, history, *, scheduled=True, root=None):
                     and sorted(r["status"] for r in bucket["create_race"]) == [200, 409]
                     and sorted(r["status"] for r in bucket["delete_race"]) == [204, 404])
         if key == "tables-maintenance":
-            return bool(data["expired_snapshot"] and data["shared_files_retained"] and data["compaction"])
+            return maintenance_complete(data, history)
         return engines_complete(data) and engine_exchanges(data, history)
     if (not vector_history(data) or len({r["request_id"] for r in history}) != len(history)
             or any(r["retries"] != 0 or r["http_status"] not in (200, 400, 404)
@@ -206,7 +252,7 @@ def complete(case, data, history, *, scheduled=True, root=None):
         return False
     calls = Counter((r["operation"], r["http_status"]) for r in history)
     if key == "s3-vectors-recall":
-        return data["case"] == key and recall_complete(data, calls, scheduled)
+        return data["case"] == key and recall_complete(data, calls, scheduled, history=history)
     if key == "s3-vectors-quality":
         checks = data["trials"]
         if (not quality_complete(data, scheduled) or not quality_receipts(data, history)
@@ -387,10 +433,12 @@ def inspect(path, cases, expected=None, *, require_oidc=False):
             raise ValueError("OIDC inspection requires a lifecycle report")
         manifest = read(path / "manifest.json")
         plan = manifest["plan"]
-        if not plan or len(set(plan)) != len(plan) or not set(plan) <= cases.keys():
+        if (not isinstance(plan, list) or not plan or len(set(plan)) != len(plan)
+                or not set(plan) <= cases.keys() or set(plan) != manifest["exits"].keys()
+                or set(plan) != manifest["sha256"].keys()):
             raise ValueError("invalid case list")
         if expected is not None and plan != expected:
-            raise ValueError("case selection does not match the requested profile")
+            raise ValueError("run plan does not match the requested selection")
         rows = []
         for key in plan:
             code = manifest["exits"].get(key)
@@ -401,11 +449,12 @@ def inspect(path, cases, expected=None, *, require_oidc=False):
                     result.update(status="incomplete", reason="evidence digest differs from the manifest")
             rows.append({"id": key, "exit_code": code if type(code) is int else None, **result})
         run_id = manifest["run_id"]
-        if not re.fullmatch("[a-f0-9]{32}", run_id) or manifest["status"] != "finished":
+        if (not re.fullmatch("[a-f0-9]{32}", run_id) or manifest["status"] != "finished"
+                or (re.fullmatch("[a-f0-9]{32}", path.name) and run_id != path.name)):
             raise ValueError("run is incomplete")
         return snapshot(run_id, rows)
     if expected is not None:
-        raise ValueError("a profile requires a run directory")
+        raise ValueError("case selection requires a run directory")
     data = read(path)
     if require_oidc:
         required = {c["id"].removeprefix("oidc-") for c in cases.values() if c["runner"] == "oidc"}
@@ -486,13 +535,22 @@ def launch(case, directory, progress):
                 raise
         if native:
             # Only a run ID emitted by this invocation may select a native report.
-            with output.open("rb") as log:
-                header = log.readline(256).decode("ascii", errors="replace").strip()
-            match = re.fullmatch(r"Run: ([a-zA-Z0-9][a-zA-Z0-9_.-]*)", header)
-            if match:
+            run_id = native_run_id(directory)
+            if run_id:
                 with (directory / "result.json").open("xb") as result:
-                    report = subprocess.run(["s3chaos", "report", match[1], "--json"], stdout=result, stderr=stderr)
+                    report = subprocess.run(["s3chaos", "report", run_id, "--json"], stdout=result, stderr=stderr)
                     code = code or report.returncode
+                if not code and case["domain"] != "fault":
+                    try:
+                        data = read(directory / "result.json")
+                        if data["record"]["id"] != run_id or data["kind"] != "protocol":
+                            return 1
+                        # Validate before the native artifact tree is moved off the runner.
+                        with (directory / "certification.json").open("xb") as cert:
+                            code = subprocess.run(["s3chaos", "protocol-cert-verdict", data["artifactRoot"],
+                                                   "--strict-exit"], stdout=cert, stderr=stderr).returncode
+                    except (ValueError, KeyError, TypeError):
+                        return 1
     return code
 
 
@@ -558,7 +616,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("show").add_argument("name", choices=cases)
-    for action in ("list", "plan", "doctor", "run"):
+    for action in ("list", "plan", "doctor", "run", "inspect"):
         cmd = commands.add_parser(action)
         group = cmd.add_mutually_exclusive_group()
         group.add_argument("--case", choices=cases)
@@ -567,18 +625,23 @@ def main(argv=None):
         if action == "run":
             cmd.add_argument("--output", type=Path, default=Path("target/qualification"))
             cmd.add_argument("--run-id", help="fresh 32-character lowercase hexadecimal run ID")
-    check = commands.add_parser("inspect")
-    check.add_argument("paths", type=Path, nargs="+")
-    scope = check.add_mutually_exclusive_group()
-    scope.add_argument("--profile", choices=PROFILES)
-    scope.add_argument("--require-oidc", action="store_true", help="require every OIDC lifecycle case in each report")
-    check.add_argument("--output", type=Path)
+        if action == "inspect":
+            cmd.add_argument("paths", type=Path, nargs="+")
+            group.add_argument("--require-oidc", action="store_true",
+                               help="require every OIDC lifecycle case in each report")
+            cmd.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     if args.action == "show":
         print(json.dumps(cases[args.name], indent=2))
         return 0
+    scoped = args.case or args.profile or args.domain
+    plan = selected(cases, args.domain, args.profile, args.case, listing=args.action == "list")
+    if not plan:
+        parser.error("empty selection")
     if args.action == "inspect":
-        expected = [c["id"] for c in selected(cases, profile=args.profile)] if args.profile else None
+        if args.require_oidc and args.profile:
+            parser.error("--require-oidc cannot be combined with --profile")
+        expected = [c["id"] for c in plan] if scoped else None
         try:
             reports = [inspect(p, cases, expected, require_oidc=args.require_oidc) for p in args.paths]
             result = reports[0] if len(reports) == 1 else snapshot(None, [r for x in reports for r in x["cases"]])
@@ -592,9 +655,6 @@ def main(argv=None):
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
             print("Cannot verify the selected evidence or create the requested output.", file=sys.stderr)
             return 1
-    plan = selected(cases, args.domain, args.profile, args.case, listing=args.action == "list")
-    if not plan:
-        parser.error("empty selection")
     if args.action == "list":
         for c in plan:
             print(c["id"], c["domain"], c["profile"], c["goal"], sep="\t")
@@ -602,7 +662,7 @@ def main(argv=None):
     if args.action == "plan":
         print(json.dumps({"estimated_minutes": sum(c["minutes"] for c in plan), "cases": plan}, indent=2))
         return 0
-    if args.action == "run" and not (args.case or args.profile or args.domain):
+    if args.action == "run" and not scoped:
         parser.error("select a case, domain or profile before running")
     checks = {c["id"]: prerequisites(c) for c in plan}
     if args.action == "doctor" or any(checks.values()):

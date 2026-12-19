@@ -1,13 +1,16 @@
-"""Validate saved Iceberg race, replay and cross-engine results."""
+"""Validate saved Iceberg catalog, maintenance, race and cross-engine results."""
 
 from collections import Counter
 import hashlib
 import json
 import re
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from protocol.cross_node import OWNER, origins
 from protocol.evidence import positive_int
+from .catalog import COMPACTION_REQUEST, EXPIRATION_REQUEST
+from .smoke import SmokeFailure
 
 
 def http_receipts(requests):
@@ -18,7 +21,6 @@ def http_receipts(requests):
 
 def table_race_complete(data, requests, *, replay_only):
     """Reconstruct the race from the wire receipts, the write model and each node's readbacks."""
-    from uuid import UUID
     from protocol.cross_node import require
     from protocol.tables.commits import validate_replay
 
@@ -236,6 +238,78 @@ def table_race_complete(data, requests, *, replay_only):
         batch([0], "DELETE", path, 204)
         batch([0], "HEAD", path, 404)
     return cursor == len(requests) and len(seen) == len(snapshots) and data["readbacks"] == reads
+
+
+def _maintenance_snapshots(data):
+    """Expiration removes the first snapshot, but its data file still belongs to the second."""
+    expired = data["expired_snapshot"]
+    retained, compacted = data["history"]
+    rows = [{"id": i, "value": f"event_{i}"} for i in (1, 2)]
+    seen = set()
+    parent = None
+    files = re.compile(re.escape(data["location"]) + r"/data/[\w.-]+\.parquet")
+    for snapshot, expected in ((expired, rows[:1]), (retained, rows), (compacted, rows)):
+        sid = snapshot["id"]
+        inventory = snapshot["files"]
+        if (not positive_int(sid) or sid in seen or snapshot["parent"] != parent
+                or parent is not None and not positive_int(snapshot["parent"])
+                or snapshot["rows"] != expected or not all(positive_int(r["id"]) for r in snapshot["rows"])
+                or not all(files.fullmatch(path) and positive_int(count) for path, count in inventory.items())
+                or sum(inventory.values()) != len(expected)):
+            return False
+        seen.add(sid)
+        parent = sid
+    before, after = retained["files"], compacted["files"]
+    counts = data["compaction"]
+    return (expired["files"].items() <= before.items() and data["shared_files_retained"] == sorted(expired["files"])
+            and positive_int(counts["files_before"]) and positive_int(counts["files_after"])
+            and counts["files_before"] == len(before) and counts["files_after"] == len(after)
+            and len(after) < len(before) and before.keys().isdisjoint(after))
+
+
+def maintenance_complete(data, history):
+    """Recheck both committed maintenance operations, their reloads and the owned fixture's removal."""
+    try:
+        failures = ("primary_failure", "failure", "cleanup_failure", "error", "actual_scan_exception")
+        if (data["case"] != "maintenance" or data["status"] != "passed" or data["phase"] != "finished"
+                or data["cleanup"] != "passed" or any(data.get(k) for k in failures) or not http_receipts(history)):
+            return False
+        endpoint, = origins(data["endpoints"], 1)
+        host = urlsplit(endpoint).netloc
+        run, bucket, ns = data["run_id"], data["warehouse"], data["namespace"]
+        location = f"s3://{bucket}/test-{run}/events"
+        if (not re.fullmatch("[a-f0-9]{32}", run) or ns != "s3chaos_" + run
+                or not re.fullmatch("[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket)
+                or data["prefix"] != f"test-{run}/" or data["location"] != location
+                or str(UUID(data["table_uuid"])) != data["table_uuid"] or not _maintenance_snapshots(data)):
+            return False
+
+        # RustFS can publish a manifest under the table or in the catalog's managed metadata directory.
+        managed = re.escape(f"s3://{bucket}/.rustfs-table/warehouses/") + r"[\w-][\w.-]*/namespaces/" + ns + "/tables/events"
+        manifest = rf"({re.escape(location)}|{managed})/metadata/[\w.-]+\.avro"
+        if data["compaction_manifest_scheme"] != "s3" or not re.fullmatch(manifest, data["compaction_manifest_list"]):
+            return False
+
+        namespaces = f"/iceberg/v1/{bucket}/namespaces"
+        namespace = namespaces + "/" + ns
+        tables = namespace + "/tables"
+        table = tables + "/events"
+        maintenance = table + "/maintenance/metadata"
+        expected = [("POST", namespaces, 200), ("GET", namespace, 200), ("POST", tables, 200),
+                    ("GET", table, 200), ("POST", table, 200), ("POST", table, 200), ("GET", table, 200)]
+        for body in (EXPIRATION_REQUEST, COMPACTION_REQUEST):
+            if history[len(expected)]["request_sha256"] != hashlib.sha256(json.dumps(body).encode()).hexdigest():
+                return False
+            expected += [("POST", maintenance, 200), ("GET", table, 200)]
+        expected += [("GET", namespace, 200), ("GET", tables, 200), ("GET", table, 200),
+                     ("DELETE", table, 204), ("HEAD", table, 404),
+                     ("DELETE", namespace, 204), ("HEAD", namespace, 404)]
+        return ([(r["method"], r["path"], r["status"]) for r in history] == expected
+                and len({r["request_id"] for r in history}) == len(history)
+                and all(r["node"] == host and isinstance(r["operation_id"], str)
+                        and isinstance(r["request_id"], str) and r["request_id"] for r in history))
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, SmokeFailure):
+        return False
 
 
 def engines_complete(data):

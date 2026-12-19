@@ -409,8 +409,8 @@ def epoch(args, directory, seed, duration, records, samples, publish):
             report['baseline'] = recovery.wait_members(active[0], args.endpoint, None, None, args.transition_timeout)
         cross.create(path, state, active[0])
         if fault:
-            waiting = True
             publish('awaiting-outage')
+            waiting = True
             recovery.transition('stop', args.fault_node, args.transition_timeout)
             recovery.wait_state(fault, 'refused', args.transition_timeout)
             offline = time.monotonic()
@@ -435,9 +435,17 @@ def epoch(args, directory, seed, duration, records, samples, publish):
         report['failures'].append(describe(exc))
         interrupted = isinstance(exc, KeyboardInterrupt)
     finally:
-        if waiting:
+        def checkpoint(write, *values):
+            nonlocal interrupted
             try:
-                publish('awaiting-recovery')
+                write(*values)
+            except (OSError, KeyboardInterrupt) as exc:
+                interrupted |= isinstance(exc, KeyboardInterrupt)
+                report['failures'].append('recovery evidence: ' + describe(exc))
+
+        if waiting:
+            checkpoint(publish, 'awaiting-recovery')
+            try:
                 requested = time.monotonic()
                 recovery.transition('start', args.fault_node, args.transition_timeout)
                 recovery.wait_state(fault, 'ready', args.transition_timeout)
@@ -448,8 +456,8 @@ def epoch(args, directory, seed, duration, records, samples, publish):
                 report['membership_recovery_seconds'] = time.monotonic() - requested
             except Exception as exc:
                 report['failures'].append('recovery: ' + describe(exc))
-        publish('verification')
-        save(path, state)
+        checkpoint(publish, 'verification')
+        checkpoint(save, path, state)
         for endpoint in args.endpoint:
             for service in SERVICES:
                 inspection = {'endpoint': endpoint, 'service': service, 'status': 'failed'}
@@ -462,7 +470,7 @@ def epoch(args, directory, seed, duration, records, samples, publish):
                     inspection.update(error=describe(exc))
                     report['failures'].append(service + ' readback: ' + describe(exc))
                 report['verified'].append(inspection)
-                save(directory / 'readback.json', report)
+                checkpoint(save, directory / 'readback.json', report)
         if 'pending_append' in state:
             heads = [check['reconciliation'].get('observed_head') for check in report['verified']
                      if check['service'] == 'iceberg']

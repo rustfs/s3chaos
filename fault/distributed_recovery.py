@@ -265,14 +265,21 @@ def verify_report(report, journal):
         during = report['during']
         expected = {urlsplit(url).netloc for url in nodes}
         live = expected - ({target} if outage else set())
+        drives = [drive for ids in baseline['drives'].values() for drive in ids]
         if (report['mode'] not in ('control', 'outage') or report['status'] != 'passed'
                 or report['phase'] != 'finished' or report['recovery'] != 'ready' or len(survivors) != 3
+                or any(report.get(k) for k in ('error', 'recovery_error', 'cleanup_error',
+                                               'reconciliation_error', 'evidence_errors'))
                 or report['restored'] != baseline or not baseline['deployment_id']
                 or baseline['members'] != dict.fromkeys(expected, 'online')
                 or during['deployment_id'] != baseline['deployment_id']
                 or set(baseline['drives']) != expected or not all(baseline['drives'].values())
+                or not all(isinstance(ids, list) for ids in baseline['drives'].values())
+                or len(set(drives)) != len(drives) or not all(isinstance(d, str) and d for d in drives)
                 or during['drives'] != {k: baseline['drives'][k] for k in live}
-                or {k for k, state in during['members'].items() if state == 'online'} != live
+                or set(during['members']) != expected
+                or not all(during['members'][k] == 'online' for k in live)
+                or (outage and during['members'][target] not in ('offline', 'absent'))
                 or window['node'] != fault or window['expected'] != ('refused' if outage else 'ready')
                 or window['samples'] < 2 or window['first_mismatch'] is not None
                 or journal['endpoints'] != nodes or journal['phase'] != 'cleaned'
@@ -280,12 +287,13 @@ def verify_report(report, journal):
             return False
         if journal['resources'] != dict.fromkeys(('s3', 'namespace', 'table', 'vectors'), 'deleting'):
             return False
-        advance, verify = report['steps'][2:4]
-        times = [datetime.fromisoformat(t) for t in (window['started_at'], advance['started_at'], advance['finished_at'],
-                                                     verify['started_at'], verify['finished_at'], window['finished_at'])]
-        if times != sorted(times) or times[0] >= times[-1] or any(t.tzinfo is None for t in times):
+        steps = report['steps']
+        times = [datetime.fromisoformat(step[field]) for step in steps for field in ('started_at', 'finished_at')]
+        start, end = (datetime.fromisoformat(window[field]) for field in ('started_at', 'finished_at'))
+        if (any(t.tzinfo is None for t in times) or times != sorted(times)
+                or not times[3] <= start <= times[4] or not times[7] <= end <= times[8] or start >= end):
             return False
-        if not acknowledged_stages(journal, report['steps'][0], advance):
+        if not acknowledged_stages(journal, steps[0], steps[2]):
             return False
         plan = [('prepare', 'prepared'), ('verify', 'prepared'), ('advance', 'advanced'),
                 ('verify', 'advanced'), ('verify', 'advanced'), ('cleanup', 'cleaned')]
@@ -317,8 +325,16 @@ def run(args, directory):
     def publish(phase):
         report['phase'] = phase
         pending = directory / 'summary.tmp'
-        pending.write_text(json.dumps(report, indent=2) + '\n')
-        pending.replace(directory / 'summary.json')
+        try:
+            pending.write_text(json.dumps(report, indent=2) + '\n')
+            pending.replace(directory / 'summary.json')
+        except (OSError, KeyboardInterrupt) as exc:
+            # Fail closed before an outage. Once recovery starts, keep attempting
+            # restoration and readback even if the controller cannot write.
+            if not recovering or phase == 'finished':
+                raise
+            report['status'] = 'failed'
+            report.setdefault('evidence_errors', []).append({'phase': phase, 'error': type(exc).__name__})
 
     def invoke(action, flags=()):
         step = {'action': action, 'started_at': timestamp(), 'arguments': list(flags)}
@@ -342,6 +358,7 @@ def run(args, directory):
     expected = 'refused' if args.mode == 'outage' else 'ready'
     observer = args.endpoint[int(survivors[0]) - 1]
     outage_requested = False
+    recovering = False
     try:
         publish('preflight')
         for endpoint in args.endpoint:
@@ -350,8 +367,8 @@ def run(args, directory):
         invoke('prepare', [item for url in args.endpoint for item in ('--endpoint', url)])
         invoke('verify')
         if args.mode == 'outage':
-            outage_requested = True
             publish('awaiting-outage')
+            outage_requested = True
             transition('stop', args.fault_node, args.transition_timeout)
             wait_state(target, expected, args.transition_timeout)
         missing = urlsplit(target).netloc if outage_requested else None
@@ -373,6 +390,7 @@ def run(args, directory):
     except (Exception, KeyboardInterrupt) as exc:
         report.update(status='failed', error=str(exc) or type(exc).__name__)
     finally:
+        recovering = True
         if outage_requested or 'window' in report:
             try:
                 if outage_requested:

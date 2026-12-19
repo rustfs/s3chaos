@@ -14,7 +14,7 @@ python -m protocol.qualification doctor --case vectors-pages
 python -m unittest protocol.test_qualification
 ```
 
-`doctor` checks the local environment, installed packages, executable paths and direct node addresses. It lists missing or invalid variable names without printing values. Workers check service behavior with real requests. For native targets, use the existing [saved target workflow](../README.md#daily-workflow), including its deployment fingerprint and capability checks.
+`doctor` checks the local environment, installed packages, executable paths and direct node addresses. It lists missing or invalid variable names without printing values. Workers check service behavior with real requests. For `oidc-console-distributed`, map the backend list on the saved target with `--oidc-env RUSTFS_PROTOCOL_OIDC_BACKENDS=LAB_BACKENDS` and export `LAB_BACKENDS` with the distinct comma-separated proxy labels. For native targets, use the existing [saved target workflow](../README.md#daily-workflow), including its deployment fingerprint and capability checks.
 
 ```bash
 s3chaos list cases --kind protocol
@@ -76,7 +76,7 @@ python -m fault.mixed --endpoint "$NODE_1" --endpoint "$NODE_2" \
   --endpoint "$NODE_3" --endpoint "$NODE_4" --trials 3 --duration 3600 --contend
 ```
 
-The first line of `run` prints the new private directory under `target/qualification` or `--output`. The launcher records the ordered case list, process exit codes and SHA-256 digests in `manifest.json`. A case directory holds its worker logs and JSON evidence. The native worker retains its original s3chaos run and a copy of its report. Review the native run with `s3chaos report RUN_ID --json`, repeat it with `s3chaos reproduce RUN_ID` and request its recorded cleanup with `s3chaos cleanup RUN_ID`.
+The first line of `run` prints the new private directory under `target/qualification` or `--output`. The launcher records the ordered case list, process exit codes and SHA-256 digests in `manifest.json`. A case directory holds its worker logs and JSON evidence. The native worker retains its original s3chaos run and a copy of its report. Native protocol runs also execute `protocol-cert-verdict --strict-exit` on the original artifact tree and store the verdict in `certification.json`. Inspection checks the process run ID, suite, profile, individual results and cleanup against these records. Review the native run with `s3chaos report RUN_ID --json`, repeat it with `s3chaos reproduce RUN_ID` and request its recorded cleanup with `s3chaos cleanup RUN_ID`.
 
 For a failed SDK case, inspect the failed step number, matching request range and worker log, correct any missing prerequisites and run `python -m protocol.qualification run --case CASE_ID` again. A new directory keeps both attempts. The workers remove owned fixtures on normal completion. After interruption, confirm ownership from the original worker state and inspect cleanup before repeating a case. Retain evidence and use [the data check instructions](../README.md#sdk-checks-for-s3-tables-iceberg-and-s3-vectors) and the worker-specific guides for incomplete cleanup. Never infer ownership from a bucket name alone.
 
@@ -85,13 +85,15 @@ For a failed SDK case, inspect the failed step number, matching request range an
 ```bash
 python -m protocol.qualification inspect "$RUN_DIR"
 python -m protocol.qualification inspect "$RUN_DIR" --output local-view.json
+python -m protocol.qualification inspect --domain vectors --profile release "$VECTOR_RUN_DIR"
+python -m protocol.qualification inspect --case deployment-quorum "$QUORUM_RUN_DIR"
 python -m protocol.qualification inspect "$SDK_SUMMARY" "$VECTOR_RESULT" --output selected-view.json
 s3chaos console --root "$RUN_DIR"
 ```
 
 Expand **Qualification**. Filter cases, review estimates and commands, and choose **Follow artifact root** to read `qualification-view.json` every five seconds. The launcher publishes progress at case boundaries and refreshes running summaries. Workers that emit a single final JSON document show detailed observations after completion. **Open a local qualification-view.json** reads a saved view in the browser. **Evidence & rerun** displays request status counts, recent HTTP methods and codes, failed step numbers, fault phases, membership and drive counts, consistency checks and timing or recall metrics when recorded. The command comes from the case directory. The Console remains read-only.
 
-The view omits raw response bodies, paths, endpoint names, credential values and arbitrary error strings. Keep original artifacts private. For an SDK summary with integer request counts, retain the adjacent `requests.jsonl`. A single worker result can be inspected separately. Only a full launcher directory proves which subprocesses executed. Review requires the original artifacts and rejects the display view as input. File digests detect changes relative to the saved manifest. Preserve the manifest in trusted storage.
+The view omits raw response bodies, paths, endpoint names, credential values and arbitrary error strings. Keep original artifacts private. For an SDK summary with integer request counts, retain the adjacent `requests.jsonl`. A single worker result can be inspected separately. Only a full launcher directory proves which subprocesses executed. Repeat the selectors used for `run` when inspecting a required selection. Every supplied directory must match that ordered case list exactly. Review requires the original artifacts and rejects the display view as input. File digests detect changes relative to the saved manifest. Preserve the manifest in trusted storage.
 
 ## Release SDK gate
 

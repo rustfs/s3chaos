@@ -23,6 +23,8 @@ def stage(endpoint, warehouse, bucket, record, checkpoint):
     record.update(owner={'s3chaos-owner': uuid4().hex}, namespace=name, warehouse=warehouse, bucket=bucket, operations=[], observations=[])
     checkpoint()
     with closing(make_catalog(endpoint, warehouse, REGION)) as catalog:
+        record["namespace_requested"] = True
+        checkpoint()
         catalog.create_namespace(name, properties=record["owner"])
         record["owns_namespace"] = True
         checkpoint()

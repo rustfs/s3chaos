@@ -39,10 +39,12 @@ def field_status(client, arn):
 
 
 def wait_active(client, arn, deadline):
+    polls = 0
     while True:
         state = field_status(client, arn)
+        polls += 1
         if state == "ACTIVE":
-            return
+            return polls
         if state != "BUILDING":
             raise VectorMismatch("Text configuration disappeared during build")
         if time.monotonic() >= deadline:
@@ -101,12 +103,17 @@ def verify_search(client, arn, expected):
     return results
 
 
-def text_lifecycle(nodes, target, arn, report, restart, *, background_rows=8193, timeout=600):
-    client = nodes[0]
+def text_rows(background_rows=8193):
     # RustFS limits one text backfill batch to 4096 rows. Fill several batches to observe live changes.
     rows = [record("z-near", 0, "stone"), record("y-both", 1, "amber"), record("a-text", 30, "ember ember"),
             record("gone", 3, "ochre"), record("excluded", 0, "ember ember ember", "excluded")]
     rows.extend(record(f"doc-{i}", 10, "sand", "background") for i in range(background_rows))
+    return rows
+
+
+def text_lifecycle(nodes, target, arn, report, restart, *, background_rows=8193, timeout=600):
+    client = nodes[0]
+    rows = text_rows(background_rows)
     for offset in range(0, len(rows), 500):
         check_status(client.put_vectors(**target, vectors=rows[offset:offset+500]))
     expected = {row["key"]: row for row in rows}
@@ -141,7 +148,7 @@ def text_lifecycle(nodes, target, arn, report, restart, *, background_rows=8193,
             build["after_mutations"] = field_status(client, arn)
             if initial != "BUILDING" or build["after_mutations"] != "BUILDING":
                 report["inconclusive"] = "BUILDING did not surround all mutations"
-        wait_active(client, arn, started + timeout)
+        build["active_polls"] = wait_active(client, arn, started + timeout)
         build.update(final="ACTIVE", elapsed_seconds=time.monotonic()-started)
         build["search"] = verify_search(client, arn, expected)
         if cycle == 0:

@@ -58,6 +58,23 @@ def cleanup(endpoint, probes, failure):
     ns = probes['namespace']
     owner = probes['owner']['s3chaos-owner']
     observations = probes['observations']
+    if probes.get('namespace_requested') and not probes.get('owns_namespace'):
+        # An interrupted CreateNamespace precedes every table and index request.
+        from pyiceberg.exceptions import NoSuchNamespaceError
+        try:
+            with closing(make_catalog(endpoint, probes['warehouse'], REGION)) as catalog:
+                try:
+                    properties = catalog.load_namespace_properties(ns)
+                except NoSuchNamespaceError:
+                    probes['namespace_recovery'] = 'absent'
+                    return
+                require(properties.get('s3chaos-owner') == owner, 'namespace owner changed')
+                catalog.drop_namespace(ns)
+                require((ns,) not in catalog.list_namespaces(), 'namespace still visible')
+                probes['namespace_recovery'] = 'removed'
+        except Exception as exc:
+            failure('cleanup-namespace', exc)
+        return
     if probes.get('owns_namespace'):
         try:
             with closing(make_catalog(endpoint, probes['warehouse'], REGION)) as catalog:
@@ -117,7 +134,12 @@ def run(nodes, root):
                   probes=probes, cleanup='not_run')
 
     def checkpoint():
-        save(path, report)
+        try:
+            save(path, report)
+        except (OSError, KeyboardInterrupt) as exc:
+            if not recovering:
+                raise
+            report['failures'].append(dict(phase='recovery-evidence', error=type(exc).__name__))
 
     def failure(phase, exc):
         item = dict(phase=phase, error=type(exc).__name__)
@@ -129,6 +151,7 @@ def run(nodes, root):
     endpoint = nodes[0]
     baseline = None
     requested = []
+    recovering = False
     observers = {}
     try:
         report['initial'] = cluster_view(endpoint)
@@ -153,8 +176,10 @@ def run(nodes, root):
             validate_survivors(nodes, report['survivors'])
             service_quorum.writers(catalog, vectors, probes, endpoint, checkpoint)
     except (Exception, KeyboardInterrupt) as exc:
+        recovering = True
         failure('trial', exc)
     finally:
+        recovering = True
         for node, observer in observers.items():
             report['windows'][node].update(end_ns=time_ns(), samples=observer.samples,
                                            first_mismatch=observer.first_mismatch)
@@ -188,7 +213,7 @@ def run(nodes, root):
     except Exception as exc:
         report['status'] = 'failed'
         failure('verification', exc)
-    checkpoint()
+    save(path, report)
     return report
 
 

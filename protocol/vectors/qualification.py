@@ -233,6 +233,7 @@ def bounds(nodes, bucket, report, _restart_dir):
         tags = {"s3chaos-owner": uuid4().hex}
         try:
             label = str(dimension) if kind == "float32" else kind
+            report.setdefault("invalid_indexes", {})[label] = {"index": name, "ownership_tag": tags}
             report[label] = expect_error(client.create_index, invalid, 400, **target, tags=tags,
                                          dataType=kind, dimension=dimension, distanceMetric="euclidean")
         except Exception as exc:

@@ -138,7 +138,7 @@
     "cases": [
       {"id": "oidc-console-login", "goal": "The sign-in callback creates a usable Console session.", "command": "s3chaos run protocol --target \"$TARGET\" --suite oidc-keycloak --case oidc-console-login", "minutes": 4, "profile": "regression"},
       {"id": "oidc-console-isolation", "goal": "Two concurrent users retain independent Console identities.", "command": "s3chaos run protocol --target \"$TARGET\" --suite oidc-keycloak --case oidc-console-isolation", "minutes": 4, "profile": "regression"},
-      {"id": "oidc-console-distributed", "goal": "One Console session works across the configured distributed deployment.", "command": "s3chaos run protocol --target \"$TARGET\" --suite oidc-keycloak --case oidc-console-distributed", "minutes": 4, "profile": "regression"},
+      {"id": "oidc-console-distributed", "resources": "Saved Keycloak target with RUSTFS_PROTOCOL_OIDC_BACKENDS mapped to distinct backend names.", "goal": "One Console session works across the configured distributed deployment.", "command": "s3chaos run protocol --target \"$TARGET\" --suite oidc-keycloak --case oidc-console-distributed", "minutes": 4, "profile": "regression"},
       {"id": "oidc-web-identity-basic", "goal": "Web identity credentials enforce the configured S3 permissions.", "command": "s3chaos run protocol --target \"$TARGET\" --suite oidc-keycloak --case oidc-web-identity-basic", "minutes": 4, "profile": "regression"}
     ]
   },

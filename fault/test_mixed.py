@@ -120,6 +120,15 @@ class MixedTests(unittest.TestCase):
                     mixed.check_s3(client, state)
 
     def test_restore_is_requested_if_a_stop_operation_did_not_produce_an_outage(self):
+        for failure in (None, 'awaiting-recovery', 'verification'):
+            with self.subTest(failure=failure):
+                self.check_restore(failure)
+
+    def check_restore(self, failure):
+        def publish(phase):
+            if phase == failure:
+                raise OSError(28, 'no space')
+
         args = SimpleNamespace(endpoint=[f'http://node{i}:9000' for i in range(4)], fault_node=4,
                                large_mib=1, metrics_url=[], transition_timeout=5)
         with TemporaryDirectory() as directory, patch.dict(os.environ, S3CHAOS_TABLE_WAREHOUSE='test',
@@ -130,11 +139,13 @@ class MixedTests(unittest.TestCase):
                 patch.object(mixed, 'workload') as worker, patch.object(mixed, 'verify', return_value={}) as verify, \
                 patch.object(mixed.cross, 'cleanup_vectors'), patch.object(mixed.cross, 'cleanup_table'), \
                 patch.object(mixed.cross, 'cleanup_bucket'):
-            report = mixed.epoch(args, Path(directory) / 'case', 1, 1, [], [], lambda p: None)
+            report = mixed.epoch(args, Path(directory) / 'case', 1, 1, [], [], publish)
             self.assertEqual(change.call_args_list, [call('stop', 4, 5), call('start', 4, 5)])
             worker.assert_not_called()
             self.assertEqual(verify.call_count, 12)
-            self.assertEqual(report['failures'], ['TimeoutError'])
+            errors = ['TimeoutError'] + (['recovery evidence: OSError'] if failure else [])
+            self.assertEqual(report['failures'], errors)
+            self.assertEqual(report['cleanup'], dict.fromkeys(mixed.SERVICES, 'passed'))
             self.assertEqual(report['workload_seconds'], 0)
 
     def test_competing_appends_reject_multiple_winners_and_stale_planning(self):

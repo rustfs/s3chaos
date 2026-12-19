@@ -44,6 +44,16 @@ def lifecycle_report(*names):
         if node:
             events[-1]["node"] = node
 
+    def sdk(op, node, actor, service, path, status, method="GET"):
+        start = 2 * len(events)
+        record(op, node, status, method, actor=actor, service=service, path=path,
+               started_ns=start, finished_ns=start+1, retries=0)
+
+    def login(provider):
+        record("authorize", "a", 302, provider=provider)
+        record("keycloak_login", None, 302, "POST", provider=provider, path="/login", redirect_path="/return")
+        record("callback", "a", 302, provider=provider)
+
     def discovery():
         for node in NODES:
             record("providers", node, default_visible=True, provider_ids=["default", "secondary"])
@@ -61,7 +71,11 @@ def lifecycle_report(*names):
     versions = [1, 1]
     for name in names or CASES:
         start = len(events)
+        if name in ("sessions", "providers", "rotation"):
+            login("default")
+            login("secondary" if name == "providers" else "default")
         for actor in OIDC_ACTORS[name]:
+            provider = "secondary" if actor == "secondary-provider" else "default"
             if name == "switch":
                 record("authorize", "a", 302, provider="default")
                 record("keycloak_login", None, 302, "POST", provider="default", path="/login", redirect_path="/return")
@@ -82,39 +96,43 @@ def lifecycle_report(*names):
                 probe("recovery", 10, 400)
                 probe("recovery", 13, 302)
                 discovery()
-            elif actor not in ("node-restarted-without-keycloak", "expired", "restored-key-provider"):
-                provider = "secondary" if actor == "secondary-provider" else "default"
-                record("authorize", "a", 302, provider=provider)
-                record("keycloak_login", None, 302, "POST", provider=provider, path="/login", redirect_path="/return")
-                record("callback", "a", 302, provider=provider)
-                if actor not in ("valid-console-session", "new-authentication-after-recovery"):
-                    record("logout", "a", 302, provider=provider)
+            elif actor not in ("expired", "restored-key-provider", "issued-before-rotation", "issued-after-rotation",
+                               "first-browser", "second-browser", "secondary-provider", "primary-provider"):
+                login(provider)
+            writable = actor in ("expanded-claim", "secondary-provider", "writer-console",
+                                 "writer-sts", "new-sts-through-restarted-node")
+            owner = int(writable and actor != "expanded-claim")
+            write = 200 if writable else 403
+            bucket, peer = ("/writer", "/reader") if owner else ("/reader", "/writer")
             for node in NODES:
                 if actor == "expired":
-                    record("list_objects_v2", node, 400, actor=actor)
+                    sdk("list_objects_v2", node, actor, "s3", bucket, 400)
                     continue
-                writable = actor in ("expanded-claim", "secondary-provider", "writer-console",
-                                     "writer-sts", "new-sts-through-restarted-node")
-                write = 200 if writable else 403
-                for status in (200, 403):
-                    record("list_objects_v2", node, status, actor=actor)
-                    record("get_object", node, status, actor=actor)
-                record("delete_object", node, 403, "DELETE", actor=actor)
-                record("put_object", node, write, "PUT", actor=actor)
-                owner = int(writable and actor != "expanded-claim")
+                for path, status in ((bucket, 200), (peer, 403)):
+                    sdk("list_objects_v2", node, actor, "s3", path, status)
+                    sdk("get_object", node, actor, "s3", path + "/event", status)
+                sdk("delete_object", node, actor, "s3", bucket + "/event", 403, "DELETE")
+                sdk("put_object", node, actor, "s3", bucket + "/event", write, "PUT")
                 versions[owner] += int(writable)
                 ids = [f"v{i}" for i in range(versions[owner])]
                 record("verify_side_effects", node, actor="fixture-owner", delete_markers=0, versions=versions[owner],
                        verified_sha256=str(owner + 1) * 64, version_changed=writable,
                        version_ids=ids, current_version=ids[-1])
                 if name == "services":
-                    for op, status in [("get_table_bucket", 200), ("GET table", 200), ("GET table", 403),
-                                       ("POST table", write), ("GET table", 200), ("get_object", 200),
-                                       ("get_object", 403)]:
-                        record(op, node, status, "POST" if op == "POST table" else "GET", actor=actor)
+                    sdk("get_table_bucket", node, actor, "s3tables", "/buckets/test", 200)
+                    for path, method, status in [(bucket, "GET", 200), (peer, "GET", 403),
+                                                 (bucket, "POST", write), (bucket, "GET", 200)]:
+                        record(method + " table", node, status, method, actor=actor,
+                               path="/iceberg/v1/test/namespaces" + path + "/tables/events")
+                    sdk("get_object", node, actor, "s3", bucket + "/file.parquet", 200)
+                    sdk("get_object", node, actor, "s3", peer + "/file.parquet", 403)
                     for op, status in [("get_vector_bucket", 200), ("get_index", 200), ("get_index", 403),
                                        ("get_vectors", 403), ("put_vectors", write), ("get_vectors", 200)]:
-                        record(op, node, status, "POST", actor=actor)
+                        sdk(op, node, actor, "s3vectors", "/" + op.title().replace("_", ""), status, "POST")
+            if actor not in ("valid-console-session", "expired", "issued-before-rotation",
+                             "new-authentication-after-recovery") and name != "recovery" and name != "refresh" \
+                    and not actor.endswith("-sts"):
+                record("logout", "a", 302, provider=provider)
         results[name] = dict(status="passed", first_request=start, requests=len(events) - start)
     return dict(status="passed", requests=events, cleanup="passed", fixtures="cleaned", cases=results,
                 test_browser_sessions=[2, 1, 0], policy_phase="restored-claim", key_provider=dict(cleanup="passed"),
@@ -260,13 +278,15 @@ class QualificationTests(unittest.TestCase):
         def worker(case, directory, progress):
             root = directory / "worker"
             root.mkdir()
-            report = sdk_result() | {"endpoints": NODES[:1], "requests": 5}
+            from protocol.s3.test_evidence import recording
+            report = sdk_result() | {"endpoints": NODES[:1]}
             report["checks"][0]["request_end"] = 3
             report["checks"][1].update(request_start=3, request_end=5)
-            q.save(root / "summary.json", report)
             signed = request() | {"endpoint": NODES[0], "operation": "presigned"}
             read = signed | {"method": "GET", "operation": "get_object", "host": "node1:9000"}
-            history = [signed, signed | {"method": "GET"}, read, signed | {"method": "POST"}, read]
+            calls = [signed, signed | {"method": "GET"}, read, signed | {"method": "POST"}, read]
+            report, history = recording(report, calls)
+            q.save(root / "summary.json", report)
             (root / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in history))
             progress()
             return 0
@@ -277,6 +297,17 @@ class QualificationTests(unittest.TestCase):
             root = parent / run_id
             data = q.inspect(root, self.cases, ["s3-presign"])
             self.assertEqual(data["counts"], {"passed": 1})
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(q.main(["inspect", "--case", case["id"], str(root)]), 0)
+                self.assertEqual(q.main(["inspect", "--case", "deployment-quorum", str(root)]), 1)
+                self.assertEqual(q.main(["inspect", "--domain", "s3", "--profile", "release", str(root)]), 1)
+            manifest = q.read(root / "manifest.json")
+            for change in ({"run_id": "b" * 32}, {"exits": manifest["exits"] | {"unplanned": 0}},
+                           {"sha256": {}}, {"plan": [case["id"], case["id"]]}):
+                q.save(root / "manifest.json", manifest | change)
+                with self.assertRaises(ValueError):
+                    q.inspect(root, self.cases)
+            q.save(root / "manifest.json", manifest)
             self.assertNotIn("PRIVATE-DATA", (root / q.VIEW).read_text())
             with self.assertRaises(ValueError):
                 q.inspect(root, self.cases, ["s3-presign", "vectors-race"])
@@ -398,6 +429,34 @@ class QualificationTests(unittest.TestCase):
             epoch["cleanup"]["s3"] = "failed"
             q.save(folder / "readback.json", epoch)
             self.assertFalse(q.mixed_readback(root, data))
+
+    def test_outage_rejects_topology_changes_conflicting_errors_and_reordered_readback(self):
+        from fault.distributed_recovery import verify_report
+        report, journal = distributed_report()
+        report["mode"] = "outage"
+        report["window"]["expected"] = "refused"
+        during = report["during"] = deepcopy(report["baseline"])
+        target = NODES[-1][7:]
+        del during["drives"][target]
+        for state in ("offline", "absent"):
+            during["members"][target] = state
+            self.assertTrue(verify_report(report, journal))
+        for change in ("extra-node", "unknown", "drive", "early-verify", "cleanup_error", "evidence_errors"):
+            altered = deepcopy(report)
+            if change == "extra-node":
+                altered["during"]["members"]["extra"] = "offline"
+            elif change == "unknown":
+                altered["during"]["members"][target] = "unknown"
+            elif change == "drive":
+                for view in ("baseline", "during", "restored"):
+                    for member in altered[view]["drives"]:
+                        altered[view]["drives"][member] = ["duplicate"]
+            elif change == "early-verify":
+                altered["steps"][4]["started_at"] = altered["steps"][0]["started_at"]
+            else:
+                altered[change] = "unexpected failure"
+            with self.subTest(change=change):
+                self.assertFalse(verify_report(altered, journal))
 
     def test_control_requires_a_matching_journal_and_complete_readback(self):
         data, journal = distributed_report()
@@ -638,6 +697,19 @@ class QualificationTests(unittest.TestCase):
             with self.subTest(changes=changes), patch.dict(entry, changes):
                 self.assertFalse(q.complete(case, data, data["requests"]))
 
+    def test_oidc_access_cannot_precede_login_or_use_the_wrong_bucket(self):
+        for name in OIDC_ACTORS:
+            data = lifecycle_report(name)
+            history = data["requests"]
+            history[4:] = sorted(history[4:], key=lambda r: "actor" not in r)
+            with self.subTest(name=name):
+                self.assertFalse(q.complete(self.cases["oidc-" + name], data, history))
+        data = lifecycle_report("sessions")
+        own, peer = [r for r in data["requests"] if r["operation"] == "get_object"][:2]
+        for changed in ({"path": own["path"]}, {"service": "s3vectors"}, {"finished_ns": peer["started_ns"]-1}):
+            with self.subTest(changed=changed), patch.dict(peer, changed):
+                self.assertFalse(q.complete(self.cases["oidc-sessions"], data, data["requests"]))
+
     def test_oidc_requires_real_operations_on_each_node_and_verified_effects(self):
         for op, mutation in [("providers", {"node": NODES[1]}), ("get_object", {"node": NODES[1]}),
                              ("delete_object", {"status": 200}), ("get_object", {"method": ""}),
@@ -654,16 +726,57 @@ class QualificationTests(unittest.TestCase):
                 row = q.review(self.cases["oidc-services"], Path("report.json"), document=data)
                 self.assertEqual(row["status"], "incomplete")
 
-    def test_native_report_must_match_the_selected_oidc_case(self):
-        case = self.cases["oidc-console-login"]
-        row = dict(caseId=case["id"], outcome="passed", cleanupSucceeded=True)
-        data = dict(kind="protocol", result="passed", artifactResult="passed",
-                    record=dict(state="finished", exitCode=0), summary=dict(caseResults=[row]), cleanup=dict(succeeded=True))
-        self.assertTrue(q.complete(case, data, []))
-        for changes in ({"caseId": "oidc-console-isolation"}, {"outcome": "capability-skipped"},
-                        {"cleanupSucceeded": False}):
-            data["summary"]["caseResults"] = [row | changes]
-            self.assertFalse(q.complete(case, data, []))
+    def test_inspect_requires_the_same_domain_and_profile_as_launch(self):
+        plan = [c["id"] for c in q.selected(self.cases, "vectors", "release")]
+        self.assertGreater(len(plan), 1)
+        with patch.object(q, "inspect", return_value={"cases": [{"status": "passed"}]}) as checked, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(q.main(["inspect", "--domain", "vectors", "--profile", "release", "run"]), 0)
+            checked.assert_called_once_with(Path("run"), self.cases, plan, require_oidc=False)
+
+    def test_native_oidc_checks_the_saved_backend_binding(self):
+        case = self.cases["oidc-console-distributed"]
+        key = "RUSTFS_PROTOCOL_OIDC_BACKENDS"
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+                "TARGET": "example", "XDG_CONFIG_HOME": folder, key: "one,two"}):
+            config = Path(folder) / "s3chaos/targets.json"
+            config.parent.mkdir()
+            self.assertIn(key, q.prerequisites(case))
+            q.save(config, {"targets": {"example": {"protocol": {"oidc": {key: "SAVED_NODES"}}}}})
+            for nodes, ok in (("", False), ("one, one", False), ("one,two", True)):
+                os.environ["SAVED_NODES"] = nodes
+                self.assertEqual(key not in q.prerequisites(case), ok)
+
+    def test_native_reports_match_the_process_suite_and_certified_cases(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "stdout.log").write_text("Run: original\n")
+            for key, suite, profile in [("native-regression", "rustfs-full-regression", "full"),
+                                        ("native-smoke", "rustfs-smoke", "smoke"),
+                                        ("oidc-console-login", "rustfs-oidc-keycloak", "custom")]:
+                case = self.cases[key]
+                row = dict(caseId=key, outcome="passed", cleanupSucceeded=True, report="case-report.json")
+                data = dict(kind="protocol", result="passed", artifactResult="passed",
+                            record=dict(id="original", state="finished", kind="protocol", exitCode=0, result="passed"),
+                            summary=dict(suite=suite, runId="inner", profile=profile, status="passed",
+                                         caseResults=[row], caseReports=[row["report"]]),
+                            cleanup=dict(succeeded=True, leftovers=[]))
+                cert = dict(status="PASS", metrics=dict(artifact_validation_valid=True, run_id="inner", suite=suite,
+                            profile=profile, cleanup_succeeded=True, cleanup_leftovers=0, expected_divergence_cases=0,
+                            not_run_cases=0), summary=dict(total_checks=1, passed=1, skipped=0, failed=0))
+                q.save(root / "certification.json", cert)
+                self.assertTrue(q.complete(case, data, [], root=root))
+                for other in ("native-smoke", "native-regression", "oidc-console-isolation"):
+                    if other != key:
+                        self.assertFalse(q.complete(self.cases[other], data, [], root=root))
+                for changes in ({"outcome": "capability-skipped"}, {"cleanupSucceeded": False}, {"report": "other"}):
+                    altered = data | {"summary": data["summary"] | {"caseResults": [row | changes]}}
+                    self.assertFalse(q.complete(case, altered, [], root=root))
+                altered = data | {"record": data["record"] | {"id": "stale"}}
+                self.assertFalse(q.complete(case, altered, [], root=root))
+                for change in ({"run_id": "different"}, {"artifact_validation_valid": False}, {"cleanup_leftovers": 1}):
+                    q.save(root / "certification.json", cert | {"metrics": cert["metrics"] | change})
+                    self.assertFalse(q.complete(case, data, [], root=root))
 
     def test_quality_requires_the_requested_search_groups(self):
         sample = dict(passed=True, count=8, success=8, samples=[{"recall_at_k": 1.0}] * 8, overlap=True, mean_recall=1)

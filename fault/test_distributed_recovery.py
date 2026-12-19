@@ -50,6 +50,22 @@ class DistributedRecoveryTests(unittest.TestCase):
         report = json.loads((path / 'summary.json').read_text())
         return status, calls, wait.call_args_list, report
 
+    def test_failed_progress_write_cannot_prevent_restart_or_reconciliation(self):
+        write = Path.write_text
+
+        def full(path, text, *args, **kwargs):
+            if path.name == 'summary.tmp' and json.loads(text)['phase'] in ('awaiting-recovery', 'reconcile'):
+                raise OSError(28, 'no space')
+            return write(path, text, *args, **kwargs)
+
+        with patch.object(Path, 'write_text', full), patch.object(runner, 'transition') as control:
+            status, calls, _, report = self.trial(samples=['refused', 'refused'])
+        self.assertEqual(status, 1)
+        self.assertEqual([c.args[:2] for c in control.call_args_list], [('stop', 4), ('start', 4)])
+        self.assertEqual([action for action, _ in calls[-2:]], ['reconcile', 'cleanup'])
+        self.assertEqual(report['recovery'], 'ready')
+        self.assertEqual(report['evidence_errors'][0]['phase'], 'awaiting-recovery')
+
     def test_outage_verifies_survivors_and_recovered_node(self):
         status, calls, wait, report = self.trial(samples=['refused', 'refused'])
         self.assertEqual(status, 0)

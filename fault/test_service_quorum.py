@@ -97,7 +97,35 @@ class DeploymentQuorumTest(TestCase):
             with self.subTest(name=name, value=value), self.assertRaises(job.RecoveryFailure):
                 job.validate_survivors(self.nodes, probes | {self.nodes[0]: probes[self.nodes[0]] | {name: value}})
 
+    def test_interrupted_namespace_creation_is_reconciled_before_cleanup(self):
+        from fault import deployment_quorum as job
+        from pyiceberg.exceptions import NoSuchNamespaceError
+
+        for outcome in ('owned', 'absent', 'foreign', 'unconfirmed', 'still-present'):
+            catalog = Mock()
+            catalog.create_namespace.side_effect = TimeoutError()
+            probes = {}
+            with patch.object(quorum, 'make_catalog', return_value=catalog), self.assertRaises(TimeoutError):
+                quorum.stage(self.nodes[0], 'w', 'v', probes, Mock())
+            self.assertTrue(probes['namespace_requested'])
+            if outcome in ('absent', 'unconfirmed'):
+                catalog.load_namespace_properties.side_effect = (NoSuchNamespaceError if outcome == 'absent' else TimeoutError)
+            else:
+                catalog.load_namespace_properties.return_value = {} if outcome == 'foreign' else probes['owner']
+            catalog.list_namespaces.return_value = [(probes['namespace'],)] if outcome == 'still-present' else []
+            failure = Mock()
+            with self.subTest(outcome=outcome), patch.object(job, 'make_catalog', return_value=catalog):
+                job.cleanup(self.nodes[0], probes, failure)
+                catalog.load_namespace_properties.assert_called_once_with(probes['namespace'])
+                self.assertEqual(catalog.drop_namespace.called, outcome in ('owned', 'still-present'))
+                self.assertEqual(failure.called, outcome not in ('owned', 'absent'))
+
     def test_failed_second_stop_still_restores_and_reads_all_members(self):
+        for full in (False, True):
+            with self.subTest(full=full):
+                self.check_second_stop(full)
+
+    def check_second_stop(self, full):
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from fault import deployment_quorum as job
@@ -108,8 +136,14 @@ class DeploymentQuorumTest(TestCase):
         def control(action, node, timeout):
             if action == 'stop' and node == 3:
                 raise TimeoutError('delivered but no reply')
+            if full and action == 'start' and node == 3:
+                raise TimeoutError()
 
-        with TemporaryDirectory() as temp, patch.dict(job.os.environ, S3CHAOS_TABLE_WAREHOUSE='w',
+        def save(path, report):
+            if full and report['failures'] and report['failures'][-1]['phase'] == 'restart-3':
+                raise OSError(28, 'no space')
+
+        with TemporaryDirectory() as temp, patch.object(job, 'save', save), patch.dict(job.os.environ, S3CHAOS_TABLE_WAREHOUSE='w',
                 S3CHAOS_VECTOR_BUCKET='v'), patch.object(job, 'cluster_view', return_value=self.view), \
                 patch.object(job, 'wait_state'), patch.object(job, 'ObserveWindow', return_value=MagicMock(__enter__=Mock(return_value=Mock(samples=1, first_mismatch=None)))), \
                 patch.object(job, 'transition', side_effect=control) as transitions, \
@@ -121,7 +155,9 @@ class DeploymentQuorumTest(TestCase):
         self.assertEqual([c.args[:2] for c in transitions.call_args_list],
                          [('stop', 4), ('stop', 3), ('start', 3), ('start', 4)])
         self.assertEqual([c.args[0] for c in inspect.call_args_list], self.nodes)
-        self.assertEqual([f['phase'] for f in report['failures']][:2], ['trial', 'recovery'])
+        phases = ['trial', 'restart-3', 'recovery-evidence', 'recovery'] if full else ['trial', 'recovery']
+        self.assertEqual([f['phase'] for f in report['failures']][:len(phases)], phases)
+        self.assertEqual(report['cleanup'], 'passed')
 
     def test_split_sets_and_missing_fault_observations_fail(self):
         from fault import deployment_quorum as job

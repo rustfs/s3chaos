@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import quote, urlsplit
 
+from protocol.s3.conditional import part_checksum
 from protocol.s3.evidence import check_names, check_nodes, complete_checks
 from protocol.s3.fixture import checksum
 from protocol.s3.objects import BOUNDARY_KEY, OBJECT_CASES
@@ -38,6 +39,133 @@ def object_request(node, key, payload, method, hosted=False):
     return row
 
 
+def recording(data, calls, entries=None):
+    """Wrap a case's requests in the fixture receipts emitted by the CLI."""
+    case, nodes = data['case'], data['endpoints']
+    bucket = data.get('bucket', 'source')
+
+    def operation(op, method='GET', status=200, node=nodes[0], **params):
+        return call(node, op, method=method, http_status=status, params=dict(Bucket=bucket, **params),
+                    path='/' + bucket + ('/' + params['Key'] if 'Key' in params else ''),
+                    code='404' if status == 404 else None, outcome='rejected' if status == 404 else 'acknowledged')
+
+    setup = [operation('head_bucket', 'HEAD', 404), operation('create_bucket', 'PUT'),
+             operation('put_bucket_tagging', 'PUT')]
+    if case in ('s3-conditional', 's3-versioning', 's3-multipart', 's3-multipart-race'):
+        setup.append(operation('put_bucket_versioning', 'PUT', VersioningConfiguration={'Status': 'Enabled'}))
+        setup.extend(operation('get_bucket_versioning', node=n) for n in nodes)
+    if case == 's3-bucket-race':
+        setup.append(operation('put_object', 'PUT', Key='sentinel'))
+    checks = [dict(c, request_start=c['request_start']+len(setup), request_end=c['request_end']+len(setup))
+              for c in data['checks']]
+    tail = [operation('get_bucket_tagging'), operation('list_multipart_uploads'), operation('list_object_versions')]
+    if entries is None:
+        if case == 's3-multipart-race':
+            entries = []
+        elif case in ('s3-listing', 's3-listing-large'):
+            size = 1003 if case == 's3-listing-large' else 9
+            entries = [dict(Key=f'list/{i:04d}') for i in range(size - 1)] + [dict(Key='list/later')]
+        else:
+            names = {'s3-bucket': ['logging-sentinel'], 's3-bucket-race': ['sentinel'],
+                     's3-presign': ['form/upload.txt', 'signed/空间 +?#%'], 's3-select': ['input.csv'],
+                     's3-virtual': ['style/data'], 's3-sse-c': ['encrypted']}
+            entries = [dict(Key=k) for k in names[case]]
+    for start in range(0, len(entries), 1000):
+        page = entries[start:start+1000]
+        tail.extend(operation('delete_objects', 'POST', Delete={'Objects': page[i:i+64]})
+                    for i in range(0, len(page), 64))
+        tail.append(operation('list_object_versions'))
+    tail += [operation('delete_bucket', 'DELETE', 204), operation('head_bucket', 'HEAD', 404)]
+    history = []
+    for i, r in enumerate(setup + calls + tail):
+        status = r.get('http_status', 200)
+        history.append(dict({'http_status': status, 'outcome': 'acknowledged', 'retries': 0,
+                             'expected_status': [status]} | r, operation_id=f'op-{i}', request_id=f'req-{i}'))
+    return dict(data, checks=checks, bucket=bucket, cleanup='passed', requests=len(history)), history
+
+
+def checked(data, calls):
+    return complete_checks(*recording(data, calls))
+
+
+def conditional_recording(nodes):
+    data = dict(case='s3-conditional', seed=17, rounds=2, checks=[{}, {}], endpoints=nodes)
+    names = check_names(data)
+    checks, calls, entries = [], [], []
+
+    def send(node, op, method, status=200, response=None, body=None, start=None, **params):
+        path = '/source'
+        if op != 'list_object_versions':
+            path += '/' + key
+            params['Key'] = key
+        t = 10 * len(calls) if start is None else start
+        r = call(node, op, method=method, http_status=status, path=path, params=dict(Bucket='source', **params),
+                 sent_ns=t, finished_ns=t+5, response=response or {}, outcome='rejected' if status >= 400 else 'acknowledged',
+                 code={412: 'PreconditionFailed', 404: 'NoSuchKey'}.get(status))
+        if body is not None:
+            r['body_sha256'] = r['params']['ChecksumSHA256'] = checksum(body)
+        calls.append(r)
+
+    for key in names:
+        _, index, mode = key.split('/')
+        index = int(index)
+        if mode == 'create':
+            rng = Random(data['seed'] + index)
+        readers = nodes[index:] + nodes[:index]
+        actors = readers[:2] if mode == 'delete' else readers
+        lost, multi = mode.startswith('lost-'), mode.endswith('complete')
+        first = readers[0]
+        row = dict(name=key, status='passed', seed=data['seed']+index, participants=actors, request_start=len(calls))
+        versions = []
+        condition = {'IfNoneMatch': '*'}
+        if not lost and mode != 'create':
+            original = rng.randbytes(512)
+            initial = dict(VersionId=key+'-old', ETag='old', ChecksumSHA256=checksum(original))
+            versions.append((initial, 512))
+            send(first, 'put_object', 'PUT', response=initial, body=original)
+            condition = {'IfMatch': 'old'}
+        bodies = [rng.randbytes(2048)] if lost else [rng.randbytes(4096+i) for i in range(len(actors))]
+        body = bodies[0]
+        if multi:
+            part = dict(ETag='part', ChecksumSHA256=checksum(body))
+            send(first, 'create_multipart_upload', 'POST', response=dict(UploadId='id'))
+            send(first, 'upload_part', 'PUT', response=part, body=body, UploadId='id', PartNumber=1)
+            params = dict(UploadId='id', MultipartUpload={'Parts': [dict(part, PartNumber=1)]})
+        latest = dict(VersionId=key+'-new', ETag='new', ChecksumSHA256=part_checksum([body]) if multi else checksum(body))
+        versions.append((latest, len(body)))
+        start = 10 * len(calls)
+        if not lost:
+            row.update(marker=None, responses=[200] + [412] * (len(actors)-1))
+            for i in reversed(range(1, len(actors))):
+                if mode == 'delete':
+                    row.update(marker='marker', responses=[200, 204])
+                    send(actors[i], 'delete_object', 'DELETE', 204, dict(DeleteMarker=True, VersionId='marker'), start=start)
+                    entries.append(dict(Key=key, VersionId='marker'))
+                else:
+                    send(actors[i], 'put_object', 'PUT', 412, body=bodies[i], start=start, **condition)
+        else:
+            row.update(verified_before_retry=True, responses=[200, 200 if multi else 412])
+        for attempt in range(2 if lost else 1):
+            if multi:
+                send(readers[attempt], 'complete_multipart_upload', 'POST', response=latest,
+                     start=None if attempt else start, **params, **({} if lost else condition))
+            else:
+                send(readers[attempt], 'put_object', 'PUT', 412 if attempt else 200, None if attempt else latest,
+                     body, None if attempt else start, **condition)
+            for n in readers:
+                send(n, 'list_object_versions', 'GET', Prefix=key)
+                for result, size in reversed(versions):
+                    send(n, 'get_object', 'GET', response=dict(result, ContentLength=size), VersionId=result['VersionId'])
+                if mode == 'delete':
+                    send(n, 'get_object', 'GET', 404)
+                else:
+                    send(n, 'get_object', 'GET', response=dict(latest, ContentLength=len(body)))
+        row.update(versions=[v['VersionId'] for v, _ in versions], request_end=len(calls))
+        entries.extend(dict(Key=key, VersionId=v) for v in row['versions'])
+        checks.append(row)
+    return recording(dict(data, checks=checks), calls, entries)
+
+
 class EvidenceTests(unittest.TestCase):
     def test_bucket_inventory_ranges_and_logging(self):
         endpoints = ['http://a:9000', 'http://b:9000']
@@ -57,15 +185,21 @@ class EvidenceTests(unittest.TestCase):
                     history.append(call(endpoints[0], 'put_bucket_logging', params=dict(Bucket='source', BucketLoggingStatus=state)))
                     history.extend(call(node, 'get_bucket_logging', params=dict(Bucket='source'), response=state)
                                    for node in endpoints)
+                target = dict(case='logging-target', endpoints=endpoints, checks=[], bucket=check['destination']['bucket'])
+                _, history[start:] = recording(target, history[start:], [dict(Key='sentinel')])
             else:
-                history.extend(call(node, name) for node in endpoints)
+                op = 'head_bucket' if name == 'bucket/identity' else name
+                history.extend(call(node, op) for node in endpoints)
             data['checks'].append(dict(check, request_end=len(history)))
 
-        self.assertTrue(complete_checks(data, history))
+        self.assertTrue(checked(data, history))
         read = next(r for r in history if r['operation'] == 'get_bucket_logging' and r['endpoint'] == endpoints[-1])
+        target_head = next(r for r in reversed(history) if r['operation'] == 'head_bucket')
+        with patch.dict(target_head, path='/different-bucket'):
+            self.assertFalse(checked(data, history))
         state = read['response']
         read['response'] = {}
-        self.assertFalse(complete_checks(data, history))
+        self.assertFalse(checked(data, history))
         read['response'] = state
         for mutation in ('identity-only', 'one-node', 'cleanup', 'overlap', 'duplicate'):
             bad = deepcopy(data)
@@ -82,7 +216,7 @@ class EvidenceTests(unittest.TestCase):
             elif mutation == 'duplicate':
                 checks.append(checks[0])
             with self.subTest(mutation=mutation):
-                self.assertFalse(complete_checks(bad, history))
+                self.assertFalse(checked(bad, history))
 
     def test_boundary_binds_all_three_receipts_to_the_same_valid_key(self):
         data = dict(endpoints=NODES, bucket='source', seed=17)
@@ -107,27 +241,12 @@ class EvidenceTests(unittest.TestCase):
     def test_objects_need_distinct_receipts_and_consistent_status(self):
         data = dict(case='s3-objects', endpoints=NODES, checks=[], bucket='source')
         history = []
-        for op, method, status in [('head_bucket', 'HEAD', 404), ('create_bucket', 'PUT', 200),
-                                   ('put_bucket_tagging', 'PUT', 200)]:
-            n = len(history)
-            history.append(call(NODES[0], op, method=method, http_status=status, params=dict(Bucket='source'),
-                                path='/source', operation_id=f'op-{n}', request_id=f'req-{n}',
-                                code='404' if status == 404 else None,
-                                outcome='rejected' if status == 404 else 'acknowledged'))
-        for i, name in enumerate(check_names(data), start=3):
+        for i, name in enumerate(check_names(data)):
             data['checks'].append(dict(name=name, status='passed', request_start=i, request_end=i + 1))
-            history.append(call(NODES[0], name, operation_id=f'op-{i}', request_id=f'req-{i}'))
+            history.append(call(NODES[0], name))
         keys = [key for key, _ in OBJECT_CASES.values()]
         keys.extend(['conditions', 'destination', 'escaped-source', 'standard', 'tags'])
-        for op, method, status in [('get_bucket_tagging', 'GET', 200), ('list_multipart_uploads', 'GET', 200),
-                                   ('list_object_versions', 'GET', 200), ('delete_objects', 'POST', 200),
-                                   ('list_object_versions', 'GET', 200), ('delete_bucket', 'DELETE', 204),
-                                   ('head_bucket', 'HEAD', 404)]:
-            n = len(history)
-            history.append(call(NODES[0], op, method=method, http_status=status, params=dict(Bucket='source'),
-                                path='/source', operation_id=f'op-{n}', request_id=f'req-{n}', code='404' if status == 404 else None,
-                                outcome='rejected' if status == 404 else 'acknowledged'))
-        history[-4]['params']['Delete'] = dict(Objects=[dict(Key=key) for key in keys])
+        data, history = recording(data, history, [dict(Key=k) for k in keys])
         with patch('protocol.s3.evidence.check_nodes', return_value=True):
             self.assertTrue(complete_checks(data, history))
             self.assertFalse(complete_checks(data, history[:-1]))
@@ -216,16 +335,16 @@ class EvidenceTests(unittest.TestCase):
                    for payload, method, hosted in [(b'virtual', 'PUT', True), (b'virtual', 'GET', False),
                                                    (b'path', 'PUT', False), (b'path', 'GET', True)]]
         data = single('virtual', [node], history, host=history[0]['host'])
-        self.assertTrue(complete_checks(data, history))
+        self.assertTrue(checked(data, history))
         head = [call(node, 'head_bucket')]
-        self.assertFalse(complete_checks(single('virtual', [node], head, host=history[0]['host']), head))
+        self.assertFalse(checked(single('virtual', [node], head, host=history[0]['host']), head))
         for i, change in [(0, dict(host='node0:9000')), (1, dict(path='/style/data')),
                           (2, dict(body_sha256=checksum(b'virtual'))), (3, dict(operation='head_object')),
                           (3, dict(response=history[1]['response'])), (3, dict(method='HEAD'))]:
             with self.subTest(change=change), patch.dict(history[i], change):
-                self.assertFalse(complete_checks(data, history))
+                self.assertFalse(checked(data, history))
         with patch.dict(data['checks'][0], host='wrong'):
-            self.assertFalse(complete_checks(data, history))
+            self.assertFalse(checked(data, history))
 
     def test_sse_c_requires_https_missing_key_rejection_and_every_read(self):
         body = b'round trip after server-side encryption'
@@ -236,18 +355,18 @@ class EvidenceTests(unittest.TestCase):
             history = [object_request(nodes[0], 'encrypted', body, 'PUT'), denied]
             history.extend(object_request(node, 'encrypted', body, 'GET') for node in nodes)
             data = single('sse-c', nodes, history, etag=checksum(body))
-            self.assertTrue(complete_checks(data, history))
+            self.assertTrue(checked(data, history))
             for shortened in ([call(nodes[0], 'head_bucket')], history[:1] + history[2:], history[:-1]):
-                self.assertFalse(complete_checks(single('sse-c', nodes, shortened, etag=checksum(body)), shortened))
+                self.assertFalse(checked(single('sse-c', nodes, shortened, etag=checksum(body)), shortened))
             for i, change in [(0, dict(body_sha256='wrong')), (1, dict(http_status=200)),
                               (1, dict(code='BadRequest')), (1, dict(outcome='acknowledged')),
                               (-1, dict(method='HEAD')), (-1, dict(response=dict(ETag='wrong', ContentLength=39)))]:
                 with self.subTest(count=count, change=change), patch.dict(history[i], change):
-                    self.assertFalse(complete_checks(data, history))
+                    self.assertFalse(checked(data, history))
             data['endpoints'] = [n.replace('https:', 'http:') for n in nodes]
             for r in history:
                 r['endpoint'] = r['endpoint'].replace('https:', 'http:')
-            self.assertFalse(complete_checks(data, history))
+            self.assertFalse(checked(data, history))
 
     def test_races_require_actual_distinct_actors_and_all_observers(self):
         for nodes in (NODES[:2], NODES):
@@ -258,18 +377,18 @@ class EvidenceTests(unittest.TestCase):
                 history = [call(nodes[0], operations[0]), call(other, operations[1])]
                 history.extend(call(node, op) for node in nodes for op in reads)
                 data = single(case, nodes, history)
-                self.assertTrue(complete_checks(data, history))
+                self.assertTrue(checked(data, history))
                 with patch.dict(data, endpoints=list(reversed(nodes))):
-                    self.assertFalse(complete_checks(data, history))
+                    self.assertFalse(checked(data, history))
                 with patch.dict(history[1], host='wrong:9000'):
-                    self.assertFalse(complete_checks(data, history))
+                    self.assertFalse(checked(data, history))
                 for i in (1, -1):
                     with self.subTest(case=case, index=i), patch.dict(history[i], endpoint=nodes[0], host=history[0]['host']):
-                        self.assertFalse(complete_checks(data, history))
+                        self.assertFalse(checked(data, history))
                 for r in history:
                     r.update(endpoint=nodes[0], host=history[0]['host'])
-                self.assertFalse(complete_checks(data, history))
-                self.assertFalse(complete_checks(data | dict(endpoints=nodes[:1]), history))
+                self.assertFalse(checked(data, history))
+                self.assertFalse(checked(data | dict(endpoints=nodes[:1]), history))
 
     def test_presigned_requests_omit_host_but_sdk_reads_use_the_peer(self):
         for nodes in (NODES[:1], NODES[:2], NODES):
@@ -280,24 +399,55 @@ class EvidenceTests(unittest.TestCase):
                 history.append(call(nodes[-1], 'get_object'))
                 checks.append(dict(name=name, status='passed', request_start=start, request_end=len(history)))
             data = dict(case='s3-presign', checks=checks, endpoints=nodes)
-            self.assertTrue(complete_checks(data, history))
+            self.assertTrue(checked(data, history))
             with patch.dict(history[0], host='other'):
-                self.assertFalse(complete_checks(data, history))
+                self.assertFalse(checked(data, history))
             with patch.dict(history[-1], host=None):
-                self.assertFalse(complete_checks(data, history))
+                self.assertFalse(checked(data, history))
 
     def test_conditional_writer_rotation_and_receipts(self):
-        readers = NODES[1:] + NODES[:1]
-        evidence = dict(name='conditional/1/create', participants=readers, responses=[200, 412, 412, 412])
-        writes = [call(node, 'put_object', http_status=code, params={'IfNoneMatch': '*'})
-                  for node, code in zip(readers, evidence['responses'])]
-        calls = writes[::-1] + [call(n, op) for n in readers for op in ('list_object_versions', 'get_object')]
-        data = dict(endpoints=NODES)
-        self.assertTrue(check_nodes(data, evidence, calls))
-        self.assertFalse(check_nodes(data, evidence | dict(participants=NODES), calls))
-        self.assertFalse(check_nodes(data, evidence | dict(responses=[412, 200, 412, 412]), calls))
-        with patch.dict(writes[1], endpoint=readers[0]):
-            self.assertFalse(check_nodes(data, evidence, calls))
+        for nodes in (NODES[:2], NODES[:3], NODES):
+            data, history = conditional_recording(nodes)
+            self.assertTrue(complete_checks(data, history))
+            create, match, complete, delete, lost_put, lost_complete = data['checks'][6:]
+            start = create['request_start']
+            loser, winner = history[start], history[start+len(nodes)-1]
+            for row, edit in [
+                    (create, dict(participants=nodes)), (create, dict(versions=[])),
+                    (match, dict(seed=77)), (delete, dict(marker='other')),
+                    (lost_put, dict(verified_before_retry=False)),
+                    (loser, dict(sent_ns=winner['finished_ns'], finished_ns=winner['finished_ns']+1)),
+                    (loser, dict(code='WrongError')), (winner, dict(response={})),
+                    (winner, dict(body_sha256='wrong')), (winner['params'], dict(Key='other')),
+                    (history[match['request_start']+1]['params'], dict(IfMatch='other')),
+                    (history[complete['request_start']+2]['params'], dict(UploadId='other')),
+                    (history[lost_complete['request_end']-1]['response'], dict(VersionId='other')),
+                    (history[lost_put['request_start']+2]['response'], dict(ETag='other')),
+                    (history[-4]['params']['Delete']['Objects'][0], dict(VersionId='other')),
+            ]:
+                with self.subTest(nodes=len(nodes), edit=edit), patch.dict(row, edit):
+                    self.assertFalse(complete_checks(data, history))
+            with patch.dict(loser, http_status=200, outcome='acknowledged', code=None,
+                            response=winner['response'], expected_status=[200]), patch.dict(
+                    create, responses=[200] + [412] * (len(nodes)-2) + [200]):
+                self.assertFalse(complete_checks(data, history))
+            with patch.dict(loser, http_status=409, code='ConditionalRequestConflict'), patch.dict(
+                    create, responses=[200] + [412] * (len(nodes)-2) + [409]):
+                self.assertTrue(complete_checks(data, history))
+
+    def test_inspection_requires_owned_setup_and_cleanup_receipts(self):
+        calls = [call(NODES[0], 'put_object')]
+        data, history = recording(single('select', NODES[:1], calls), calls)
+        self.assertTrue(complete_checks(data, history))
+        for index in range(len(history)):
+            if index != data['checks'][0]['request_start']:
+                with patch.dict(history[index], path='/other'):
+                    self.assertFalse(complete_checks(data, history))
+        with patch.dict(history[-1], http_status=200, outcome='acknowledged', expected_status=[200], code=None):
+            self.assertFalse(complete_checks(data, history))
+        for n in range(1, 8):
+            truncated = history[:-n]
+            self.assertFalse(complete_checks(data | dict(requests=len(truncated)), truncated))
 
     def test_rotating_listing_writes_and_page_readers(self):
         for nodes in (NODES[:1], NODES[:2], NODES):
@@ -311,11 +461,11 @@ class EvidenceTests(unittest.TestCase):
                 history = writes + reads + reads[pages:pages+1] + mutation + reads[pages+1:] + reads[pages:]
                 data['checks'] = [dict(name='listing/ordered', status='passed', request_start=0, request_end=size+2*pages),
                                   dict(name='listing/mutation', status='passed', request_start=size+2*pages, request_end=len(history))]
-                self.assertTrue(complete_checks(data, history))
+                self.assertTrue(checked(data, history))
                 if len(nodes) > 1:
                     for r in (writes[-2], reads[1], mutation[0], history[-pages+1]):
                         with patch.dict(r, endpoint=nodes[0], host=writes[-1]['host']):
-                            self.assertFalse(complete_checks(data, history))
+                            self.assertFalse(checked(data, history))
 
     def test_inventory_and_versioning_use_different_reader_sets(self):
         for nodes in (NODES[:2], NODES):

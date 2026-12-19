@@ -305,6 +305,9 @@ def credentials(catalog, table, state, required):
 
 COMPACTION = {'target-file-size-bytes': 16 << 20, 'small-file-threshold-bytes': 4 << 20,
               'min-input-files': 2, 'max-rewrite-bytes-per-job': 64 << 20}
+EXPIRATION_REQUEST = {'snapshot-expiration': {'min-snapshots-to-keep': 1, 'max-snapshot-age-ms': 1},
+                      'commit-snapshot-expiration': True}
+COMPACTION_REQUEST = {'compaction': COMPACTION, 'commit-compaction': True}
 
 
 def maintenance(catalog, state):
@@ -313,8 +316,7 @@ def maintenance(catalog, state):
     before, current = history[-2:]
     shared = set(before['files']).intersection(current['files'])
     require(shared, 'expiration test needs a data file used by both snapshots')
-    expired = rest(catalog, path, 'POST', {'snapshot-expiration': {'min-snapshots-to-keep': 1,
-                   'max-snapshot-age-ms': 1}, 'commit-snapshot-expiration': True})['snapshot-expiration']
+    expired = rest(catalog, path, 'POST', EXPIRATION_REQUEST)['snapshot-expiration']
     require(expired['expired_snapshot_ids'] == [before['id']] and expired['committed_metadata_location'],
             'snapshot expiration unexpectedly skipped or changed snapshots')
     history.remove(before)
@@ -323,7 +325,7 @@ def maintenance(catalog, state):
     check_history(table, state)
     require(table.snapshot_by_id(before['id']) is None, 'expired snapshot remains accessible')
     state['shared_files_retained'] = sorted(shared)
-    compact = rest(catalog, path, 'POST', {'compaction': COMPACTION, 'commit-compaction': True})['compaction']
+    compact = rest(catalog, path, 'POST', COMPACTION_REQUEST)['compaction']
     require(compact['rewrite_group_count'] > 0 and compact['committed-metadata-location'], 'no committed compaction')
     table = load(catalog, state)
     manifest = table.current_snapshot().manifest_list

@@ -5,6 +5,7 @@ from urllib.parse import quote, urlsplit
 
 from protocol.cross_node import SmokeFailure, origins
 from protocol.s3.clients import CLIENTS
+from protocol.s3.conditional_evidence import MODES, conditional_receipts
 from protocol.s3.fixture import checksum
 from protocol.s3.objects import BOUNDARY_KEY, OBJECT_CASES
 
@@ -29,8 +30,7 @@ def check_names(data):
         if type(rounds) is not int or not 0 < rounds <= len(data['checks']):
             return []
         if case == 'conditional':
-            modes = ('create', 'match', 'complete', 'delete', 'lost-put', 'lost-complete')
-            return [f'conditional/{i}/{mode}' for i in range(rounds) for mode in modes]
+            return [f'conditional/{i}/{mode}' for i in range(rounds) for mode in MODES]
         if case == 'multipart-race':
             return [f'complete-abort/{i}/key' for i in range(rounds)]
         return [f'bucket-race/{i}' for i in range(rounds)]
@@ -46,23 +46,114 @@ def check_names(data):
     return names
 
 
-def cleanup_receipts(report, requests, remove):
-    """The fixture removes one small version inventory and independently confirms bucket deletion."""
-    setup, tail = requests[:3], requests[-7:]
-    return ('cleanup_error' not in report and tail[3] is remove
-            and all(r['code'] in ('404', 'NotFound', 'NoSuchBucket') and r['outcome'] == 'rejected'
-                    for r in (setup[0], tail[-1]))
-            and all(r['outcome'] == 'acknowledged' for r in setup[1:])
-            and [(r['operation'], r['method'], r['http_status']) for r in setup] == [
-                ('head_bucket', 'HEAD', 404), ('create_bucket', 'PUT', 200), ('put_bucket_tagging', 'PUT', 200)]
-            and all(r['params']['Bucket'] == report['bucket'] and r['path'] == '/' + report['bucket']
-                    and r['endpoint'] == report['endpoints'][0] for r in setup + tail)
-            and [(r['operation'], r['method'], r['http_status']) for r in tail] == [
-                ('get_bucket_tagging', 'GET', 200), ('list_multipart_uploads', 'GET', 200),
-                ('list_object_versions', 'GET', 200), ('delete_objects', 'POST', 200),
-                ('list_object_versions', 'GET', 200), ('delete_bucket', 'DELETE', 204),
-                ('head_bucket', 'HEAD', 404)]
-            and all(r['outcome'] == 'acknowledged' for r in tail[:-1]) and tail[-1]['outcome'] == 'rejected')
+def cleanup_receipts(report, requests, remove=None):
+    """Match the owned bucket lifecycle, including aborted uploads and paged version removal."""
+    first, bucket = report['endpoints'][0], report['bucket']
+    if 'cleanup_error' in report or len(requests) < 8:
+        return False
+
+    def bucket_call(r, op, method, status=200, *, node=first, key=None):
+        path = '/' + bucket + ('/' + quote(key) if key else '')
+        return (r['operation'] == op and r['method'] == method and r['http_status'] == status
+                and r['outcome'] == ('rejected' if status == 404 else 'acknowledged')
+                and (status != 404 or r['code'] in ('404', 'NotFound', 'NoSuchBucket'))
+                and r['params']['Bucket'] == bucket and r['params'].get('Key') == key
+                and r['endpoint'] == node and r['path'] == path)
+
+    if not (bucket_call(requests[0], 'head_bucket', 'HEAD', 404)
+            and bucket_call(requests[1], 'create_bucket', 'PUT')
+            and bucket_call(requests[2], 'put_bucket_tagging', 'PUT')):
+        return False
+    if remove is not None:
+        # Member recovery supplies its own verified inventory and setup checks.
+        if len(requests) < 10 or requests[-4] is not remove:
+            return False
+        case, end = 'member-recovery', len(requests) - 7
+    elif report['case'] == 'logging-target':
+        case = 'logging-target'
+        end = next(i for i, r in enumerate(requests) if r['operation'] == 'get_bucket_tagging'
+                   and r['params']['Bucket'] == bucket)
+    else:
+        case, checks = report['case'], report['checks']
+        if report['cleanup'] != 'passed':
+            return False
+        setup = requests[3:checks[0]['request_start']]
+        if case in ('s3-conditional', 's3-versioning', 's3-multipart', 's3-multipart-race'):
+            if (not bucket_call(setup[0], 'put_bucket_versioning', 'PUT')
+                    or setup[0]['params']['VersioningConfiguration'] != {'Status': 'Enabled'}
+                    or not all(bucket_call(r, 'get_bucket_versioning', 'GET', node=n)
+                               for r, n in zip(setup[1:], report['endpoints'], strict=True))):
+                return False
+        elif case == 's3-bucket-race':
+            if len(setup) != 1 or not bucket_call(setup[0], 'put_object', 'PUT', key='sentinel'):
+                return False
+        elif setup or checks[0]['request_start'] != 3:
+            return False
+
+        end = checks[-1]['request_end']
+        if case in ('s3-clients', 's3-objects') and any(r['operation'] == 'delete_objects' for r in requests[:end]):
+            return False
+    tail = requests[end:]
+    if not (len(tail) >= 5 and bucket_call(tail[0], 'get_bucket_tagging', 'GET')
+            and bucket_call(tail[1], 'list_multipart_uploads', 'GET')
+            and bucket_call(tail[-2], 'delete_bucket', 'DELETE', 204)
+            and bucket_call(tail[-1], 'head_bucket', 'HEAD', 404)):
+        return False
+    pending = {(r['params']['Key'], r['params']['UploadId']) for r in requests[:end]
+               if r['operation'] == 'complete_multipart_upload' and r['http_status'] in (409, 412)}
+    i = 2
+    while tail[i]['operation'] == 'abort_multipart_upload':
+        r = tail[i]
+        pair = r['params']['Key'], r['params']['UploadId']
+        if pair not in pending or not bucket_call(r, 'abort_multipart_upload', 'DELETE', 204, key=pair[0]):
+            return False
+        pending.remove(pair)
+        i += 1
+    entries = []
+    # Each non-empty page has one or more batches. A final empty inventory precedes DELETE.
+    while i < len(tail) - 2:
+        if not bucket_call(tail[i], 'list_object_versions', 'GET') or 'Prefix' in tail[i]['params']:
+            return False
+        i += 1
+        if i == len(tail) - 2:
+            break
+        if tail[i]['operation'] != 'delete_objects':
+            return False
+        while tail[i]['operation'] == 'delete_objects':
+            batch = tail[i]['params']['Delete']['Objects']
+            if not bucket_call(tail[i], 'delete_objects', 'POST') or not 1 <= len(batch) <= 64:
+                return False
+            entries.extend((item['Key'], item.get('VersionId')) for item in batch)
+            i += 1
+    if tail[-3]['operation'] != 'list_object_versions' or len(entries) != len(set(entries)):
+        return False
+    if case in ('s3-conditional', 's3-multipart-race'):
+        expected = {(c['name'], v) for c in checks for v in c.get('versions', [])}
+        expected.update((c['name'], c['marker']) for c in checks if c.get('marker'))
+        return expected == set(entries)
+    if case == 's3-clients':
+        keys = ['interoperability/' + client for client in CLIENTS]
+    elif case == 's3-objects':
+        keys = [key for key, _ in OBJECT_CASES.values()]
+        keys.extend(['conditions', 'destination', 'escaped-source', 'standard', 'tags'])
+    elif case in ('s3-listing', 's3-listing-large'):
+        size = 1003 if case == 's3-listing-large' else 9
+        keys = [f'list/{i:04d}' for i in range(size - 1)] + ['list/later']
+    elif case == 'member-recovery':
+        return True
+    elif case == 'logging-target':
+        prefix = 'access/' + report['run_id'] + '/'
+        return any(k == 'sentinel' for k, _ in entries) and all(k == 'sentinel' or k.startswith(prefix) for k, _ in entries)
+    else:
+        keys = {
+            's3-bucket': ['logging-sentinel'], 's3-bucket-race': ['sentinel'],
+            's3-expiry': ['keep/object'] + (['archive/object'] if report.get('observe_noncurrent') else []),
+            's3-presign': ['signed/空间 +?#%', 'form/upload.txt'], 's3-select': ['input.csv'],
+            's3-virtual': ['style/data'], 's3-retention': ['held'],
+            's3-multipart': ['multipart/content', 'multipart/source'],
+            's3-versioning': ['versions', 'copy'] + ['suspended', 'concurrent'] * 3,
+        }.get(case, ['encrypted'])
+    return sorted(k for k, _ in entries) == sorted(keys)
 
 
 def client_readback(data, row, calls):
@@ -186,22 +277,7 @@ def check_nodes(data, row, calls):
         return ([r['method'] for r in calls if r['operation'] == 'presigned'] == methods
                 and endpoints('get_object') == [last])
     if name.startswith('conditional/'):
-        _, index, mode = name.split('/')
-        offset = int(index) % len(nodes)
-        readers = nodes[offset:] + nodes[:offset]
-        participants = readers[:2] if mode == 'delete' else readers
-        lost = mode.startswith('lost-')
-        writers = readers[:2] if lost else participants
-        writes = [r for r in calls if r['operation'] in ('put_object', 'complete_multipart_upload', 'delete_object')
-                  and (r['operation'] != 'put_object' or 'IfMatch' in r['params'] or 'IfNoneMatch' in r['params'])]
-        # Race receipts are logged in completion order. Responses follow participant order.
-        actual = sorted((r['endpoint'], r['http_status']) for r in writes)
-        return (row['participants'] == participants and actual == sorted(zip(writers, row['responses'], strict=True))
-                and endpoints('list_object_versions') == readers * (2 if lost else 1)
-                and set(endpoints('get_object')) == set(nodes)
-                and (mode != 'delete' or endpoints('delete_object') == [writers[1]])
-                and (mode != 'complete' or endpoints('complete_multipart_upload') == [writers[0]])
-                and (not lost or [r['endpoint'] for r in writes] == writers))
+        return conditional_receipts(data, row, calls)
     if name.startswith('bucket-race/'):
         return (endpoints('create_bucket') == [first] and endpoints('delete_bucket') == [last]
                 and endpoints('get_object') == nodes)
@@ -274,7 +350,7 @@ def complete_checks(data, history):
                     return False
                 # The round-trip check verifies the bucket-prefixed authority and key-only path.
         return _complete_checks(data, history)
-    except (SmokeFailure, KeyError, ValueError, TypeError, IndexError, AttributeError):
+    except (SmokeFailure, KeyError, ValueError, TypeError, IndexError, AttributeError, StopIteration):
         return False
 
 
@@ -285,47 +361,42 @@ def _complete_checks(data, history):
         actual, expected = sorted(actual), sorted(expected)
     if not checks or actual != expected:
         return False
-    if data['case'] in ('s3-clients', 's3-objects'):
-        for field in ('operation_id', 'request_id'):
-            ids = [r.get(field) for r in history]
-            if any(not isinstance(v, str) or not v.strip() for v in ids) or len(set(ids)) != len(ids):
-                return False
-        for r in history:
-            status = r['http_status']
-            if type(status) is not int or 'exception' in r:
-                return False
-            code = r.get('code')
-            if 200 <= status < 300 or status == 304:
-                accepted = (None, '304', 'NotModified') if status == 304 else (None,)
-                if r['outcome'] != 'acknowledged' or code not in accepted:
-                    return False
-            elif not (400 <= status < 500 and status != 408 and r['outcome'] == 'rejected'
-                      and isinstance(code, str) and code.strip()):
-                return False
-            if r['operation'] == 'head_bucket' and (status != 404 or code not in ('404', 'NotFound', 'NoSuchBucket')):
-                return False
-        deletes = [r for r in history if r['operation'] == 'delete_objects']
-        if len(deletes) != 1 or checks[0]['request_start'] != 3 or not cleanup_receipts(data, history, deletes[0]):
+    for field in ('operation_id', 'request_id'):
+        ids = [r.get(field) for r in history]
+        if any(not isinstance(v, str) or not v.strip() for v in ids) or len(set(ids)) != len(ids):
             return False
-        keys = [obj['Key'] for obj in deletes[0]['params']['Delete']['Objects']]
-        if data['case'] == 's3-clients':
-            inventory = ['interoperability/' + client for client in CLIENTS]
-        else:
-            inventory = [key for key, _ in OBJECT_CASES.values()]
-            inventory.extend(['conditions', 'destination', 'escaped-source', 'standard', 'tags'])
-        if sorted(keys) != sorted(inventory) or checks[-1]['request_end'] != len(history) - 7:
+    for r in history:
+        status = r['http_status']
+        if type(status) is not int or 'exception' in r:
             return False
-    previous = 0
+        code = r.get('code')
+        if 200 <= status < 300 or status == 304:
+            accepted = (None, '304', 'NotModified') if status == 304 else (None,)
+            if r['outcome'] != 'acknowledged' or code not in accepted:
+                return False
+        elif not (400 <= status < 500 and status != 408 and r['outcome'] == 'rejected'
+                  and isinstance(code, str) and code.strip()):
+            return False
+        if r['operation'] == 'head_bucket' and not (
+                status == 404 and code in ('404', 'NotFound', 'NoSuchBucket')
+                or status == 200 and data['case'] == 's3-bucket'):
+            return False
+    if not cleanup_receipts(data, history):
+        return False
+    # The three part observations are nested in the outer completion interval.
+    outer = checks if data['case'] != 's3-multipart' else [checks[0], checks[4]]
+    if any(a['request_end'] != b['request_start'] for a, b in zip(outer, outer[1:])):
+        return False
+    if data['case'] == 's3-multipart' and not (
+            checks[0]['request_start'] < checks[1]['request_start']
+            and checks[1]['request_end'] <= checks[2]['request_start']
+            and checks[2]['request_end'] <= checks[3]['request_start']
+            and checks[3]['request_end'] < checks[0]['request_end']):
+        return False
     for row in checks:
         start, end = row['request_start'], row['request_end']
-        if row['status'] != 'passed' or 'reason' in row or not previous <= start < end <= len(history):
+        if row['status'] != 'passed' or 'reason' in row or not 0 <= start < end <= len(history):
             return False
-        # The three multipart observations are nested in the completion interval.
-        if row['name'] == 'multipart/complete':
-            if not start < checks[1]['request_start'] or not checks[3]['request_end'] < end <= checks[4]['request_start']:
-                return False
-        else:
-            previous = end
         calls = history[start:end]
         if not check_nodes(data, row, calls):
             return False
@@ -335,7 +406,8 @@ def _complete_checks(data, history):
             dst = row['destination']
             if (dst['cleanup'] != 'passed' or dst['bucket'] != 'qualification-logs-' + dst['run_id']
                     or row['configuration'] != {'TargetBucket': dst['bucket'], 'TargetPrefix': 'access/' + dst['run_id'] + '/'}
-                    or row['observed_log_objects'] < 0):
+                    or row['observed_log_objects'] < 0
+                    or not cleanup_receipts(dict(dst, case='logging-target', endpoints=data['endpoints']), calls)):
                 return False
             updates = [i for i, r in enumerate(calls) if r['operation'] == 'put_bucket_logging']
             if len(updates) != 2:

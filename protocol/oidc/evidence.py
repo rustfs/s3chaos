@@ -2,7 +2,7 @@
 
 import re
 
-from protocol.cross_node import origins
+from protocol.cross_node import KEY, origins
 from protocol.evidence import positive_int
 from protocol.tables.smoke import SmokeFailure
 
@@ -40,9 +40,75 @@ def oidc_ranges(cases, history, *, release=False):
             and len({r["operation_id"] for r in history}) == len(history))
 
 
+def actor_sequence(name, rows):
+    """A probe block belongs between the login that issued it and the next session transition."""
+    actors = OIDC_ACTORS[name]
+    login = ["authorize", "keycloak_login", "callback"]
+    grant = "AssumeRoleWithWebIdentity"
+    logout = "logout"
+    if name in ("sessions", "providers"):
+        expected = login * 2 + [actors[0], logout, actors[1], logout]
+    elif name == "refresh":
+        expected = [grant, actors[0], grant, actors[1]]
+    elif name == "services":
+        expected = [step for i in (0, 2) for step in (*login, actors[i], logout, grant, actors[i+1])]
+    elif name == "policy":
+        expected = [step for actor in actors for step in (*login, actor, logout)]
+    elif name == "switch":
+        expected = login[:2] + ["callback_after_switch", *login, actors[0], logout]
+    elif name == "rotation":
+        expected = login * 2 + [actors[0], actors[1], logout, actors[2], logout, *login, actors[3], logout]
+    elif name == "expiry":
+        expected = [*login, actors[0], actors[1], *login, actors[2], logout]
+    else:
+        return False
+    actual = []
+    for row in rows:
+        actor = row.get("actor")
+        if actor is None:
+            actual.append(row["operation"])
+        elif actor != "fixture-owner" and (not actual or actual[-1] != actor):
+            actual.append(actor)
+    return actual == expected
+
+
+def access_targets(block, buckets, writer):
+    # Bind SDK paths to both fixtures across all nodes and across policy changes.
+    own = block[0]["path"]
+    if not re.fullmatch(r"/[^/?#]+", own) or buckets.setdefault(writer, own) != own:
+        return False
+    if len(block) > 1:
+        peer = block[2]["path"]
+        if (peer == own or not re.fullmatch(r"/[^/?#]+", peer) or buckets.setdefault(not writer, peer) != peer
+                or block[3]["path"] != f"{peer}/{KEY}"
+                or any(block[i]["path"] != f"{own}/{KEY}" for i in (1, 4, 5))):
+            return False
+    if len(block) > 7:
+        table = block[8]["path"]
+        if (not block[7]["path"].startswith("/buckets/")
+                or not all(re.fullmatch(r"/iceberg/v1/[^/]+/namespaces/[^/]+/tables/events", r["path"])
+                           for r in block[8:12])
+                or table == block[9]["path"] or table != block[10]["path"] or table != block[11]["path"]
+                or block[12]["path"] == block[13]["path"]
+                or not all(r["path"].endswith(".parquet") for r in block[12:14])):
+            return False
+    for r in block:
+        operation = r["operation"]
+        if operation in ("GET table", "POST table", "verify_side_effects"):
+            continue
+        service = ("s3tables" if operation == "get_table_bucket" else
+                   "s3vectors" if "vector" in operation or operation == "get_index" else "s3")
+        if (r["service"] != service or not positive_int(r["started_ns"]) or not positive_int(r["finished_ns"])
+                or r["finished_ns"] < r["started_ns"] or r["retries"] != 0
+                or service == "s3vectors" and r["path"] != "/" + operation.title().replace("_", "")):
+            return False
+    return True
+
+
 def oidc_access(name, rows, nodes):
     # Every Actor visits all direct nodes. Only the fixture owner records the subsequent version check.
     offset = 0
+    buckets = {}
     versions = {}
     digests = {}
     histories = {}
@@ -70,11 +136,13 @@ def oidc_access(name, rows, nodes):
                     or any(r["node"] != node or r["actor"] != ("fixture-owner" if i == 6 else actor)
                            or r.get("retries", 0) != 0 for i, r in enumerate(block))):
                 return False
+            writer_fixture = writable and actor != "expanded-claim"
+            if not access_targets(block, buckets, writer_fixture):
+                return False
             if actor == "expired":
                 continue
             effect = block[6]
             digest = effect["verified_sha256"]
-            writer_fixture = writable and actor != "expanded-claim"
             if (not re.fullmatch("[0-9a-f]{64}", digest) or digests.setdefault(writer_fixture, digest) != digest
                     or effect["version_changed"] is not writable or effect["delete_markers"] != 0
                     or not positive_int(effect["versions"]) or effect["versions"] <= int(writable)
@@ -164,22 +232,14 @@ def oidc_identity(name, data, rows, nodes):
             return False
         if (row["method"], row["status"]) != (method, status):
             return False
-    logins = {"sessions": 2, "refresh": 0, "services": 2, "policy": 4, "switch": 1,
-              "providers": 2, "rotation": 3, "recovery": 1, "expiry": 2}[name]
     sts = {"refresh": [0, 1], "services": [0, 1], "recovery": [0, 3]}.get(name, [])
-    if (len(by_op.get("authorize", [])) != logins + (name in ("switch", "recovery"))
-            or len(by_op.get("callback", [])) != logins
-            or len(by_op.get("logout", [])) != logins - (name == "expiry")
-            or len(by_op.get("callback_after_switch", [])) != (name == "switch")
-            or [r["node"] for r in by_op.get("AssumeRoleWithWebIdentity", [])] != [nodes[i] for i in sts]
-            or ("providers" in by_op) != (name == "recovery")):
+    if [r["node"] for r in by_op.get("AssumeRoleWithWebIdentity", [])] != [nodes[i] for i in sts]:
         return False
-    if "keycloak_login" in by_op or any(r["operation"] == "keycloak_login" for r in data["requests"]):
-        targets = [r["provider"] for r in rows if r["operation"] in ("callback", "callback_after_switch")]
-        initiators = [r["provider"] for r in by_op.get("authorize", [])]
-        if (initiators[-len(targets):] != targets
-                or [r["provider"] for r in by_op.get("keycloak_login", [])] != targets):
-            return False
+    targets = [r["provider"] for r in rows if r["operation"] in ("callback", "callback_after_switch")]
+    initiators = [r["provider"] for r in by_op.get("authorize", [])]
+    if (initiators[-len(targets):] != targets
+            or [r["provider"] for r in by_op.get("keycloak_login", [])] != targets):
+        return False
     if name == "sessions":
         return data["test_browser_sessions"] == [2, 1, 0]
     if name == "refresh":
@@ -222,6 +282,8 @@ def oidc_complete(name, data, history):
         final = 5 + data["startup_discovery"]["recovery_attempts"]
         if groups != dict(zip(OIDC_ACTORS[name], ({1}, {2}, {5}, {final+4}, {final+7}, {final+9}), strict=True)):
             return False
+    elif not actor_sequence(name, rows):
+        return False
     return (all(r["operation"] == "providers" and r["method"] == "GET" and r["status"] == 200
                 and r["default_visible"] is True for r in discovery)
             and oidc_access(name, [r for r in rows if "actor" in r], nodes)

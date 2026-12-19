@@ -119,6 +119,15 @@ class ObservationTests(unittest.TestCase):
 
 class RestorationTests(unittest.TestCase):
     def test_ambiguous_begin_still_requests_end_then_verifies_all_members(self):
+        for full in (False, True):
+            with self.subTest(full=full):
+                self.check_ambiguous_begin(full)
+
+    def check_ambiguous_begin(self, full):
+        def save(path, report):
+            if full and report['phase'] == 'recover':
+                raise OSError(28, 'no space')
+
         args = options('pause')
         report = {'baseline': deepcopy(BASELINE), 'failures': []}
         observed = []
@@ -129,7 +138,7 @@ class RestorationTests(unittest.TestCase):
                 raise TimeoutError()
             return sample(active=active)
 
-        with TemporaryDirectory() as directory, patch.object(member, 'enable_versioning'), \
+        with TemporaryDirectory() as directory, patch.object(member, 'save', save), patch.object(member, 'enable_versioning'), \
                 patch.object(member, 'put', return_value=('v', 'tag', b'value', 'checksum')), \
                 patch.object(member, 'prepare_part', return_value={'UploadId': 'u'}), \
                 patch.object(member, 'verify_history') as history, patch.object(member, 'invoke') as invoke, \
@@ -145,6 +154,7 @@ class RestorationTests(unittest.TestCase):
             self.assertEqual(invoke.call_args.args[-1], 'reconcile')
             self.assertEqual(report['failures'][0]['error'], 'TimeoutError')
             self.assertEqual(report['restored'], BASELINE)
+            self.assertEqual(any(f['phase'] == 'recovery-evidence' for f in report['failures']), full)
 
     def test_failed_preflight_never_begins_an_injection(self):
         args = options('pause')
