@@ -14,7 +14,7 @@
 
 use anyhow::{Result, anyhow, ensure};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::protocol::{
     authorization::{
@@ -23,11 +23,14 @@ use crate::protocol::{
     },
     cases::{
         CaseContext, ProtocolCaseExecution,
-        authz::{expect_access_denied, expect_eventual_ok, expect_eventual_value},
+        authz::{expect_access_denied, expect_eventual_ok, expect_eventual_value, expect_ok},
     },
-    catalog::{OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC},
+    catalog::{
+        OIDC_CONSOLE_DISTRIBUTED, OIDC_CONSOLE_ISOLATION, OIDC_CONSOLE_LOGIN,
+        OIDC_WEB_IDENTITY_BASIC,
+    },
     clients::{console_login, web_identity::oidc_parent},
-    credentials::ExternalIdentityCredential,
+    credentials::{ActorCredential, ExternalIdentityCredential, WebIdentityToken},
     fixture::{
         naming::ProtocolResourceNamer,
         registry::{ResourceKind, ResourceRegistry, ResourceState},
@@ -59,15 +62,14 @@ where
     S: ProtocolBucketPort + ProtocolObjectPort,
     F: ActorS3ClientFactory,
 {
-    let mut context = CaseContext::new(
+    let mut context = oidc_context(case_id);
+    let result = if matches!(
         case_id,
-        ProtocolAuthorizationDimensions {
-            actor_source: ProtocolActorSource::WebIdentity,
-            grant_source: ProtocolGrantSource::OidcClaim,
-            policy_effect: ProtocolPolicyEffect::Allow,
-        },
-    );
-    let result = if matches!(case_id, OIDC_WEB_IDENTITY_BASIC | OIDC_CONSOLE_LOGIN) {
+        OIDC_WEB_IDENTITY_BASIC
+            | OIDC_CONSOLE_LOGIN
+            | OIDC_CONSOLE_DISTRIBUTED
+            | OIDC_CONSOLE_ISOLATION
+    ) {
         run_login(case_id, registry, &services, &mut context).await
     } else {
         Err(anyhow!("unsupported OIDC case {case_id}"))
@@ -75,25 +77,110 @@ where
     context.finish(result)
 }
 
-async fn run_login<A, S, F>(
+fn oidc_context(case_id: &str) -> CaseContext {
+    CaseContext::new(
+        case_id,
+        ProtocolAuthorizationDimensions {
+            actor_source: ProtocolActorSource::WebIdentity,
+            grant_source: ProtocolGrantSource::OidcClaim,
+            policy_effect: ProtocolPolicyEffect::Allow,
+        },
+    )
+}
+
+enum Login {
+    Console(String),
+    WebIdentity(WebIdentityToken),
+}
+
+struct Fixture {
+    bucket: String,
+    key: String,
+    body: &'static [u8],
+    subject: ExternalIdentityCredential,
+    issuer: String,
+    session_id: String,
+    login: Login,
+}
+
+impl Fixture {
+    async fn exchange(
+        &self,
+        endpoint: &str,
+        sts: &dyn ProtocolWebIdentityStsPort,
+    ) -> Result<ActorCredential> {
+        match &self.login {
+            Login::Console(client_id) => {
+                console_login::login(
+                    endpoint,
+                    &self.issuer,
+                    client_id,
+                    &self.subject,
+                    &self.session_id,
+                )
+                .await
+            }
+            Login::WebIdentity(token) => sts
+                .assume_role_with_web_identity(
+                    &ProtocolWebIdentityRequest {
+                        duration_seconds: 900,
+                        session_policy: None,
+                        token: token.clone(),
+                    },
+                    &self.session_id,
+                )
+                .await
+                .map_err(|error| anyhow!("AssumeRoleWithWebIdentity failed: {error}")),
+        }
+    }
+    fn record(
+        &self,
+        registry: &mut ResourceRegistry,
+        context: &mut CaseContext,
+        result: Result<ActorCredential>,
+        actor: Option<&str>,
+    ) -> Result<ActorCredential> {
+        let mut session = match result {
+            Ok(session) => session,
+            Err(error) => {
+                let message = error.to_string();
+                registry.transition(
+                    &self.session_id,
+                    ResourceState::Failed,
+                    Some(message.clone()),
+                )?;
+                return Err(anyhow!(message));
+            }
+        };
+        registry.transition(&self.session_id, ResourceState::Created, None)?;
+        if let Some(actor) = actor {
+            session.actor_id = actor.into();
+        }
+        context.add_actor(session.clone());
+        Ok(session)
+    }
+}
+
+async fn prepare<A, S, F>(
     case_id: &str,
+    index: usize,
     registry: &mut ResourceRegistry,
     services: &OidcCaseServices<'_, A, S, F>,
     context: &mut CaseContext,
-) -> Result<()>
+) -> Result<Fixture>
 where
     A: ProtocolPolicyAdminPort,
     S: ProtocolBucketPort + ProtocolObjectPort,
     F: ActorS3ClientFactory,
 {
-    let bucket = services.namer.bucket(case_id, 0)?;
+    let body: &[u8] = if index == 0 {
+        b"oidc-seed"
+    } else {
+        b"second-user-seed"
+    };
+    let bucket = services.namer.bucket(case_id, index)?;
     let bucket_handle = registry.plan(ResourceKind::Bucket, &bucket, case_id, Vec::new())?;
     create_registered_s3_bucket(registry, &bucket_handle, services.admin_s3).await?;
-
-    let unrelated_bucket = services.namer.bucket(case_id, 1)?;
-    let unrelated_bucket_handle =
-        registry.plan(ResourceKind::Bucket, &unrelated_bucket, case_id, Vec::new())?;
-    create_registered_s3_bucket(registry, &unrelated_bucket_handle, services.admin_s3).await?;
 
     let prefix = format!("cases/{case_id}/");
     let key = format!("{prefix}seed-object");
@@ -103,11 +190,11 @@ where
         registry,
         &objects,
         "seed OIDC target object",
-        services.admin_s3.put_object(&bucket, &key, b"oidc-seed"),
+        services.admin_s3.put_object(&bucket, &key, body),
     )
     .await?;
 
-    let policy_name = services.namer.iam_policy(case_id, 0)?;
+    let policy_name = services.namer.iam_policy(case_id, index)?;
     let policy_handle = registry.plan(
         ResourceKind::IamPolicy,
         &policy_name,
@@ -123,7 +210,7 @@ where
     )
     .await?;
 
-    let username = services.namer.iam_user(case_id, 0)?;
+    let username = services.namer.iam_user(case_id, index)?;
     let subject_handle = registry.plan_external_identity_subject(
         &username,
         services.external_identity.coordinates(),
@@ -148,11 +235,7 @@ where
     // Register cleanup before the callback can create a session. Keycloak's
     // default public subject is the realm user ID, scoped to its issuer.
     let issuer = services.external_identity.coordinates().issuer;
-    enum Login {
-        Console(String),
-        WebIdentity(crate::protocol::credentials::WebIdentityToken),
-    }
-    let (parent, login) = if case_id == OIDC_CONSOLE_LOGIN {
+    let (parent, login) = if case_id != OIDC_WEB_IDENTITY_BASIC {
         context.current_phase = "console-login".into();
         let identity = services
             .external_identity
@@ -177,97 +260,239 @@ where
         vec![subject_handle.id, policy_handle.id],
     )?;
     registry.transition(&session_handle.id, ResourceState::Creating, None)?;
-    let result = match login {
-        Login::Console(client_id) => {
-            console_login::login(
-                &registry.target_fingerprint.endpoint,
-                &issuer,
-                &client_id,
-                &subject,
-                &session_handle.id,
-            )
-            .await
-        }
-        Login::WebIdentity(token) => services
-            .web_identity_sts
-            .assume_role_with_web_identity(
-                &ProtocolWebIdentityRequest {
-                    duration_seconds: 900,
-                    session_policy: None,
-                    token,
-                },
-                &session_handle.id,
-            )
-            .await
-            .map_err(|error| anyhow!("AssumeRoleWithWebIdentity failed: {error}")),
-    };
-    let session = match result {
-        Ok(session) => session,
-        Err(error) => {
-            let message = error.to_string();
-            registry.transition(
-                &session_handle.id,
-                ResourceState::Failed,
-                Some(message.clone()),
-            )?;
-            return Err(anyhow!(message));
-        }
-    };
-    registry.transition(&session_handle.id, ResourceState::Created, None)?;
-    context.add_actor(session.clone());
-    let session_s3 = services.actor_clients.for_actor(&session).await?;
+    Ok(Fixture {
+        bucket,
+        key,
+        body,
+        subject,
+        issuer,
+        session_id: session_handle.id,
+        login,
+    })
+}
 
-    let actor = if case_id == OIDC_CONSOLE_LOGIN {
-        "oidc-console"
+async fn run_login<A, S, F>(
+    case_id: &str,
+    registry: &mut ResourceRegistry,
+    services: &OidcCaseServices<'_, A, S, F>,
+    context: &mut CaseContext,
+) -> Result<()>
+where
+    A: ProtocolPolicyAdminPort,
+    S: ProtocolBucketPort + ProtocolObjectPort,
+    F: ActorS3ClientFactory,
+{
+    let backends = if case_id == OIDC_CONSOLE_DISTRIBUTED {
+        Some(expected_backends(
+            &std::env::var("RUSTFS_PROTOCOL_OIDC_BACKENDS").unwrap_or_default(),
+        )?)
     } else {
-        "web-identity"
+        None
     };
+    let first = prepare(case_id, 0, registry, services, context).await?;
+    if case_id == OIDC_CONSOLE_ISOLATION {
+        let second = prepare(case_id, 1, registry, services, context).await?;
+        let endpoint = &registry.target_fingerprint.endpoint;
+        let (left, right) = tokio::join!(
+            first.exchange(endpoint, services.web_identity_sts),
+            second.exchange(endpoint, services.web_identity_sts)
+        );
+        // Persist both results even when only one exchange succeeded.
+        let left = first.record(registry, context, left, Some("console-first"));
+        let right = second.record(registry, context, right, Some("console-second"));
+        let (left, right) = (left?, right?);
+        ensure!(
+            left.access_key() != right.access_key()
+                && left.session_token() != right.session_token(),
+            "concurrent users received the same session material"
+        );
+        for (own, peer, session) in [(&first, &second, &left), (&second, &first, &right)] {
+            let client = services.actor_clients.for_actor(session).await?;
+            check_session(
+                context,
+                own,
+                &peer.bucket,
+                &session.actor_id,
+                &client,
+                services.external_identity,
+            )
+            .await?;
+            expect_access_denied(
+                context,
+                &session.actor_id,
+                "read-other-users-object-denied",
+                &peer.bucket,
+                Some(&peer.key),
+                || client.get_object(&peer.bucket, &peer.key),
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    let unrelated_bucket = services.namer.bucket(case_id, 1)?;
+    let unrelated_bucket_handle =
+        registry.plan(ResourceKind::Bucket, &unrelated_bucket, case_id, Vec::new())?;
+    create_registered_s3_bucket(registry, &unrelated_bucket_handle, services.admin_s3).await?;
+
+    let result = first
+        .exchange(
+            &registry.target_fingerprint.endpoint,
+            services.web_identity_sts,
+        )
+        .await;
+    let session = first.record(registry, context, result, None)?;
+    let client = services.actor_clients.for_actor(&session).await?;
+    check_session(
+        context,
+        &first,
+        &unrelated_bucket,
+        if case_id == OIDC_WEB_IDENTITY_BASIC {
+            "web-identity"
+        } else {
+            &session.actor_id
+        },
+        &client,
+        services.external_identity,
+    )
+    .await?;
+    if let Some(expected) = backends {
+        check_backends(
+            context,
+            &client,
+            &session.actor_id,
+            &first.bucket,
+            &first.key,
+            first.body,
+            &expected,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn expected_backends(value: &str) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for name in value.split(',').map(str::trim) {
+        ensure!(
+            (1..=63).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && names.insert(name.to_owned()),
+            "set RUSTFS_PROTOCOL_OIDC_BACKENDS to distinct nonempty backend names"
+        );
+    }
+    ensure!(
+        (2..=32).contains(&names.len()),
+        "RUSTFS_PROTOCOL_OIDC_BACKENDS requires 2 to 32 backends"
+    );
+    Ok(names)
+}
+
+async fn check_backends(
+    context: &mut CaseContext,
+    client: &impl ProtocolObjectPort,
+    actor: &str,
+    bucket: &str,
+    key: &str,
+    body: &[u8],
+    expected: &BTreeSet<String>,
+) -> Result<()> {
+    context.current_phase = "distributed-reads".into();
+    let mut missing = expected.clone();
+    // Allow other traffic to interleave with round-robin reads. Never retry a failed read here.
+    for _ in 0..expected.len() * 4 {
+        let (received, node) = expect_ok(
+            context,
+            actor,
+            "get-object-on-oidc-backend",
+            bucket,
+            Some(key),
+            || client.get_object_with_backend(bucket, key),
+        )
+        .await?;
+        ensure!(
+            received == body,
+            "unexpected OIDC object content on backend"
+        );
+        let node = node.ok_or_else(|| anyhow!("missing X-S3Chaos-Backend response header"))?;
+        ensure!(
+            expected.contains(&node),
+            "unexpected X-S3Chaos-Backend response header"
+        );
+        // Record only validated names, never arbitrary header content.
+        if let Some(assertion) = context.assertions.last_mut() {
+            assertion
+                .exchange
+                .allowed_response_headers
+                .insert("x-s3chaos-backend".into(), node.clone());
+        }
+        missing.remove(&node);
+        if missing.is_empty() {
+            return Ok(());
+        }
+    }
+    Err(anyhow!(
+        "OIDC reads did not reach required backends: {}",
+        missing.into_iter().collect::<Vec<_>>().join(",")
+    ))
+}
+
+async fn check_session(
+    context: &mut CaseContext,
+    fixture: &Fixture,
+    unrelated_bucket: &str,
+    actor: &str,
+    session_s3: &(impl ProtocolListingPort + ProtocolObjectPort),
+    external: &dyn ProtocolExternalIdentityPort,
+) -> Result<()> {
+    let Fixture { bucket, key, .. } = fixture;
     context.current_phase = "propagation".to_string();
     expect_eventual_ok(
         context,
         actor,
         "list-bucket-with-oidc-policy-claim",
-        &bucket,
+        bucket,
         None,
-        || async { session_s3.list_objects(&bucket).await.map(|_| ()) },
+        || async { session_s3.list_objects(bucket).await.map(|_| ()) },
     )
     .await?;
     let received = expect_eventual_value(
         context,
         actor,
         "get-object-with-oidc-policy-claim",
-        &bucket,
-        Some(&key),
-        || async { session_s3.get_object(&bucket, &key).await },
+        bucket,
+        Some(key),
+        || async { session_s3.get_object(bucket, key).await },
     )
     .await?;
     ensure!(
-        received == b"oidc-seed",
+        received == fixture.body,
         "OIDC session read unexpected object content"
     );
 
     context.current_phase = "assertion".to_string();
-    let denied_key = format!("{prefix}denied-write");
+    let denied_key = format!("cases/{}/denied-write", context.case_id);
     expect_access_denied(
         context,
         actor,
         "put-object-denied-by-oidc-readonly-policy",
-        &bucket,
+        bucket,
         Some(&denied_key),
-        || async { session_s3.put_object(&bucket, &denied_key, b"denied").await },
+        || async { session_s3.put_object(bucket, &denied_key, b"denied").await },
     )
     .await?;
     expect_access_denied(
         context,
         actor,
         "list-unrelated-bucket-denied",
-        &unrelated_bucket,
+        unrelated_bucket,
         None,
-        || async { session_s3.list_objects(&unrelated_bucket).await },
+        || async { session_s3.list_objects(unrelated_bucket).await },
     )
     .await?;
     ensure!(
-        services.external_identity.subject_exists(&username).await?,
+        external.subject_exists(&fixture.subject.username).await?,
         "Keycloak test subject disappeared before cleanup"
     );
     Ok(())
@@ -321,7 +546,8 @@ mod tests {
     #[derive(Default)]
     struct State {
         buckets: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
-        target_bucket: Option<String>,
+        backends: std::collections::VecDeque<Option<String>>,
+        allow_peer_read: bool,
         policies: BTreeSet<String>,
         subjects: BTreeSet<String>,
     }
@@ -334,7 +560,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeS3 {
         state: Arc<Mutex<State>>,
-        actor: bool,
+        actor: Option<usize>,
     }
 
     #[derive(Clone)]
@@ -430,9 +656,6 @@ mod tests {
         async fn create_bucket(&self, bucket: &str) -> std::result::Result<(), ProtocolS3Error> {
             let mut state = self.state.lock().expect("state");
             state.buckets.insert(bucket.to_string(), BTreeMap::new());
-            if state.target_bucket.is_none() {
-                state.target_bucket = Some(bucket.to_string());
-            }
             Ok(())
         }
 
@@ -446,7 +669,10 @@ mod tests {
             bucket: &str,
         ) -> std::result::Result<Vec<String>, ProtocolS3Error> {
             let state = self.state.lock().expect("state");
-            if self.actor && state.target_bucket.as_deref() != Some(bucket) {
+            if self
+                .actor
+                .is_some_and(|index| !bucket.ends_with(&format!("-{index}")))
+            {
                 return Err(access_denied());
             }
             Ok(state
@@ -462,7 +688,7 @@ mod tests {
             key: &str,
             body: &[u8],
         ) -> std::result::Result<(), ProtocolS3Error> {
-            if self.actor {
+            if self.actor.is_some() {
                 return Err(access_denied());
             }
             self.state
@@ -481,7 +707,11 @@ mod tests {
             key: &str,
         ) -> std::result::Result<Vec<u8>, ProtocolS3Error> {
             let state = self.state.lock().expect("state");
-            if self.actor && state.target_bucket.as_deref() != Some(bucket) {
+            if !state.allow_peer_read
+                && self
+                    .actor
+                    .is_some_and(|index| !bucket.ends_with(&format!("-{index}")))
+            {
                 return Err(access_denied());
             }
             state
@@ -567,6 +797,21 @@ mod tests {
         async fn get_object(&self, bucket: &str, key: &str) -> Result<Vec<u8>, ProtocolS3Error> {
             FakeS3::get_object(self, bucket, key).await
         }
+        async fn get_object_with_backend(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<(Vec<u8>, Option<String>), ProtocolS3Error> {
+            let body = self.get_object(bucket, key).await?;
+            let node = self
+                .state
+                .lock()
+                .unwrap()
+                .backends
+                .pop_front()
+                .expect("read budget exceeded");
+            Ok((body, node))
+        }
         async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), ProtocolS3Error> {
             FakeS3::delete_object(self, bucket, key).await
         }
@@ -643,7 +888,12 @@ mod tests {
         {
             assert!(self.subject_exists(username).await?);
             Ok(crate::protocol::ports::ConsoleIdentity {
-                subject_id: "test-id".into(),
+                subject_id: if username.ends_with("-1") {
+                    "test-id-2"
+                } else {
+                    "test-id"
+                }
+                .into(),
                 client_id: "rustfs".into(),
             })
         }
@@ -715,15 +965,18 @@ mod tests {
         async fn for_actor(&self, credential: &ActorCredential) -> anyhow::Result<Self::Client> {
             if credential.creation_phase == "console-login" {
                 anyhow::ensure!(
-                    credential.access_key() == "console-key"
+                    matches!(credential.access_key(), "console-key" | "console-key-2")
                         && credential.secret_key() == "console-secret"
-                        && credential.session_token() == Some("console-token"),
+                        && matches!(
+                            credential.session_token(),
+                            Some("console-token" | "console-token-2")
+                        ),
                     "unusable Console credentials"
                 );
             }
             Ok(FakeS3 {
                 state: self.state.clone(),
-                actor: true,
+                actor: Some(usize::from(credential.access_key() == "console-key-2")),
             })
         }
     }
@@ -744,7 +997,7 @@ mod tests {
         };
         let admin_s3 = FakeS3 {
             state: state.clone(),
-            actor: false,
+            actor: None,
         };
         let external_identity = FakeExternalIdentity {
             issuer: "https://idp.example/realms/ci".into(),
@@ -809,9 +1062,12 @@ mod tests {
         WrongDestination,
         UntrustedForm,
         WrongState,
+        SharedSession,
+        PeerRead,
+        SecondLoginFails,
     }
 
-    async fn console_case(scenario: Scenario) -> super::ProtocolCaseExecution {
+    async fn console_case(case_id: &str, scenario: Scenario) -> super::ProtocolCaseExecution {
         use axum::{
             Router,
             http::{
@@ -864,9 +1120,18 @@ mod tests {
                 assert_eq!(uri.query(), Some("a=1&b=2"));
                 assert_eq!(headers[COOKIE], "kc=fixture");
                 assert!(!data["username"].is_empty() && !data["password"].is_empty());
-                (StatusCode::FOUND, [(LOCATION, target)])
+                let second = data["username"].ends_with("-1");
+                if second && scenario == Scenario::SecondLoginFails {
+                    return StatusCode::OK.into_response();
+                }
+                let target = if second && scenario != Scenario::SharedSession {
+                    format!("{target}-2")
+                } else {
+                    target
+                };
+                (StatusCode::FOUND, [(LOCATION, target)]).into_response()
             };
-        let callback = move |headers: HeaderMap| async move {
+        let callback = move |uri: http::Uri, headers: HeaderMap| async move {
             let accepted = match headers.get(COOKIE) {
                 None => scenario == Scenario::AcceptMissing,
                 Some(cookie) => {
@@ -876,7 +1141,15 @@ mod tests {
             if !accepted {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            let key = if scenario == Scenario::BadCredentials {
+            let second = uri.query().unwrap().ends_with("-2");
+            let token = if second {
+                "console-token-2"
+            } else {
+                "console-token"
+            };
+            let key = if second {
+                "console-key-2"
+            } else if scenario == Scenario::BadCredentials {
                 "invalid"
             } else {
                 "console-key"
@@ -887,7 +1160,7 @@ mod tests {
                 ""
             };
             let location = format!(
-                "{prefix}/rustfs/console/auth/oidc-callback/#accessKey={key}&secretKey=console-secret&sessionToken=console-token&expiration=2099-01-01T00%3A00%3A00Z"
+                "{prefix}/rustfs/console/auth/oidc-callback/#accessKey={key}&secretKey=console-secret&sessionToken={token}&expiration=2099-01-01T00%3A00%3A00Z"
             );
             let mut reply = (StatusCode::FOUND, [(LOCATION, location)]).into_response();
             if scenario != Scenario::MissingClear {
@@ -917,8 +1190,9 @@ mod tests {
         let fingerprint =
             TargetFingerprint::new(origin, "us-east-1", "deployment", None, None).unwrap();
         let mut registry = ResourceRegistry::create(dir.path(), "run", fingerprint).unwrap();
+        state.lock().unwrap().allow_peer_read = scenario == Scenario::PeerRead;
         let execution = run_oidc_case(
-            OIDC_CONSOLE_LOGIN,
+            case_id,
             &mut registry,
             OidcCaseServices {
                 namer: &ProtocolResourceNamer::new("s3c", "s3chaos", "run").unwrap(),
@@ -927,7 +1201,7 @@ mod tests {
                 },
                 admin_s3: &FakeS3 {
                     state: state.clone(),
-                    actor: false,
+                    actor: None,
                 },
                 external_identity: &FakeExternalIdentity {
                     state: state.clone(),
@@ -939,6 +1213,19 @@ mod tests {
         )
         .await;
         server.abort();
+        if case_id == super::OIDC_CONSOLE_ISOLATION {
+            let sessions: Vec<_> = registry
+                .resources
+                .iter()
+                .filter(|r| r.kind == ResourceKind::StsSession)
+                .collect();
+            assert_eq!(sessions.len(), 2);
+            assert_ne!(sessions[0].principal, sessions[1].principal);
+            if scenario == Scenario::SecondLoginFails {
+                assert_eq!(sessions[0].state, super::ResourceState::Created);
+                assert_eq!(sessions[1].state, super::ResourceState::Failed);
+            }
+        }
         let parent = super::oidc_parent(&issuer, "test-id").unwrap();
         assert!(
             registry.resources.iter().any(
@@ -960,7 +1247,7 @@ mod tests {
 
     #[tokio::test]
     async fn console_login_requires_browser_binding_and_usable_scoped_session() {
-        let result = console_case(Scenario::Success).await;
+        let result = console_case(OIDC_CONSOLE_LOGIN, Scenario::Success).await;
         assert_eq!(
             result.report.status,
             ProtocolCaseStatus::Passed,
@@ -985,7 +1272,7 @@ mod tests {
             ),
             (Scenario::WrongState, "Keycloak returned different state"),
         ] {
-            let result = console_case(scenario).await;
+            let result = console_case(OIDC_CONSOLE_LOGIN, scenario).await;
             assert_eq!(
                 result.report.status,
                 ProtocolCaseStatus::Failed,
@@ -996,6 +1283,79 @@ mod tests {
                 "{scenario:?}: {:?}",
                 result.report.failure
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_logins_require_distinct_scoped_sessions() {
+        let ok = console_case(super::OIDC_CONSOLE_ISOLATION, Scenario::Success).await;
+        assert_eq!(
+            ok.report.status,
+            ProtocolCaseStatus::Passed,
+            "{:?}",
+            ok.report.failure
+        );
+        assert_eq!(ok.report.actors.len(), 2);
+        assert_eq!(ok.report.assertions.len(), 10);
+        for (scenario, reason) in [
+            (Scenario::SharedSession, "same session"),
+            (Scenario::PeerRead, "unexpectedly succeeded"),
+            (Scenario::SecondLoginFails, "Keycloak login"),
+        ] {
+            let result = console_case(super::OIDC_CONSOLE_ISOLATION, scenario).await;
+            assert_eq!(result.report.status, ProtocolCaseStatus::Failed);
+            assert!(result.report.failure.unwrap().contains(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn distributed_reads_require_every_expected_backend() {
+        for value in ["", "only", "a,a", "a,b,", "a,invalid/path"] {
+            assert!(super::expected_backends(value).is_err());
+        }
+        let expected = super::expected_backends("a, b").unwrap();
+        for (nodes, body, reason) in [
+            (vec![Some("a"), Some("a"), Some("b")], "ok", None),
+            (vec![Some("a"); 8], "ok", Some("required backends: b")),
+            (vec![Some("unknown")], "ok", Some("unexpected X-S3Chaos")),
+            (vec![None], "ok", Some("missing X-S3Chaos")),
+            (vec![Some("a")], "wrong", Some("unexpected OIDC object")),
+        ] {
+            let state = Arc::new(Mutex::new(State::default()));
+            let client = FakeS3 {
+                state: state.clone(),
+                actor: None,
+            };
+            client.create_bucket("bucket").await.unwrap();
+            client
+                .put_object("bucket", "key", body.as_bytes())
+                .await
+                .unwrap();
+            state.lock().unwrap().backends = nodes
+                .into_iter()
+                .map(|node| node.map(String::from))
+                .collect();
+            let mut context = super::oidc_context(super::OIDC_CONSOLE_DISTRIBUTED);
+            let result = super::check_backends(
+                &mut context,
+                &client,
+                "actor",
+                "bucket",
+                "key",
+                b"ok",
+                &expected,
+            )
+            .await;
+            if let Some(reason) = reason {
+                assert!(result.unwrap_err().to_string().contains(reason));
+            } else {
+                result.unwrap();
+                assert_eq!(context.assertions.len(), 3);
+                assert_eq!(
+                    context.assertions[2].exchange.allowed_response_headers["x-s3chaos-backend"],
+                    "b"
+                );
+            }
         }
     }
 }

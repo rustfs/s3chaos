@@ -5,6 +5,8 @@ metadata:
 selector:
   cases:
     - oidc-console-login
+    - oidc-console-isolation
+    - oidc-console-distributed
     - oidc-web-identity-basic
 execution:
   profile: external

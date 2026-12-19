@@ -115,7 +115,14 @@ impl Intercept for RequestShapeInterceptor {
 
 /// One capture per SDK invocation. The finalizer sees the response of the final attempt.
 #[derive(Clone, Debug, Default)]
-struct SdkResponseCapture(Arc<OnceLock<(u16, Option<String>)>>);
+struct SdkResponseCapture(Arc<OnceLock<SdkResponseHeaders>>);
+
+#[derive(Debug)]
+struct SdkResponseHeaders {
+    status: u16,
+    request_id: Option<String>,
+    backend: Option<String>,
+}
 
 impl Intercept for SdkResponseCapture {
     fn name(&self) -> &'static str {
@@ -129,13 +136,18 @@ impl Intercept for SdkResponseCapture {
         _cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         if let Some(response) = context.response() {
-            let headers = (
-                response.status().as_u16(),
-                response
+            let mut backends = response.headers().get_all("x-s3chaos-backend");
+            let headers = SdkResponseHeaders {
+                status: response.status().as_u16(),
+                request_id: response
                     .headers()
                     .get("x-amz-request-id")
                     .map(str::to_owned),
-            );
+                backend: match (backends.next(), backends.next()) {
+                    (Some(value), None) => Some(value.to_owned()),
+                    _ => None,
+                },
+            };
             self.0
                 .set(headers)
                 .map_err(|_| "duplicate S3 SDK final response")?;
@@ -146,14 +158,14 @@ impl Intercept for SdkResponseCapture {
 
 impl SdkResponseCapture {
     fn response<T>(&self, value: T) -> Result<ProtocolS3Response<T>, ProtocolS3Error> {
-        let (status, request_id) = self
+        let headers = self
             .0
             .get()
             .ok_or_else(|| local_s3_error("MissingSdkHttpResponse"))?;
         Ok(ProtocolS3Response {
             value,
-            status: *status,
-            request_id: request_id.clone(),
+            status: headers.status,
+            request_id: headers.request_id.clone(),
         })
     }
 }
@@ -462,14 +474,21 @@ impl ProtocolS3Client {
     }
 
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Vec<u8>, ProtocolS3Error> {
-        let output = self
-            .client
-            .get_object()
-            .bucket(bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(|error| protocol_s3_error(&error))?;
+        self.read_object(bucket, key, None).await
+    }
+
+    async fn read_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        capture: Option<SdkResponseCapture>,
+    ) -> Result<Vec<u8>, ProtocolS3Error> {
+        let request = self.client.get_object().bucket(bucket).key(key);
+        let output = match capture {
+            Some(capture) => request.customize().interceptor(capture).send().await,
+            None => request.send().await,
+        }
+        .map_err(|error| protocol_s3_error(&error))?;
         output
             .body
             .collect()
@@ -1133,6 +1152,18 @@ impl ProtocolObjectPort for ProtocolS3Client {
     async fn get_object(&self, bucket: &str, key: &str) -> Result<Vec<u8>, ProtocolS3Error> {
         ProtocolS3Client::get_object(self, bucket, key).await
     }
+    async fn get_object_with_backend(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<(Vec<u8>, Option<String>), ProtocolS3Error> {
+        let capture = SdkResponseCapture::default();
+        let body = self.read_object(bucket, key, Some(capture.clone())).await?;
+        Ok((
+            body,
+            capture.0.get().and_then(|headers| headers.backend.clone()),
+        ))
+    }
 
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), ProtocolS3Error> {
         ProtocolS3Client::delete_object(self, bucket, key).await
@@ -1752,6 +1783,37 @@ mod tests {
             b"HTTP/1.1 204 No Content\r\nconnection: close\r\ncontent-length: 0\r\n\r\n".to_vec(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn backend_evidence_comes_from_one_get_response_header() {
+        use crate::protocol::ports::ProtocolObjectPort;
+        for (extra, expected) in [
+            ("X-S3Chaos-Backend: n1\r\n", Some("n1")),
+            ("", None),
+            ("X-S3Chaos-Backend: n1\r\nX-S3Chaos-Backend: n2\r\n", None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{extra}content-length: 4\r\nconnection: close\r\n\r\nseed"
+            );
+            let capture = tokio::spawn(capture_one_request_with_response(
+                listener,
+                reply.into_bytes(),
+            ));
+            let credential = ActorCredential::generated("actor", "read-user", "resource").unwrap();
+            let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+                .await
+                .unwrap();
+            let (body, node) = client
+                .get_object_with_backend("bucket", "key")
+                .await
+                .unwrap();
+            assert_eq!(body, b"seed");
+            assert_eq!(node.as_deref(), expected);
+            assert!(capture.await.unwrap().starts_with("GET /bucket/key"));
+        }
     }
 
     #[tokio::test]

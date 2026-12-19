@@ -429,6 +429,14 @@ pub trait ProtocolObjectPort: Send + Sync {
     async fn put_object(&self, bucket: &str, key: &str, body: &[u8])
     -> Result<(), ProtocolS3Error>;
     async fn get_object(&self, bucket: &str, key: &str) -> Result<Vec<u8>, ProtocolS3Error>;
+    /// Only a trusted load balancer can attest which backend returned these bytes.
+    async fn get_object_with_backend(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<(Vec<u8>, Option<String>), ProtocolS3Error> {
+        self.get_object(bucket, key).await.map(|body| (body, None))
+    }
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), ProtocolS3Error>;
     async fn copy_object(
         &self,
