@@ -370,6 +370,12 @@ pub trait ProtocolWebIdentityStsPort: Send + Sync {
     ) -> std::result::Result<ActorCredential, ProtocolStsError>;
 }
 
+/// Public Keycloak subject and client used by the authorization code flow.
+pub struct ConsoleIdentity {
+    pub subject_id: String,
+    pub client_id: String,
+}
+
 #[async_trait]
 pub trait ProtocolExternalIdentityPort: Send + Sync {
     fn coordinates(&self) -> ProtocolExternalIdentityCoordinates;
@@ -383,6 +389,14 @@ pub trait ProtocolExternalIdentityPort: Send + Sync {
         credential: &ExternalIdentityCredential,
         claims: &BTreeMap<String, Vec<String>>,
     ) -> std::result::Result<(), ProtocolExternalIdentityError>;
+    async fn console_identity(
+        &self,
+        _username: &str,
+    ) -> Result<ConsoleIdentity, ProtocolExternalIdentityError> {
+        Err(ProtocolExternalIdentityError::protocol(
+            "UnsupportedConsoleLogin",
+        ))
+    }
     async fn issue_id_token(
         &self,
         credential: &ExternalIdentityCredential,

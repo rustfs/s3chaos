@@ -90,9 +90,9 @@ select the OIDC suite for its prerequisites and an individual case:
 
 ```bash
 s3chaos doctor --kind protocol --target lab --suite oidc-keycloak \
-  --case oidc-web-identity-basic
+  --case oidc-console-login
 s3chaos run protocol --target lab --suite oidc-keycloak \
-  --case oidc-web-identity-basic
+  --case oidc-console-login
 ```
 
 `doctor --suite` checks the chosen Protocol suite; `--case` narrows its case
@@ -604,7 +604,7 @@ the run and pin `RUSTFS_FAULT_TEST_EXPECTED_CONTEXT` before cleanup.
 Two complementary execution layers:
 
 1. **Native cases** (`src/protocol/cases/`): Rust test cases over authz,
-   IAM, STS, OIDC (Keycloak-backed `AssumeRoleWithWebIdentity`), bucket
+   IAM, STS, OIDC (Console login and Keycloak-backed `AssumeRoleWithWebIdentity`), bucket
    policy, and a bounded compatibility supplement, with fixture ownership and
    durable cleanup. Native case results do not claim coverage of an external
    conformance suite.
@@ -669,14 +669,31 @@ realm and matching RustFS OIDC configuration:
   enabled, and an ID-token protocol mapper of type "user attribute" mapping
   the user attribute `policy` to an ID-token claim `policy` (multivalued
   enabled; a single string is also accepted). The Keycloak admin user needs
-  permission to create and delete users in that realm.
+  permission to create, look up and delete users in that realm.
+  For `oidc-console-login`, enable Standard Flow with public subject identifiers
+  and register the exact redirect URI
+  `<RustFS endpoint>/rustfs/admin/v3/oidc/callback/default`. Use the standard
+  Keycloak username/password form without additional interactive steps for
+  these disposable test users.
 - RustFS server: `RUSTFS_IDENTITY_OPENID_ENABLE=on`,
   `RUSTFS_IDENTITY_OPENID_CONFIG_URL=<issuer/discovery URL>`,
   `RUSTFS_IDENTITY_OPENID_CLIENT_ID/_CLIENT_SECRET`, and
-  `RUSTFS_IDENTITY_OPENID_CLAIM_NAME=policy`.
+  `RUSTFS_IDENTITY_OPENID_CLAIM_NAME=policy`. Use the default provider and a
+  single public origin for the Console redirects and S3 API. For a multi-node
+  deployment, configure the shared load balancer URL as the suite endpoint.
 - s3chaos client: `RUSTFS_PROTOCOL_OIDC_ISSUER`, `_ADMIN_URL`, `_REALM`,
   `_CLIENT_ID`, `_CLIENT_SECRET`, `_ADMIN_USERNAME`, `_ADMIN_PASSWORD`,
   `_ADMIN_REALM` (see constants in `src/protocol/clients/keycloak.rs`).
+
+The external release profile runs both OIDC cases with `--require-all`.
+`oidc-console-login` follows HTTP redirects with a fresh cookie jar. It checks
+that the authorization response sets browser state, that missing and mismatched
+cookies are rejected, and that the original login completes and clears state.
+It uses the resulting Console session to list and read the seeded object,
+compares the bytes, and requires access denial for writes and unrelated buckets.
+The case exercises the HTTP flow through the configured endpoint. It does not
+run Console JavaScript or require requests to reach different backend nodes.
+`oidc-web-identity-basic` covers the separate direct grant and STS exchange.
 
 ```bash
 make protocol-list                                            # case catalog

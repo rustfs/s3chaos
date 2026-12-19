@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod admin;
+pub(crate) mod console_login;
 pub mod keycloak;
 pub mod s3;
 pub mod sts;

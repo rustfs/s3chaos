@@ -1,9 +1,24 @@
 use super::*;
 
-pub(super) const OIDC_CASES: &[ProtocolCase] = &[ProtocolCase {
-    variants: ACCESS_DENIED_VARIANTS,
-    ..oidc_web_identity_case()
-}];
+pub(super) const OIDC_CASES: &[ProtocolCase] = &[
+    ProtocolCase {
+        id: ProtocolCaseId::new(OIDC_CONSOLE_LOGIN),
+        group: "oidc-console",
+        capabilities: &[
+            ProtocolCapability::S3,
+            ProtocolCapability::AdminApi,
+            ProtocolCapability::Iam,
+            ProtocolCapability::Oidc,
+            ProtocolCapability::ExternalIdp,
+        ],
+        variants: ACCESS_DENIED_VARIANTS,
+        ..oidc_web_identity_case()
+    },
+    ProtocolCase {
+        variants: ACCESS_DENIED_VARIANTS,
+        ..oidc_web_identity_case()
+    },
+];
 
 pub(super) const SIGNED_STS_CASES: &[ProtocolCase] = &[
     sts_case(STS_ASSUME_ROLE_BASIC, "sts-assume-role"),
