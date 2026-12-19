@@ -12,6 +12,22 @@ on Kubernetes:
   surface with native test cases across authorization, IAM, STS, OIDC,
   bucket policy, and a bounded compatibility supplement alongside Mint.
 
+## Distributed and SDK qualification
+
+From a checkout with the [SDK dependencies](#sdk-checks-for-s3-tables-iceberg-and-s3-vectors):
+
+```bash
+python -m protocol.qualification list
+python -m protocol.qualification plan --profile regression
+python -m protocol.qualification doctor --case s3-conditional
+```
+
+See the [operation inventory](docs/coverage.csv), [runner and Console guide](docs/QUALIFICATION.md),
+[release checks](docs/RELEASE_QUALIFICATION.md), [host recovery tests](docs/MEMBER_RECOVERY.md),
+[mixed workload](docs/MIXED.md) and [rolling upgrade](docs/UPGRADE.md).
+Use a dedicated deployment for live tests. The commands above describe
+the plan and inspect local dependencies without changing a cluster.
+
 ## Daily workflow
 
 Install once from a checkout with a Rust toolchain:

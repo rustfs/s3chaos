@@ -17,17 +17,33 @@ class DistributedRecoveryTests(unittest.TestCase):
         args = SimpleNamespace(mode=mode, endpoint=[f'http://node{n}:9000' for n in range(1, 5)],
                                fault_node=4, transition_timeout=30, phase_timeout=45)
         calls = []
+        state = dict(run_id='abc', endpoints=args.endpoint, writes=[], table_uuid='table', index_arn='index')
 
         def phase(argv, **kwargs):
             action = argv[3]
             flags = argv[6:]
             calls.append((action, flags))
-            if action == 'prepare':
-                (path / 'fixtures.json').touch()
-            result = {'status': 'failed' if action == broken else 'passed', 'action': action}
+            if action in ('prepare', 'advance'):
+                state['phase'] = 'prepared' if action == 'prepare' else 'advanced'
+                state['writes'].append(dict(version_id=action, snapshot_id=len(calls),
+                                            writer_node=1 if action == 'prepare' else 2,
+                                            vector_keys_written=['left', 'right', 'excluded']
+                                            if action == 'prepare' else ['left']))
+            if action == 'cleanup':
+                state['phase'] = 'cleaned'
+            (path / 'fixtures.json').write_text(json.dumps(state))
+            nodes = [int(i) for i in flags[1::2]] if flags and flags[0] == '--node' else range(1, 5)
+            observation = runner.expected_readback(state)
+            if action == 'reconcile':
+                observation = {key: {'verified_writes': len(state['writes']), 'readback': value,
+                                     'unknown_observed': None} for key, value in observation.items()}
+            result = dict(state, status='failed' if action == broken else 'passed', action=action, consistent=True,
+                          nodes=[dict(node=n, endpoint=args.endpoint[n-1], status='passed', **observation)
+                                 for n in nodes])
             return SimpleNamespace(returncode=0, stdout=json.dumps(result))
 
-        with patch.object(runner, 'wait_members', return_value={'deployment_id': 'test'}), \
+        with patch.dict(runner.os.environ, {'S3CHAOS_FAULT_CONTROL': ''}), \
+                patch.object(runner, 'wait_members', return_value={'deployment_id': 'test'}), \
                 patch.object(runner, 'wait_state') as wait, patch.object(runner, 'readiness', side_effect=samples), \
                 patch.object(runner.subprocess, 'run', side_effect=phase):
             status = runner.run(args, path)
@@ -62,6 +78,8 @@ class DistributedRecoveryTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(waits[-1].args, ('http://node4:9000', 'ready', 30))
         self.assertEqual(report['recovery'], 'ready')
+        self.assertEqual([c[0] for c in calls][-3:], ['advance', 'reconcile', 'cleanup'])
+        self.assertIn('advance', report['error'])
         self.assertEqual(calls[-1][0], 'cleanup')
 
     def test_membership_checks_surviving_drives_and_returning_node_identity(self):
@@ -100,3 +118,21 @@ class DistributedRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'membership'):
                 runner.wait_members('http://node1', [], None, None, 0.05)
             self.assertLess(time.monotonic() - start, 2)
+
+    def test_missing_receipts_and_partial_node_reports_fail(self):
+        state = dict(phase='prepared', run_id='trial', writes=[], endpoints=['http://n1', 'http://n2'])
+        result = dict(state, action='prepare', status='passed')
+        self.assertFalse(runner.complete(result, state, 'prepare', []))
+        row = dict(node=1, endpoint='http://n1', status='passed', s3=[1], iceberg=[1], vectors=[1])
+        result.update(action='verify', nodes=[row], consistent=True)
+        self.assertFalse(runner.complete(result, state, 'verify', [1]))
+        state.update(table_uuid='known', index_arn='index', writes=[
+            dict(writer_node=1, version_id='v1', snapshot_id=11, vector_keys_written=['left', 'right', 'excluded'])])
+        row.update(runner.expected_readback(state))
+        self.assertTrue(runner.complete(result, state, 'verify', [1]))
+        row['s3'][0]['sha256'] = 'wrong'
+        self.assertFalse(runner.complete(result, state, 'verify', [1]))
+        row.update(runner.expected_readback(state))
+        self.assertFalse(runner.complete(result, state, 'verify', [1, 2]))
+        row['vectors'] = None
+        self.assertFalse(runner.complete(result, state, 'verify', [1]))

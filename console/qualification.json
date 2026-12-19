@@ -1,0 +1,190 @@
+[
+  {
+    "domain": "s3",
+    "resources": "Isolated deployment and a temporary versioned bucket.",
+    "cleanup": "The SDK runner deletes owned versions, uploads and bucket.",
+    "packages": ["boto3"],
+    "env": ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
+    "tools": [],
+    "runner": "summary",
+    "cases": [
+      {"id": "s3-conditional", "goal": "CAS writers overlap and only valid preconditions change the object.", "command": "python -m protocol.s3 --case conditional --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 5, "profile": "regression", "release": true, "nodes": 4, "env": []},
+      {"id": "s3-multipart", "goal": "Parts, checksums, completion, cancellation and readback agree.", "command": "python -m protocol.s3 --case multipart --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 5, "profile": "regression", "release": true, "env": [], "nodes": 4},
+      {"id": "s3-multipart-race", "goal": "Completing and aborting the same upload leave one consistent result.", "command": "python -m protocol.s3 --case multipart-race --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 5, "profile": "regression", "release": true, "nodes": 4, "env": []},
+      {"id": "s3-objects", "goal": "Bytes, metadata, ranges, copy and object errors match the request.", "command": "python -m protocol.s3 --case objects", "minutes": 5, "profile": "regression", "release": true, "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "s3-versioning", "goal": "Version reads and delete markers agree across nodes.", "command": "python -m protocol.s3 --case versioning --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 5, "profile": "regression", "release": true, "nodes": 4, "env": []},
+      {"id": "s3-listing", "goal": "Pages return all expected keys once with the correct prefix and delimiter.", "command": "python -m protocol.s3 --case listing --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 5, "profile": "regression", "release": true, "env": [], "nodes": 4},
+      {"id": "s3-listing-large", "goal": "Large listings preserve the complete key set across page boundaries.", "command": "python -m protocol.s3 --case listing-large --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 20, "profile": "extended", "release": true, "env": [], "nodes": 4},
+      {"id": "s3-bucket", "goal": "Bucket settings survive readback and deletion.", "command": "python -m protocol.s3 --case bucket --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 5, "profile": "regression", "release": true, "env": [], "nodes": 4},
+      {"id": "s3-bucket-race", "goal": "Concurrent bucket requests produce consistent identities and errors.", "command": "python -m protocol.s3 --case bucket-race --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 5, "profile": "regression", "release": true, "nodes": 4, "env": []},
+      {"id": "s3-retention", "goal": "Object lock prevents prohibited deletion and permits authorized cleanup.", "command": "python -m protocol.s3 --case retention", "minutes": 5, "profile": "regression", "release": true, "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "s3-encryption", "goal": "Server-side encryption preserves object data and response headers.", "command": "python -m protocol.s3 --case encryption", "minutes": 5, "profile": "regression", "release": true, "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "s3-kms", "goal": "A configured KMS key protects uploads and permits authorized readback.", "command": "python -m protocol.s3 --case kms", "minutes": 5, "profile": "extended", "release": true, "env": ["S3CHAOS_ENDPOINT", "S3CHAOS_KMS_KEY_ID"]},
+      {"id": "s3-sse-c", "goal": "Customer-key operations require the correct key and preserve bytes.", "command": "python -m protocol.s3 --case sse-c", "minutes": 5, "profile": "regression", "release": true, "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "s3-expiry", "goal": "Lifecycle expiration removes eligible records within the polling budget.", "command": "python -m protocol.s3 --case expiry", "minutes": 5, "profile": "extended", "release": true, "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "s3-presign", "goal": "Signed URL constraints control access to the exact object.", "command": "python -m protocol.s3 --case presign", "minutes": 5, "profile": "regression", "release": true, "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "s3-virtual", "goal": "Wildcard DNS routes virtual-host requests to the intended bucket.", "command": "python -m protocol.s3 --case virtual", "minutes": 5, "profile": "extended", "release": true, "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "s3-select", "goal": "CSV selection returns the expected event stream and rows.", "command": "python -m protocol.s3 --case select", "minutes": 5, "profile": "extended", "release": true, "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "s3-clients", "goal": "AWS CLI, mc, rclone, Go, Java and JavaScript uploads match SDK readback.", "command": "python -m protocol.s3 --case clients --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 20, "profile": "extended", "release": true, "env": [], "tools": ["aws", "mc", "rclone", "go", "jbang", "node"], "nodes": 4}
+    ]
+  },
+  {
+    "domain": "data",
+    "resources": "One dedicated warehouse and vector bucket.",
+    "cleanup": "The three workers clean up their own resources.",
+    "packages": ["boto3", "pyiceberg", "pyarrow"],
+    "env": ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "S3CHAOS_TABLE_WAREHOUSE", "S3CHAOS_VECTOR_BUCKET", "S3CHAOS_ENDPOINT"],
+    "tools": [],
+    "runner": "summary",
+    "cases": [
+      {"id": "data-smoke", "goal": "Bucket identity, Iceberg snapshots and vector readback pass independent evidence validation.", "command": "python -m protocol.data_smoke", "minutes": 15, "profile": "smoke", "release": true}
+    ]
+  },
+  {
+    "domain": "tables",
+    "resources": "Dedicated table bucket and temporary namespace.",
+    "cleanup": "Remove owned tables and namespace. Preserve the existing warehouse.",
+    "packages": ["boto3", "pyiceberg", "pyarrow"],
+    "env": ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
+    "tools": [],
+    "runner": "stdout",
+    "cases": [
+      {"id": "table-bucket-lifecycle", "goal": "Create, paginate and delete two table buckets with distinct identities.", "command": "python -m protocol.tables.buckets", "minutes": 2, "profile": "smoke", "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "iceberg-two-snapshot-readback", "goal": "Exact snapshot rows, commit conflicts and schema evolution agree.", "command": "python -m protocol.tables.smoke", "minutes": 5, "profile": "smoke", "env": ["S3CHAOS_ENDPOINT", "S3CHAOS_TABLE_WAREHOUSE"]},
+      {"id": "tables-catalog", "goal": "REST catalog lifecycle, metadata, views and table-bucket behavior agree.", "command": "python -m protocol.tables.qualification catalog", "minutes": 5, "profile": "regression", "release": true, "env": ["S3CHAOS_ENDPOINT", "S3CHAOS_TABLE_WAREHOUSE"]},
+      {"id": "tables-fresh-bucket", "goal": "Explicit case for a disposable deployment. Inspect deletion after populated tables retain historic metadata.", "command": "python -m protocol.tables.qualification catalog --fresh-bucket", "minutes": 5, "profile": "extended", "env": ["S3CHAOS_ENDPOINT"], "explicit": true, "resources": "Temporary populated bucket on a disposable deployment. Cleanup can be blocked by retained Iceberg files.", "cleanup": "Inspect the generated bucket when cleanup fails. Never remove internal catalog metadata by hand."},
+      {"id": "tables-race", "goal": "Concurrent commits preserve history and idempotent replay.", "command": "python -m protocol.tables.qualification race --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\"", "minutes": 8, "profile": "regression", "release": true, "nodes": 3, "env": ["S3CHAOS_TABLE_WAREHOUSE"]},
+      {"id": "tables-maintenance", "goal": "Maintenance preserves live rows and snapshot references.", "command": "python -m protocol.tables.qualification maintenance", "minutes": 6, "profile": "extended", "release": true, "env": ["S3CHAOS_ENDPOINT", "S3CHAOS_TABLE_WAREHOUSE"]},
+      {"id": "tables-engines", "goal": "DuckDB, Spark and Trino agree with PyIceberg on native rows and snapshots.", "command": "python -m protocol.tables.qualification engines", "minutes": 25, "profile": "extended", "release": true, "env": ["S3CHAOS_ENDPOINT", "S3CHAOS_TABLE_WAREHOUSE", "S3CHAOS_TRINO_URL"], "packages": ["pyspark", "trino"], "tools": ["java", "duckdb"]}
+    ]
+  },
+  {
+    "domain": "vectors",
+    "resources": "Dedicated vector bucket and temporary indexes.",
+    "cleanup": "Remove owned indexes, policies and temporary buckets.",
+    "packages": ["boto3"],
+    "env": ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "S3CHAOS_VECTOR_BUCKET"],
+    "tools": [],
+    "runner": "stdout",
+    "cases": [
+      {"id": "s3-vectors-readback", "goal": "Both metrics, policies, tags, 500-row batches and pagination preserve exact values.", "command": "python -m protocol.vectors.smoke", "minutes": 5, "profile": "smoke", "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "s3-vectors-recall", "goal": "Exact neighbors independently verify filtered and unfiltered recall for both metrics.", "command": "python -m protocol.vectors.recall", "minutes": 5, "profile": "regression", "release": true, "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "vectors-pages", "goal": "Snapshot pagination survives mutations and segmented reads recover the entire dataset.", "command": "python -m protocol.vectors.qualification --case pages --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 7, "profile": "regression", "release": true, "nodes": 4, "env": []},
+      {"id": "vectors-race", "goal": "Overlapping writers converge on one complete vector and replay is stable.", "command": "python -m protocol.vectors.qualification --case race --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 7, "profile": "regression", "release": true, "nodes": 4, "env": []},
+      {"id": "vectors-text", "goal": "Text and hybrid search reflect concurrent changes through metadata rebuilds.", "command": "python -m protocol.vectors.qualification --case text --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 7, "profile": "extended", "release": true, "nodes": 4, "env": []},
+      {"id": "vectors-bounds", "goal": "Dimension and top-k boundaries return the expected HTTP status and data.", "command": "python -m protocol.vectors.qualification --case bounds", "minutes": 7, "profile": "regression", "release": true, "env": ["S3CHAOS_ENDPOINT"]},
+      {"id": "s3-vectors-quality", "goal": "Exact recall, latency, concurrent mutations and complete readback agree across all nodes.", "command": "python -m protocol.vectors.quality --churn --concurrency 1 4 --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "performance", "release": true, "nodes": 4}
+    ]
+  },
+  {
+    "domain": "fault",
+    "resources": "Four direct nodes in membership order, admin access and both data buckets.",
+    "cleanup": "Workers remove owned fixtures. The outage controller must restore node 4.",
+    "packages": ["boto3", "pyiceberg", "pyarrow", "requests"],
+    "env": ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "S3CHAOS_TABLE_WAREHOUSE", "S3CHAOS_VECTOR_BUCKET"],
+    "tools": [],
+    "runner": "summary",
+    "cases": [
+      {"id": "distributed-control", "goal": "Verify four-node membership, drive identities and acknowledged data without disruptions.", "command": "python -m fault.distributed_recovery --mode control --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "release": true, "nodes": 4, "env": []},
+      {"id": "distributed-outage", "goal": "Verify four-node membership, drive identities and acknowledged data during node 4 loss and after recovery.", "command": "python -m fault.distributed_recovery --mode outage --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "release": true, "nodes": 4, "env": ["S3CHAOS_FAULT_CONTROL"]},
+      {"id": "deployment-quorum", "goal": "Stop nodes 3 and 4 to verify quorum behavior and check data after recovery.", "command": "python -m fault.deployment_quorum --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "explicit": true, "resources": "Disruptive. Requires an isolated deployment with four nodes in one erasure set and both data buckets.", "cleanup": "The controller must restore nodes 3 and 4. The worker removes owned fixtures.", "nodes": 4, "env": ["S3CHAOS_FAULT_CONTROL"]},
+      {"id": "upgrade", "goal": "Rolling upgrade preserves acknowledged S3 data, Iceberg snapshots and vector rows on every member.", "command": "python -m fault.upgrade --old-sha256 \"$OLD_DIGEST\" --new-sha256 \"$NEW_DIGEST\" --identity \"$UPGRADE_IDENTITY\" --transition \"$UPGRADE_TRANSITION\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 40, "profile": "fault", "nodes": 4, "explicit": true, "resources": "Disposable four-machine deployment, validated binary hashes and trusted upgrade helpers.", "cleanup": "Workers remove owned data. The upgraded deployment remains at the new build.", "env": ["OLD_DIGEST", "NEW_DIGEST", "UPGRADE_IDENTITY", "UPGRADE_TRANSITION"]},
+      {"id": "mixed", "goal": "Three 120 s trials preserve S3, Tables and Vectors data and record timing distributions.", "command": "python -m fault.mixed --duration 120 --trials 3 --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 12, "profile": "performance", "release": true, "nodes": 4}
+    ]
+  },
+  {
+    "domain": "fault",
+    "resources": "Isolated four-member deployment, direct origins in order, both data buckets and a trusted member controller. Active trials disrupt member 4.",
+    "cleanup": "Confirm member 4 has recovered. The worker removes its data and checks the original drive inventory.",
+    "packages": ["boto3", "pyiceberg", "pyarrow", "requests"],
+    "env": ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "S3CHAOS_TABLE_WAREHOUSE", "S3CHAOS_VECTOR_BUCKET", "S3CHAOS_MEMBER_CONTROL"],
+    "tools": [],
+    "runner": "summary",
+    "cases": [
+      {"id": "member-pause-control", "goal": "Run the healthy control for pause with inactive observations.", "command": "python -m fault.member_recovery --fault pause --healthy --control \"$S3CHAOS_MEMBER_CONTROL\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "nodes": 4, "explicit": true},
+      {"id": "member-pause", "goal": "Apply pause to member 4 and check survivor writes, recovery and version history.", "command": "python -m fault.member_recovery --fault pause --control \"$S3CHAOS_MEMBER_CONTROL\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "nodes": 4, "explicit": true},
+      {"id": "member-disk-offline-control", "goal": "Run the healthy control for disk-offline with inactive observations.", "command": "python -m fault.member_recovery --fault disk-offline --healthy --control \"$S3CHAOS_MEMBER_CONTROL\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "nodes": 4, "explicit": true},
+      {"id": "member-disk-offline", "goal": "Apply disk-offline to member 4 and check survivor writes, recovery and version history.", "command": "python -m fault.member_recovery --fault disk-offline --control \"$S3CHAOS_MEMBER_CONTROL\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "nodes": 4, "explicit": true},
+      {"id": "member-partition-control", "goal": "Run the healthy control for partition with inactive observations.", "command": "python -m fault.member_recovery --fault partition --healthy --control \"$S3CHAOS_MEMBER_CONTROL\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "nodes": 4, "explicit": true},
+      {"id": "member-partition", "goal": "Apply partition to member 4 and check survivor writes, recovery and version history.", "command": "python -m fault.member_recovery --fault partition --control \"$S3CHAOS_MEMBER_CONTROL\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "nodes": 4, "explicit": true},
+      {"id": "member-delay-control", "goal": "Run the healthy control for delay with inactive observations.", "command": "python -m fault.member_recovery --fault delay --healthy --control \"$S3CHAOS_MEMBER_CONTROL\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "nodes": 4, "explicit": true},
+      {"id": "member-delay", "goal": "Apply delay to member 4 and check survivor writes, recovery and version history.", "command": "python -m fault.member_recovery --fault delay --control \"$S3CHAOS_MEMBER_CONTROL\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 15, "profile": "fault", "nodes": 4, "explicit": true}
+    ]
+  },
+  {
+    "domain": "fault",
+    "resources": "Local RustFS executable with loopback processes and temporary drives.",
+    "cleanup": "The supervisor terminates its processes and removes temporary storage.",
+    "packages": ["boto3", "pyiceberg", "pyarrow"],
+    "env": ["RUSTFS_BINARY"],
+    "tools": [],
+    "runner": "result",
+    "cases": [
+      {"id": "process-restart-data-recovery", "goal": "Verify acknowledged data across local process and drive faults.", "command": "python -m fault.local_process_recovery --binary \"$RUSTFS_BINARY\"", "minutes": 25, "profile": "fault"},
+      {"id": "replication-outage", "goal": "Compare version and marker histories before, during and after destination downtime.", "command": "python -m fault.local_process_recovery --binary \"$RUSTFS_BINARY\" --scenario replication-outage", "minutes": 4, "profile": "fault", "explicit": true},
+      {"id": "shard-repair", "goal": "Verify isolated shard repair and readback under an independent subsequent fault.", "command": "python -m fault.local_process_recovery --binary \"$RUSTFS_BINARY\" --scenario shard-repair", "minutes": 6, "profile": "fault", "explicit": true},
+      {"id": "shard-corruption", "goal": "Verify object version readback and repair after an isolated data shard byte changes.", "command": "python -m fault.local_process_recovery --binary \"$RUSTFS_BINARY\" --scenario shard-corruption", "minutes": 6, "profile": "fault", "explicit": true},
+      {"id": "metadata-corruption", "goal": "Verify version metadata and repair after a byte changes in one temporary xl.meta file.", "command": "python -m fault.local_process_recovery --binary \"$RUSTFS_BINARY\" --scenario metadata-corruption", "minutes": 6, "profile": "fault", "explicit": true}
+    ]
+  },
+  {
+    "domain": "oidc",
+    "resources": "Saved protocol target, Keycloak realm and configured identities.",
+    "cleanup": "Use s3chaos cleanup RUN_ID if the native fixture registry retains resources.",
+    "packages": [],
+    "env": ["TARGET"],
+    "tools": ["s3chaos"],
+    "runner": "native",
+    "cases": [
+      {"id": "oidc-console-login", "goal": "The sign-in callback creates a usable Console session.", "command": "s3chaos run protocol --target \"$TARGET\" --suite oidc-keycloak --case oidc-console-login", "minutes": 4, "profile": "regression"},
+      {"id": "oidc-console-isolation", "goal": "Two concurrent users retain independent Console identities.", "command": "s3chaos run protocol --target \"$TARGET\" --suite oidc-keycloak --case oidc-console-isolation", "minutes": 4, "profile": "regression"},
+      {"id": "oidc-console-distributed", "goal": "One Console session works across the configured distributed deployment.", "command": "s3chaos run protocol --target \"$TARGET\" --suite oidc-keycloak --case oidc-console-distributed", "minutes": 4, "profile": "regression"},
+      {"id": "oidc-web-identity-basic", "goal": "Web identity credentials enforce the configured S3 permissions.", "command": "s3chaos run protocol --target \"$TARGET\" --suite oidc-keycloak --case oidc-web-identity-basic", "minutes": 4, "profile": "regression"}
+    ]
+  },
+  {
+    "domain": "s3",
+    "resources": "Saved dedicated protocol target.",
+    "cleanup": "Use s3chaos cleanup RUN_ID for retained fixtures.",
+    "packages": [],
+    "env": ["TARGET"],
+    "tools": ["s3chaos"],
+    "runner": "native",
+    "cases": [
+      {"id": "native-smoke", "goal": "The native smoke suite passes with all fixtures removed.", "command": "s3chaos run protocol --target \"$TARGET\" --suite smoke", "minutes": 10, "profile": "smoke"},
+      {"id": "native-regression", "goal": "Full native protocol regression succeeds with all required cases executed.", "command": "s3chaos run protocol --target \"$TARGET\" --suite full-regression", "minutes": 90, "profile": "regression"}
+    ]
+  },
+  {
+    "domain": "fault",
+    "resources": "Saved Kubernetes fault target, Operator and Chaos Mesh.",
+    "cleanup": "Review retained resources before s3chaos cleanup RUN_ID.",
+    "packages": [],
+    "env": ["TARGET"],
+    "tools": ["s3chaos", "kubectl", "jq"],
+    "runner": "native",
+    "cases": [
+      {"id": "fault-smoke", "goal": "Managed Kubernetes fault injection, recovery, validation and cleanup succeed.", "command": "s3chaos run fault --target \"$TARGET\" --suite smoke", "minutes": 30, "profile": "fault"}
+    ]
+  },
+  {
+    "domain": "oidc",
+    "resources": "Dedicated Keycloak realm, four direct nodes, reverse proxy, two data buckets and temporary users.",
+    "cleanup": "The OIDC runner removes the users, policies and data fixtures for this run.",
+    "packages": ["boto3", "pyiceberg", "pyarrow", "requests"],
+    "env": ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "S3CHAOS_TABLE_WAREHOUSE", "S3CHAOS_VECTOR_BUCKET", "RUSTFS_PROTOCOL_OIDC_BACKENDS", "RUSTFS_PROTOCOL_OIDC_ISSUER", "RUSTFS_PROTOCOL_OIDC_ADMIN_URL", "RUSTFS_PROTOCOL_OIDC_REALM", "RUSTFS_PROTOCOL_OIDC_CLIENT_ID", "RUSTFS_PROTOCOL_OIDC_CLIENT_SECRET", "RUSTFS_PROTOCOL_OIDC_ADMIN_USERNAME", "RUSTFS_PROTOCOL_OIDC_ADMIN_PASSWORD", "S3CHAOS_ENDPOINT"],
+    "tools": [],
+    "runner": "oidc",
+    "cases": [
+      {"id": "oidc-sessions", "goal": "Two independent logins survive separate logout flows without affecting the other user session.", "command": "python -m protocol.oidc.lifecycle --case sessions --public-url \"$S3CHAOS_ENDPOINT\" --work-dir \"$WORK_DIR\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 8, "profile": "extended", "nodes": 4, "env": []},
+      {"id": "oidc-refresh", "goal": "Token refresh preserves one provider session and new identities work on all nodes.", "command": "python -m protocol.oidc.lifecycle --case refresh --public-url \"$S3CHAOS_ENDPOINT\" --work-dir \"$WORK_DIR\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 8, "profile": "extended", "nodes": 4, "env": []},
+      {"id": "oidc-services", "goal": "Console and STS users see only their authorized S3, Tables and Vectors data.", "command": "python -m protocol.oidc.lifecycle --case services --public-url \"$S3CHAOS_ENDPOINT\" --work-dir \"$WORK_DIR\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 8, "profile": "extended", "nodes": 4, "env": []},
+      {"id": "oidc-policy", "goal": "Policy and claim changes affect the next login on all nodes.", "command": "python -m protocol.oidc.lifecycle --case policy --public-url \"$S3CHAOS_ENDPOINT\" --work-dir \"$WORK_DIR\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 8, "profile": "extended", "nodes": 4, "env": []},
+      {"id": "oidc-switch", "goal": "Check behavior when the selected proxy backends differ across the login flow.", "command": "python -m protocol.oidc.lifecycle --case switch --public-url \"$S3CHAOS_ENDPOINT\" --work-dir \"$WORK_DIR\" --switch-nodes \"$RUSTFS_PROTOCOL_OIDC_START_NODE\" \"$RUSTFS_PROTOCOL_OIDC_CALLBACK_NODE\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 8, "profile": "extended", "nodes": 4, "env": ["RUSTFS_PROTOCOL_OIDC_START_NODE", "RUSTFS_PROTOCOL_OIDC_CALLBACK_NODE"]},
+      {"id": "oidc-providers", "goal": "Two independent issuers retain distinct sessions and permissions.", "command": "python -m protocol.oidc.lifecycle --case providers --public-url \"$S3CHAOS_ENDPOINT\" --work-dir \"$WORK_DIR\" --secondary-provider \"$RUSTFS_PROTOCOL_OIDC_SECONDARY_PROVIDER\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 8, "profile": "extended", "nodes": 4, "env": ["RUSTFS_PROTOCOL_OIDC_SECONDARY_PROVIDER", "RUSTFS_PROTOCOL_OIDC_SECONDARY_REALM", "RUSTFS_PROTOCOL_OIDC_SECONDARY_ISSUER", "RUSTFS_PROTOCOL_OIDC_SECONDARY_CLIENT_ID", "RUSTFS_PROTOCOL_OIDC_SECONDARY_CLIENT_SECRET"]},
+      {"id": "oidc-rotation", "goal": "Rotate a temporary signing key in the isolated realm and verify access through restoration.", "command": "python -m protocol.oidc.lifecycle --case rotation --public-url \"$S3CHAOS_ENDPOINT\" --work-dir \"$WORK_DIR\" --rotate-keys --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 8, "profile": "extended", "nodes": 4, "env": []},
+      {"id": "oidc-recovery", "goal": "Stop the dedicated identity provider, restart node 4 and verify recovery.", "command": "python -m protocol.oidc.lifecycle --case recovery --public-url \"$S3CHAOS_ENDPOINT\" --work-dir \"$WORK_DIR\" --control \"$S3CHAOS_FAULT_CONTROL\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 20, "profile": "fault", "nodes": 4, "env": ["S3CHAOS_FAULT_CONTROL"]},
+      {"id": "oidc-expiry", "goal": "Expired credentials are rejected on every node and a new session works.", "command": "python -m protocol.oidc.lifecycle --case expiry --public-url \"$S3CHAOS_ENDPOINT\" --work-dir \"$WORK_DIR\" --endpoint \"$NODE_1\" --endpoint \"$NODE_2\" --endpoint \"$NODE_3\" --endpoint \"$NODE_4\"", "minutes": 8, "profile": "extended", "nodes": 4, "env": []}
+    ]
+  }
+]

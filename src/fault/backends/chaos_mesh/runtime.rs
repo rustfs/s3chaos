@@ -599,6 +599,7 @@ mod discovery_tests {
             r#"#!/bin/sh
 set -eu
 case " $* " in
+  *" --fixture-ready "*) exit 0 ;;
   *" apply "*)
     /bin/cat > "$S3CHAOS_APPLY_TIMEOUT_TEST_DIR/created"
     exec /bin/sleep 30 ;;
@@ -610,6 +611,12 @@ esac
         .expect("fake kubectl");
         std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755))
             .expect("executable");
+        // Exclude first-execution checks on new scripts from the 200 ms service deadline.
+        CommandSpec::new(kubectl.to_string_lossy().into_owned())
+            .args(["--fixture-ready"])
+            .timeout(Duration::from_secs(5))
+            .run_checked()
+            .expect("launch fake kubectl before timing apply");
         CommandSpec::new("env").args([
             format!("PATH={}", temporary.path().display()),
             format!("{CHILD}={}", temporary.path().display()),

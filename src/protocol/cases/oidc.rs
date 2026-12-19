@@ -23,7 +23,7 @@ use crate::protocol::{
     },
     cases::{
         CaseContext, ProtocolCaseExecution,
-        authz::{expect_access_denied, expect_eventual_ok, expect_eventual_value, expect_ok},
+        authz::{expect_access_denied, expect_eventual_value, expect_ok},
     },
     catalog::{
         OIDC_CONSOLE_DISTRIBUTED, OIDC_CONSOLE_ISOLATION, OIDC_CONSOLE_LOGIN,
@@ -334,6 +334,25 @@ where
         registry.plan(ResourceKind::Bucket, &unrelated_bucket, case_id, Vec::new())?;
     create_registered_s3_bucket(registry, &unrelated_bucket_handle, services.admin_s3).await?;
 
+    if backends.is_some() {
+        let prefix = format!("cases/{case_id}/");
+        let objects = registry.plan_object_prefix(
+            &unrelated_bucket,
+            &prefix,
+            case_id,
+            vec![unrelated_bucket_handle.id.clone()],
+        )?;
+        transition_external(
+            registry,
+            &objects,
+            "seed unrelated object",
+            services
+                .admin_s3
+                .put_object(&unrelated_bucket, &first.key, b"other-user"),
+        )
+        .await?;
+    }
+
     let result = first
         .exchange(
             &registry.target_fingerprint.endpoint,
@@ -363,6 +382,16 @@ where
             &first.bucket,
             &first.key,
             first.body,
+            &expected,
+        )
+        .await?;
+        check_backend_permissions(
+            context,
+            &client,
+            services.admin_s3,
+            &session.actor_id,
+            &first,
+            &unrelated_bucket,
             &expected,
         )
         .await?;
@@ -438,6 +467,120 @@ async fn check_backends(
     ))
 }
 
+fn require_listing(keys: &[String], expected: &str) -> Result<()> {
+    ensure!(
+        keys.len() == 1 && keys[0] == expected,
+        "OIDC session listed an unexpected object inventory"
+    );
+    Ok(())
+}
+
+async fn check_backend_permissions(
+    context: &mut CaseContext,
+    session: &(impl ProtocolListingPort + ProtocolObjectPort),
+    admin: &impl ProtocolObjectPort,
+    actor: &str,
+    fixture: &Fixture,
+    peer: &str,
+    expected: &BTreeSet<String>,
+) -> Result<()> {
+    use crate::protocol::cases::authz::expect_error_class;
+    use crate::protocol::reporting::ProtocolAssertionClass;
+
+    let Fixture {
+        bucket, key, body, ..
+    } = fixture;
+    let denied = format!("cases/{}/denied-write", context.case_id);
+    context.current_phase = "distributed-authorization".into();
+    // Complete one operation on every backend before advancing. Interleaving
+    // different checks on a round-robin proxy can miss the same node forever.
+    for operation in [
+        "list-own",
+        "put-readonly",
+        "delete-readonly",
+        "get-peer",
+        "list-peer",
+        "get-denied-write-as-admin",
+        "get-preserved-object-as-admin",
+    ] {
+        let mut missing = expected.clone();
+        for _ in 0..expected.len() * 4 {
+            match operation {
+                "list-own" => {
+                    let keys = expect_ok(context, actor, operation, bucket, None, || {
+                        session.list_objects(bucket)
+                    })
+                    .await?;
+                    require_listing(&keys, key)?;
+                }
+                "put-readonly" => {
+                    expect_access_denied(context, actor, operation, bucket, Some(&denied), || {
+                        session.put_object(bucket, &denied, b"denied")
+                    })
+                    .await?
+                }
+                "delete-readonly" => {
+                    expect_access_denied(context, actor, operation, bucket, Some(key), || {
+                        session.delete_object(bucket, key)
+                    })
+                    .await?
+                }
+                "get-peer" => {
+                    expect_access_denied(context, actor, operation, peer, Some(key), || {
+                        session.get_object(peer, key)
+                    })
+                    .await?
+                }
+                "list-peer" => {
+                    expect_access_denied(context, actor, operation, peer, None, || {
+                        session.list_objects(peer)
+                    })
+                    .await?
+                }
+                "get-denied-write-as-admin" => {
+                    expect_error_class(
+                        context,
+                        "admin",
+                        operation,
+                        bucket,
+                        Some(&denied),
+                        ProtocolAssertionClass::NoSuchKey,
+                        || async { admin.get_object(bucket, &denied).await.map(|_| ()) },
+                    )
+                    .await?
+                }
+                "get-preserved-object-as-admin" => {
+                    let bytes = expect_ok(context, "admin", operation, bucket, Some(key), || {
+                        admin.get_object(bucket, key)
+                    })
+                    .await?;
+                    ensure!(bytes == *body, "read-only session changed the object");
+                }
+                _ => unreachable!(),
+            }
+            let node = context
+                .last_backend
+                .take()
+                .filter(|name| expected.contains(name))
+                .ok_or_else(|| anyhow!("{operation} missing or unexpected X-S3Chaos-Backend"))?;
+            let assertion = context
+                .assertions
+                .last_mut()
+                .ok_or_else(|| anyhow!("missing {operation} evidence"))?;
+            assertion
+                .exchange
+                .allowed_response_headers
+                .insert("x-s3chaos-backend".into(), node.clone());
+            missing.remove(&node);
+            if missing.is_empty() {
+                break;
+            }
+        }
+        ensure!(missing.is_empty(), "{operation} not checked on {missing:?}");
+    }
+    Ok(())
+}
+
 async fn check_session(
     context: &mut CaseContext,
     fixture: &Fixture,
@@ -448,15 +591,16 @@ async fn check_session(
 ) -> Result<()> {
     let Fixture { bucket, key, .. } = fixture;
     context.current_phase = "propagation".to_string();
-    expect_eventual_ok(
+    let keys = expect_eventual_value(
         context,
         actor,
         "list-bucket-with-oidc-policy-claim",
         bucket,
         None,
-        || async { session_s3.list_objects(bucket).await.map(|_| ()) },
+        || session_s3.list_objects(bucket),
     )
     .await?;
+    require_listing(&keys, key)?;
     let received = expect_eventual_value(
         context,
         actor,
@@ -1305,6 +1449,18 @@ mod tests {
             let result = console_case(super::OIDC_CONSOLE_ISOLATION, scenario).await;
             assert_eq!(result.report.status, ProtocolCaseStatus::Failed);
             assert!(result.report.failure.unwrap().contains(reason));
+        }
+    }
+
+    #[test]
+    fn listing_requires_one_owned_key() {
+        assert!(super::require_listing(&["own".into()], "own").is_ok());
+        for keys in [
+            vec![],
+            vec!["other".into()],
+            vec!["own".into(), "own".into()],
+        ] {
+            assert!(super::require_listing(&keys, "own").is_err());
         }
     }
 

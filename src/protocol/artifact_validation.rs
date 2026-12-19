@@ -645,9 +645,13 @@ fn validate_subresource_operations(assertions: &[ProtocolAssertion]) -> Result<(
             format!("/{bucket}")
         };
         let method = operation.split('-').next().expect("operation has a method");
+        // The SDK sends "/bucket/" for bucket requests. The raw subresource
+        // client and older reports use "/bucket". A slash in a key is significant.
+        let actual = &entry.exchange.resource;
+        let same_bucket_root = key.is_none() && actual.strip_suffix('/') == Some(resource.as_str());
         ensure!(
             entry.exchange.method.eq_ignore_ascii_case(method)
-                && entry.exchange.resource == resource,
+                && (actual == &resource || same_bucket_root),
             "{operation} recorded an incorrect HTTP method or resource"
         );
 
@@ -1104,6 +1108,25 @@ mod tests {
         let mut incorrect_key = report.clone();
         incorrect_key.assertions.last_mut().unwrap().object_key = Some("different-object".into());
         assert!(validate_case_assertions(case_id, &plan, "default", &incorrect_key).is_err());
+    }
+
+    #[test]
+    fn subresource_evidence_preserves_the_sdk_bucket_root_and_exact_object_keys() {
+        let (plan, mut report) = passing_subresource_case();
+        let index = report
+            .assertions
+            .iter()
+            .position(|entry| entry.operation == "put-bucket-logging")
+            .unwrap();
+        report.assertions[index].exchange.resource.push('/');
+        validate_case_assertions(&report.case_id, &plan, "default", &report).unwrap();
+        for i in [index, 0] {
+            let mut changed = report.clone();
+            changed.assertions[i].exchange.resource.push('/');
+            assert!(
+                validate_case_assertions(&changed.case_id, &plan, "default", &changed).is_err()
+            );
+        }
     }
 
     #[test]

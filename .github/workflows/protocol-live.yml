@@ -3,14 +3,13 @@ name: RustFS protocol live gate
 # Triggers:
 # - workflow_dispatch: full live execution; inputs identify the RustFS build under test and may
 #   redirect the run to a per-candidate endpoint.
-# - repository_dispatch (event_type rustfs-release-candidate): sent by the rustfs repository for
-#   every release candidate so smoke and full regression run against it. client_payload keys
+# - repository_dispatch (event_type rustfs-release-candidate) requires the upstream publisher
+#   to dispatch each candidate to this repository. The client_payload keys
 #   mirror the workflow_dispatch inputs: rustfs_image_digest, rustfs_version, rustfs_endpoint,
-#   rustfs_target_fingerprint.
+#   rustfs_target_fingerprint, rustfs_commit and rustfs_binary_sha256.
 #
 # Dispatch inputs are untrusted. The validate-inputs job constrains their character set, requires
-# a candidate identity (rustfs_version or rustfs_image_digest) for every dispatch so the
-# concurrency group never collapses two candidates onto the ref, and only honors an endpoint
+# an immutable candidate identity for every dispatch and only honors an endpoint
 # override whose host[:port] is listed in the PROTOCOL_LIVE_ENDPOINT_ALLOWLIST repository
 # variable (comma-separated host or host:port entries, compared lowercased and exactly, so an
 # entry without a port accepts only an endpoint without an explicit port; unset or empty refuses
@@ -22,6 +21,14 @@ name: RustFS protocol live gate
 on:
   workflow_dispatch:
     inputs:
+      rustfs_commit:
+        description: "Full Git commit of the requested RustFS build"
+        required: false
+        type: string
+      rustfs_binary_sha256:
+        description: "SHA-256 of the extracted Linux executable"
+        required: false
+        type: string
       rustfs_image_digest:
         description: "RustFS image digest under test (sha256:...), recorded with the run artifacts"
         required: false
@@ -48,13 +55,8 @@ run-name: >-
       || 'RustFS protocol live gate' }}
 
 concurrency:
-  # One group per candidate: GitHub keeps at most one pending run per group and cancels earlier
-  # pending ones, so candidates dispatched in quick succession must not share a group; validate-
-  # inputs refuses dispatches without an identity. A malformed dispatch falls back to the ref
-  # before validation rejects it. Live jobs run on the shared runner pool, so runs for different
-  # candidates may overlap on the default target; fixture names carry the run id, which keeps
-  # their buckets and identities disjoint.
-  group: protocol-live-${{ inputs.rustfs_version || github.event.client_payload.rustfs_version || inputs.rustfs_image_digest || github.event.client_payload.rustfs_image_digest || github.ref }}
+  # Member shutdown and Keycloak rotation share the same dedicated deployment.
+  group: rustfs-protocol-test
   cancel-in-progress: false
 
 env:
@@ -62,6 +64,8 @@ env:
   RUSTFS_PROTOCOL_TEST_DEDICATED: "1"
   # Provenance of the RustFS build under test; every dispatch requires at least one identifier.
   RUSTFS_TARGET_IMAGE_DIGEST: ${{ inputs.rustfs_image_digest || github.event.client_payload.rustfs_image_digest }}
+  RUSTFS_TARGET_COMMIT: ${{ inputs.rustfs_commit || github.event.client_payload.rustfs_commit }}
+  RUSTFS_TARGET_BINARY_SHA256: ${{ inputs.rustfs_binary_sha256 || github.event.client_payload.rustfs_binary_sha256 }}
   RUSTFS_TARGET_VERSION: ${{ inputs.rustfs_version || github.event.client_payload.rustfs_version }}
   RUSTFS_TARGET_ENDPOINT_OVERRIDE: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint }}
   RUSTFS_TARGET_FINGERPRINT_OVERRIDE: ${{ inputs.rustfs_target_fingerprint || github.event.client_payload.rustfs_target_fingerprint }}
@@ -89,11 +93,18 @@ jobs:
           done
           if [[ "$GITHUB_EVENT_NAME" == repository_dispatch || "$GITHUB_EVENT_NAME" == workflow_dispatch ]] \
             && [[ -z "$RUSTFS_TARGET_VERSION" && -z "$RUSTFS_TARGET_IMAGE_DIGEST" ]]; then
-            echo "a dispatch must identify its candidate with rustfs_version or rustfs_image_digest; without one the concurrency group falls back to the ref and a later dispatch would cancel this one" >&2
+            echo "a dispatch must identify its candidate with rustfs_version or rustfs_image_digest" >&2
             exit 1
           fi
           if [[ -z "$RUSTFS_TARGET_ENDPOINT_OVERRIDE" && -n "$RUSTFS_TARGET_FINGERPRINT_OVERRIDE" ]]; then
             echo "rustfs_target_fingerprint override requires rustfs_endpoint override; alone it can only fail the runtime fingerprint pin" >&2
+            exit 1
+          fi
+          [[ -z "$RUSTFS_TARGET_COMMIT" || "$RUSTFS_TARGET_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$RUSTFS_TARGET_BINARY_SHA256" || "$RUSTFS_TARGET_BINARY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ -z "$RUSTFS_TARGET_IMAGE_DIGEST" || "$RUSTFS_TARGET_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [[ -z "$RUSTFS_TARGET_COMMIT" && -z "$RUSTFS_TARGET_BINARY_SHA256" && -z "$RUSTFS_TARGET_IMAGE_DIGEST" ]]; then
+            echo 'a version label also requires the pinned commit or executable digest' >&2
             exit 1
           fi
           decision=none
@@ -149,9 +160,49 @@ jobs:
             echo "endpoint_override_decision=$decision"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  candidate-start:
+    needs: validate-inputs
+    runs-on: ${{ vars.S3CHAOS_RELEASE_RUNNER || 'sm-standard-4' }}
+    environment: rustfs-protocol-test
+    timeout-minutes: 8
+    outputs:
+      run: ${{ steps.pin.outputs.run }}
+    env: &candidate-env
+      RUSTFS_PROTOCOL_OIDC_BACKENDS: ${{ vars.RUSTFS_PROTOCOL_OIDC_BACKENDS }}
+      NODE_1: ${{ secrets.S3CHAOS_NODE_1 }}
+      NODE_2: ${{ secrets.S3CHAOS_NODE_2 }}
+      NODE_3: ${{ secrets.S3CHAOS_NODE_3 }}
+      NODE_4: ${{ secrets.S3CHAOS_NODE_4 }}
+      S3CHAOS_ENDPOINT: ${{ inputs.rustfs_endpoint || github.event.client_payload.rustfs_endpoint || secrets.RUSTFS_PROTOCOL_TEST_ENDPOINT }}
+      S3CHAOS_SSE_C_ENDPOINT: ""
+      S3CHAOS_VIRTUAL_ENDPOINT: ""
+      S3CHAOS_INVENTORY: ${{ vars.S3CHAOS_INVENTORY }}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY }}
+      S3CHAOS_TABLE_WAREHOUSE: ${{ vars.S3CHAOS_TABLE_WAREHOUSE }}
+      S3CHAOS_VECTOR_BUCKET: ${{ vars.S3CHAOS_VECTOR_BUCKET }}
+      S3CHAOS_TRINO_URL: ${{ vars.S3CHAOS_TRINO_URL }}
+      S3CHAOS_KMS_KEY_ID: ${{ vars.S3CHAOS_KMS_KEY_ID }}
+      S3CHAOS_FAULT_CONTROL: ${{ vars.S3CHAOS_FAULT_CONTROL }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: pin
+        run: |
+          run=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          python3 -m protocol.build_identity --observe "$S3CHAOS_INVENTORY" --public-url "$S3CHAOS_ENDPOINT" \
+            --endpoint "$NODE_1" --endpoint "$NODE_2" --endpoint "$NODE_3" --endpoint "$NODE_4" \
+            --run-id "$run" --output target/build/start.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-start-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/build/start.json
+          if-no-files-found: error
+
   smoke:
     name: Native smoke gate
-    needs: validate-inputs
+    needs: [validate-inputs, candidate-start]
     runs-on: sm-standard-4
     environment:
       name: rustfs-protocol-test
@@ -251,6 +302,7 @@ jobs:
           export AWS_SECRET_ACCESS_KEY="$RUSTFS_PROTOCOL_TEST_ADMIN_SECRET_KEY"
           export AWS_DEFAULT_REGION=us-east-1
           python protocol/data_smoke.py --output target/sdk-data
+          python protocol/data_smoke.py --validate "$(find target/sdk-data -name summary.json -type f)"
       - name: Upload SDK data evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -316,8 +368,8 @@ jobs:
 
   expiration-regression:
     name: STS expiration regression
-    needs: [validate-inputs, native-regression]
-    if: ${{ always() && needs.validate-inputs.result == 'success' }}
+    needs: [validate-inputs, candidate-start, native-regression]
+    if: ${{ !cancelled() && needs.validate-inputs.result == 'success' && needs.candidate-start.result == 'success' }}
     runs-on: sm-standard-4
     environment:
       name: rustfs-protocol-test
@@ -372,8 +424,8 @@ jobs:
 
   external-regression:
     name: External identity profile
-    needs: [validate-inputs, native-regression]
-    if: ${{ always() && needs.validate-inputs.result == 'success' }}
+    needs: [validate-inputs, candidate-start, native-regression]
+    if: ${{ !cancelled() && needs.validate-inputs.result == 'success' && needs.candidate-start.result == 'success' }}
     runs-on: sm-standard-4
     environment:
       name: rustfs-protocol-test
@@ -429,10 +481,89 @@ jobs:
             ${{ env.RUSTFS_PROTOCOL_TEST_RUN_ROOT }}
           if-no-files-found: error
 
+  distributed:
+    needs: [candidate-start, sdk-data, native-regression, expiration-regression, external-regression]
+    runs-on: ${{ vars.S3CHAOS_RELEASE_RUNNER || 'sm-standard-4' }}
+    environment: rustfs-protocol-test
+    timeout-minutes: 350
+    env: *candidate-env
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the release workload on the dedicated four-node deployment
+        env:
+          RUN_ID: ${{ needs.candidate-start.outputs.run }}
+        run: |
+          python3 -m protocol.qualification doctor --profile release
+          rc=0
+          python3 -m protocol.qualification run --profile release --run-id "$RUN_ID" --output target/distributed || rc=$?
+          python3 -m protocol.qualification inspect --profile release "target/distributed/$RUN_ID"
+          exit "$rc"
+      - name: Verify recovery after losing two members
+        if: ${{ !cancelled() }}
+        env:
+          RUN_ID: ${{ needs.candidate-start.outputs.run }}
+        run: |
+          rc=0
+          python3 -m protocol.qualification run --case deployment-quorum --run-id "$RUN_ID" --output target/distributed/quorum || rc=$?
+          python3 -m protocol.qualification inspect "target/distributed/quorum/$RUN_ID"
+          exit "$rc"
+      - name: Check session and policy lifecycle
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFS_PROTOCOL_OIDC_ISSUER: ${{ secrets.RUSTFS_PROTOCOL_OIDC_ISSUER }}
+          RUSTFS_PROTOCOL_OIDC_ADMIN_URL: ${{ secrets.RUSTFS_PROTOCOL_OIDC_ADMIN_URL }}
+          RUSTFS_PROTOCOL_OIDC_REALM: ${{ secrets.RUSTFS_PROTOCOL_OIDC_REALM }}
+          RUSTFS_PROTOCOL_OIDC_CLIENT_ID: ${{ secrets.RUSTFS_PROTOCOL_OIDC_CLIENT_ID }}
+          RUSTFS_PROTOCOL_OIDC_CLIENT_SECRET: ${{ secrets.RUSTFS_PROTOCOL_OIDC_CLIENT_SECRET }}
+          RUSTFS_PROTOCOL_OIDC_ADMIN_USERNAME: ${{ secrets.RUSTFS_PROTOCOL_OIDC_ADMIN_USERNAME }}
+          RUSTFS_PROTOCOL_OIDC_ADMIN_PASSWORD: ${{ secrets.RUSTFS_PROTOCOL_OIDC_ADMIN_PASSWORD }}
+          RUSTFS_PROTOCOL_OIDC_SECONDARY_ISSUER: ${{ secrets.RUSTFS_PROTOCOL_OIDC_SECONDARY_ISSUER }}
+          RUSTFS_PROTOCOL_OIDC_SECONDARY_REALM: ${{ secrets.RUSTFS_PROTOCOL_OIDC_SECONDARY_REALM }}
+          RUSTFS_PROTOCOL_OIDC_SECONDARY_CLIENT_ID: ${{ secrets.RUSTFS_PROTOCOL_OIDC_SECONDARY_CLIENT_ID }}
+          RUSTFS_PROTOCOL_OIDC_SECONDARY_CLIENT_SECRET: ${{ secrets.RUSTFS_PROTOCOL_OIDC_SECONDARY_CLIENT_SECRET }}
+        run: |
+          rc=0
+          python3 -m protocol.oidc.lifecycle --work-dir target/distributed/identity --public-url "$S3CHAOS_ENDPOINT" \
+            --endpoint "$NODE_1" --endpoint "$NODE_2" --endpoint "$NODE_3" --endpoint "$NODE_4" \
+            --control "$S3CHAOS_FAULT_CONTROL" --rotate-keys --secondary-provider secondary --switch-nodes n1 n2 || rc=$?
+          python3 -m protocol.qualification inspect --require-oidc target/distributed/identity/report.json
+          exit "$rc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: distributed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/distributed
+          if-no-files-found: error
+
+  candidate-end:
+    if: ${{ always() && needs.candidate-start.result == 'success' }}
+    needs: [candidate-start, smoke, sdk-data, native-regression, expiration-regression, external-regression, distributed]
+    runs-on: ${{ vars.S3CHAOS_RELEASE_RUNNER || 'sm-standard-4' }}
+    environment: rustfs-protocol-test
+    timeout-minutes: 8
+    env: *candidate-env
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-start-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/build
+      - env:
+          RUN_ID: ${{ needs.candidate-start.outputs.run }}
+        run: |
+          python3 -m protocol.build_identity --observe "$S3CHAOS_INVENTORY" --public-url "$S3CHAOS_ENDPOINT" \
+            --endpoint "$NODE_1" --endpoint "$NODE_2" --endpoint "$NODE_3" --endpoint "$NODE_4" \
+            --run-id "$RUN_ID" --before target/build/start.json --output target/build/end.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-end-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/build/end.json
+          if-no-files-found: error
+
   protocol-gate:
     name: Required live protocol checks
     if: ${{ always() }}
-    needs: [validate-inputs, smoke, sdk-data, native-regression, expiration-regression, external-regression]
+    needs: [validate-inputs, candidate-start, smoke, sdk-data, native-regression, expiration-regression, external-regression, distributed, candidate-end]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -446,11 +577,11 @@ jobs:
             --arg digest "$RUSTFS_TARGET_IMAGE_DIGEST" '
             ($jobs | with_entries(.value = .value.result)) as $results |
             ["validate-inputs", "smoke", "sdk-data", "native-regression",
-             "expiration-regression", "external-regression"] as $required |
+             "expiration-regression", "external-regression", "candidate-start", "distributed", "candidate-end"] as $required |
             {
               schema_version: 1, run_id: $run, run_attempt: $attempt, s3chaos_revision: $revision,
               requested_candidate: (if $results["validate-inputs"] == "success"
-                                    then {version: $version, image_digest: $digest} else null end),
+                                    then {version: $version, image_digest: $digest, commit: env.RUSTFS_TARGET_COMMIT, binary_sha256: env.RUSTFS_TARGET_BINARY_SHA256} else null end),
               jobs: $results,
               status: (if all($required[]; $results[.] == "success") then "PASS" else "FAIL" end)
             }' > protocol-gate.json

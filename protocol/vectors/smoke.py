@@ -1,12 +1,17 @@
 """Exercise cosine and Euclidean S3 Vectors indexes in a dedicated test bucket."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import math
 import os
 import re
+import struct
 import sys
 import time
+import threading
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 
@@ -33,6 +38,48 @@ def response_evidence(response):
         if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", value):
             detail[field] = value
     return detail
+
+
+def observe_requests(client, history):
+    url = urlsplit(client.meta.endpoint_url)
+    if url.username is not None or url.password is not None or url.query or url.fragment:
+        raise VectorMismatch("Expected an endpoint without credentials or query parameters")
+
+    def starting(model, params, context, **kwargs):
+        body = params.get("body") or b""
+        record = {"node": client.meta.endpoint_url, "operation": model.name, "method": params["method"],
+                  "path": urlsplit(params["url"]).path, "start_ns": time.time_ns(), "outcome": "unknown"}
+        if isinstance(body, bytes):
+            record["body_sha256"] = hashlib.sha256(body).hexdigest()
+        context["s3chaos_start"] = record
+        history.append(record)
+
+    def completed(model, parsed, context, **kwargs):
+        record = context["s3chaos_start"]
+        record.update(end_ns=time.time_ns(), **response_evidence(parsed),
+                      retries=parsed["ResponseMetadata"].get("RetryAttempts", 0))
+        status = record["http_status"]
+        if status is not None and 200 <= status < 300:
+            record["outcome"] = "acknowledged"
+        elif status is not None and 400 <= status < 500:
+            record["outcome"] = "rejected"
+
+    def errored(exception, context, **kwargs):
+        if "s3chaos_start" in context:
+            context["s3chaos_start"].update(end_ns=time.time_ns(), error=type(exception).__name__)
+
+    client.meta.events.register("after-call-error.s3vectors", errored)
+    client.meta.events.register("before-call.s3vectors", starting)
+    client.meta.events.register("after-call.s3vectors", completed)
+
+
+def verify_history(report):
+    if report.get("status") != "passed":
+        return
+    requests = report.get("requests")
+    if not requests or any(not r.get("request_id") or r.get("outcome") not in ("acknowledged", "rejected")
+                           or not r.get("http_status") or not r.get("end_ns") for r in requests):
+        report.update(status="failed", failure={"phase": "evidence", "error": "Incomplete SDK request history"})
 
 
 def failure(phase, exc):
@@ -118,6 +165,35 @@ def check_inventory(list_page, collection, expected, **parameters):
     raise VectorMismatch("Inventory exceeded the smoke test's 32-page budget")
 
 
+def same_value(actual, expected):
+    """Compare JSON values without accepting true as 1 or false as 0."""
+    if isinstance(expected, dict):
+        return (isinstance(actual, dict) and actual.keys() == expected.keys()
+                and all(same_value(actual[k], v) for k, v in expected.items()))
+    if isinstance(expected, list):
+        return (isinstance(actual, list) and len(actual) == len(expected)
+                and all(same_value(a, b) for a, b in zip(actual, expected)))
+    if type(expected) in (int, float):
+        return type(actual) in (int, float) and actual == expected
+    return type(actual) is type(expected) and actual == expected
+
+
+def same_data(actual, expected):
+    # JSON encoders may choose different decimal spellings for the same float32.
+    if not isinstance(actual, dict) or actual.keys() != {"float32"}:
+        return False
+    values, wanted = actual["float32"], expected["float32"]
+    if not isinstance(values, list) or len(values) != len(wanted):
+        return False
+    if not all(type(x) in (int, float) and math.isfinite(x) for x in values):
+        return False
+    try:
+        encoding = f"<{len(wanted)}f"
+        return struct.pack(encoding, *values) == struct.pack(encoding, *wanted)
+    except (OverflowError, struct.error):
+        return False
+
+
 def check_vectors(operation, rows, expected, fields=("data", "metadata")):
     by_key = {row["key"]: row for row in rows}
     if len(by_key) != len(rows) or set(by_key) != set(expected):
@@ -127,19 +203,21 @@ def check_vectors(operation, rows, expected, fields=("data", "metadata")):
             if field not in fields:
                 if field in by_key[key]:
                     raise VectorMismatch(f"{operation} returned unrequested {field} for {key}")
-            elif by_key[key].get(field) != wanted[field]:
-                raise VectorMismatch(f"{operation} returned incorrect {field} for {key}")
+            else:
+                compare = same_data if field == "data" else same_value
+                if field not in by_key[key] or not compare(by_key[key][field], wanted[field]):
+                    raise VectorMismatch(f"{operation} returned incorrect {field} for {key}")
 
 
-def listing_pages(client, target):
+def listing_pages(client, target, *, page_size=1, limit=32):
     tokens = set()
     page_args = {}
-    for _ in range(32):
+    for _ in range(limit):
         page = client.list_vectors(
-            **target, maxResults=1, returnData=True, returnMetadata=True, **page_args
+            **target, maxResults=page_size, returnData=True, returnMetadata=True, **page_args
         )
         check_status(page)
-        if len(page["vectors"]) > 1:
+        if len(page["vectors"]) > page_size:
             raise VectorMismatch("ListVectors exceeded maxResults")
         token = page.get("nextToken")
         if token is not None and (not isinstance(token, str) or not token or token in tokens):
@@ -149,7 +227,7 @@ def listing_pages(client, target):
             return
         tokens.add(token)
         page_args = {"nextToken": token}
-    raise VectorMismatch("ListVectors exceeded the smoke test's 32-page budget")
+    raise VectorMismatch("ListVectors exceeded the page budget", page_limit=limit)
 
 
 def check_listing(pages, expected):
@@ -158,15 +236,75 @@ def check_listing(pages, expected):
     return len(pages)
 
 
+def check_contents(client, target, expected, *, page_size=500, get_workers=1, list_segments=1):
+    """Read a stable dataset. Each segment owns its continuation tokens."""
+    if not 1 <= get_workers <= 8 or not 1 <= list_segments <= 16 or not 1 <= page_size <= 1000:
+        raise VectorMismatch("Invalid readback concurrency or list configuration")
+    keys = list(expected)
+    if len(set(keys)) != len(keys):
+        raise VectorMismatch("Expected dataset contains duplicate keys")
+    stop = threading.Event()
+
+    def read_batches(worker):
+        try:
+            for offset in range(100 * worker, len(keys), 100 * get_workers):
+                if stop.is_set():
+                    return
+                batch = keys[offset:offset + 100]
+                reply = client.get_vectors(**target, keys=batch, returnData=True, returnMetadata=True)
+                check_vectors("GetVectors", check_status(reply)["vectors"], {key: expected[key] for key in batch})
+        except BaseException:
+            stop.set()
+            raise
+
+    if get_workers == 1:
+        read_batches(0)
+    else:
+        with ThreadPoolExecutor(max_workers=get_workers) as pool:
+            try:
+                list(pool.map(read_batches, range(get_workers)))
+            finally:
+                stop.set()
+
+    remaining = set(keys)
+    segments = []
+    for index in range(list_segments):
+        params = target if list_segments == 1 else dict(target, segmentCount=list_segments, segmentIndex=index)
+        pages = listing_pages(client, params, page_size=page_size, limit=len(keys) + 32)
+        before = len(remaining)
+        for count, rows in enumerate(pages, 1):
+            listed = {row["key"] for row in rows}
+            if not listed <= remaining:
+                raise VectorMismatch("ListVectors returned duplicate or unexpected keys", segment=index, page=count)
+            check_vectors("ListVectors", rows, {key: expected[key] for key in listed})
+            remaining.difference_update(listed)
+        segments.append({"index": index, "pages": count, "rows": before - len(remaining)})
+    if remaining:
+        raise VectorMismatch("ListVectors omitted expected keys", missing_count=len(remaining))
+    result = {"get_count": len(keys), "list_count": len(keys), "list_pages": sum(s["pages"] for s in segments)}
+    if list_segments > 1:
+        result["segments"] = segments
+    return result
+
+
+def check_absent(client, target, keys):
+    for offset in range(0, len(keys), 100):
+        reply = client.get_vectors(**target, keys=keys[offset:offset + 100], returnData=True, returnMetadata=True)
+        check_vectors("GetVectors after delete", check_status(reply)["vectors"], {})
+    return len(keys)
+
+
 def check_query(reply, metric, expected, metadata=None):
     if metadata is None:
         metadata = {"group": "sample"}
     check_status(reply)
     rows = reply["vectors"]
+    if "nextToken" in reply:
+        raise VectorMismatch("QueryVectors returned an unexpected nextToken")
     if reply.get("distanceMetric") != metric or [v["key"] for v in rows] != [key for key, _ in expected]:
         raise VectorMismatch("QueryVectors returned an incorrect metric, filter result, or ranking")
     for row, (key, distance) in zip(rows, expected, strict=True):
-        if row.get("metadata") != metadata:
+        if not same_value(row.get("metadata"), metadata):
             raise VectorMismatch(f"QueryVectors returned incorrect metadata for {row['key']}")
         value = row.get("distance")
         finite = type(value) in (float, int) and -sys.float_info.max <= value <= sys.float_info.max
@@ -208,6 +346,10 @@ def check_snapshot(client, target, metric, near, expected, query, report):
         distance = 1.0 if metric == "cosine" else math.sqrt(2)
         checks["fresh_query"] = check_query(
             client.query_vectors(**current), metric, [(inserted["key"], 0.0), (updated_key, distance)], {"group": "current"},
+        )
+        phase = "QueryVectors topK=1 with two matches"
+        checks["top_k_one"] = check_query(
+            client.query_vectors(**(current | {"topK": 1})), metric, [(inserted["key"], 0.0)], {"group": "current"},
         )
         return after
     except Exception as exc:
@@ -264,6 +406,12 @@ def check_batches(client, target, metric, survivors, report):
         phase = "ListVectors after maximum batch deletion"
         checks["batch_delete_pages"] = check_listing(listing_pages(client, target), survivors)
         checks["batch_delete_count"] = len(keys)
+        phase = "GetVectors after maximum batch deletion"
+        checks["batch_delete_get_absent"] = check_absent(client, target, keys)
+        phase = "QueryVectors after maximum batch deletion"
+        reply = client.query_vectors(**target, topK=1, queryVector=winner["data"], returnMetadata=True,
+                                     returnDistance=True, filter={"group": {"$eq": "bulk"}})
+        checks["batch_delete_query"] = check_query(reply, metric, ())
         phase = "DeleteVectors repeated and missing keys"
         check_status(client.delete_vectors(**target, keys=[keys[0], keys[-1], "absent"]))
         phase = "ListVectors after batch deletions"
@@ -286,6 +434,10 @@ def run_index(client, bucket, metric):
     try:
         reply = check_status(client.create_index(**target, **config, tags=owner))
         arn = check_arn(reply.get("indexArn"), client.meta.region_name, resource)
+        phase = "Confirm create-time index ownership tag"
+        if check_status(client.list_tags_for_resource(resourceArn=arn))["tags"] != owner:
+            raise VectorMismatch("Index does not have the submitted ownership tag")
+        report["checks"]["index_tags_verified"] = True
         created = True
         phase = "GetIndex"
         actual = check_status(client.get_index(**target))["index"]
@@ -370,6 +522,10 @@ def run_index(client, bucket, metric):
                 phase = "Confirm index ownership after CreateIndex failure"
                 report["cleanup"] = recover_ownership(client, client.get_index, target, "index", "indexArn", resource, owner)
                 created = report["cleanup"] == "owned"
+            elif created:
+                phase = "Confirm index ownership before cleanup"
+                if check_status(client.list_tags_for_resource(resourceArn=arn))["tags"].get("s3chaos-owner") != owner["s3chaos-owner"]:
+                    raise VectorMismatch("Index ownership changed before cleanup")
             if created:
                 phase = "DeleteIndex"
                 check_status(client.delete_index(**target))
@@ -519,7 +675,11 @@ def main():
             "s3vectors", endpoint_url=args.endpoint, region_name=args.region,
             config=Config(connect_timeout=5, read_timeout=30, retries={"total_max_attempts": 1}),
         )
+        history = []
+        observe_requests(client, history)
         report = run(client, args.bucket)
+        report["requests"] = history
+        verify_history(report)
     except Exception as exc:
         report = {"case": CASE, "status": "failed", "failure": failure("setup", exc)}
     print(json.dumps(report))

@@ -61,9 +61,28 @@ def list_history(s3, bucket):
             for field, marker in (("Versions", False), ("DeleteMarkers", True)) for v in listing.get(field, [])]
 
 
-def check_history(s3, bucket, history, *, replica=False, deleted=False, timeout=0):
+def ordered_history(history):
     # ListObjectVersions separates markers from data. Both arrays order each key newest first.
-    ordered = sorted(reversed(history), key=lambda entry: (entry["marker"], entry["key"]))
+    return sorted(reversed(history), key=lambda entry: (entry["marker"], entry["key"]))
+
+
+def check_version(s3, bucket, entry, replica):
+    result = s3.get_object(Bucket=bucket, Key=entry["key"], VersionId=entry["version"])
+    with result["Body"] as stream:
+        require(result["VersionId"] == entry["version"] and stream.read() == entry["body"].encode(),
+                f"historical version bytes differ for {entry['key']}")
+    if entry["latest"]:
+        latest = s3.get_object(Bucket=bucket, Key=entry["key"])
+        with latest["Body"] as stream:
+            require(latest["VersionId"] == entry["version"] and stream.read() == entry["body"].encode(),
+                    f"current version differs for {entry['key']}")
+    if replica:
+        status = s3.head_object(Bucket=bucket, Key=entry["key"], VersionId=entry["version"]).get("ReplicationStatus")
+        require(status == "REPLICA", f"{entry['key']} had destination replication status {status!r}")
+
+
+def check_history(s3, bucket, history, *, replica=False, deleted=False, timeout=0):
+    ordered = ordered_history(history)
     expected = [(v["key"], v["version"], v["marker"], v["latest"]) for v in ordered]
     deadline = time.monotonic() + timeout
     while (actual := list_history(s3, bucket)) != expected:
@@ -71,18 +90,7 @@ def check_history(s3, bucket, history, *, replica=False, deleted=False, timeout=
         time.sleep(0.4)
     for entry in history:
         if not entry["marker"]:
-            result = s3.get_object(Bucket=bucket, Key=entry["key"], VersionId=entry["version"])
-            with result["Body"] as stream:
-                require(result["VersionId"] == entry["version"] and stream.read() == entry["body"].encode(),
-                        f"historical version bytes differ for {entry['key']}")
-            if entry["latest"]:
-                latest = s3.get_object(Bucket=bucket, Key=entry["key"])
-                with latest["Body"] as stream:
-                    require(latest["VersionId"] == entry["version"] and stream.read() == entry["body"].encode(),
-                            f"current version differs for {entry['key']}")
-            if replica:
-                status = s3.head_object(Bucket=bucket, Key=entry["key"], VersionId=entry["version"]).get("ReplicationStatus")
-                require(status == "REPLICA", f"{entry['key']} had destination replication status {status!r}")
+            check_version(s3, bucket, entry, replica)
     if replica:
         expect_error(s3.get_object, "NoSuchKey", 404, Bucket=bucket, Key=CONTROL)
     if deleted:
@@ -91,20 +99,87 @@ def check_history(s3, bucket, history, *, replica=False, deleted=False, timeout=
             for key, version, marker, latest in actual]
 
 
-def add_version(s3, bucket, history, key, body=None):
-    if body is None:
-        response = s3.delete_object(Bucket=bucket, Key=key)
-        require(response.get("DeleteMarker") is True, "source DELETE did not create a marker")
-    else:
-        response = s3.put_object(Bucket=bucket, Key=key, Body=body.encode())
-    version = response.get("VersionId")
+def append_version(history, key, body, version, http):
     require(version and version != "null" and all(v["version"] != version for v in history), "missing unique version ID")
     for entry in history:
         if entry["key"] == key:
             entry["latest"] = False
-    history.append({"key": key, "body": body, "marker": body is None, "version": version, "latest": True,
-                    "http": http_observation(response)})
-    return version
+    history.append({"key": key, "body": body, "marker": body is None, "version": version, "latest": True, "http": http})
+
+
+def add_version(s3, record, checkpoint, key, body=None):
+    bucket = record["source_bucket"]
+    pending = record["pending"] = dict(key=key, body=body, outcome="unknown", started_ns=time.time_ns())
+    checkpoint()
+    try:
+        if body is None:
+            response = s3.delete_object(Bucket=bucket, Key=key)
+            require(response.get("DeleteMarker") is True, "source DELETE did not create a marker")
+        else:
+            response = s3.put_object(Bucket=bucket, Key=key, Body=body.encode())
+        append_version(record["versions"], key, body, response.get("VersionId"), http_observation(response))
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        pending["http"] = http_observation(response)
+        if isinstance(response, dict):
+            status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if type(status) is int and 400 <= status < 500 and status != 408:
+                pending["outcome"] = "rejected"
+        pending["finished_ns"] = time.time_ns()
+        raise
+    del record["pending"]
+    checkpoint()
+    return response["VersionId"]
+
+
+def reconcile(source, record, history):
+    """Use the isolated source's exact version delta. Never promote an unacknowledged reply."""
+    pending = record["pending"]
+    observed = list_history(source, record["source_bucket"])
+    known = {row["version"] for row in history}
+    added = [row for row in observed if row[1] not in known]
+    if not added:
+        pending["readback"] = "not_observed"
+        return
+    require(len(added) == 1 and added[0][0] == pending["key"] and added[0][2] is (pending["body"] is None)
+            and added[0][3] is True, "unexpected version after an unconfirmed write")
+    append_version(history, pending["key"], pending["body"], added[0][1], None)
+    pending.update(readback="observed", version=added[0][1])
+    if pending["outcome"] == "rejected":
+        pending["unexpected_effect"] = True
+
+
+def check_after_failure(source, destination, record, checkpoint):
+    history = [item.copy() for item in record["versions"]]
+    checks = record["partial_readback"] = {}
+    if "pending" in record:
+        try:
+            reconcile(source, record, history)
+        except Exception as exc:
+            record["pending"]["readback_error"] = type(exc).__name__
+    deleted = any(r["key"] == EVENT and r["latest"] and r["marker"] for r in history)
+    for site, s3 in (("source", source), ("destination", destination)):
+        replica = site == "destination"
+        rows = [r for r in history if not replica or r["key"] != CONTROL]
+        try:
+            versions = check_history(s3, record[site + "_bucket"], rows, replica=replica, deleted=deleted,
+                                     timeout=85 if replica else 0)
+            checks[site] = dict(status="passed", versions=versions)
+        except Exception as exc:
+            # Listing and default reads can fail even when other version IDs are still readable.
+            readback = {}
+            checks[site] = dict(status="failed", error=type(exc).__name__, versions=readback)
+            for row in rows:
+                if not row["marker"]:
+                    try:
+                        check_version(s3, record[site + "_bucket"], row, replica)
+                        readback[row["version"]] = "passed"
+                    except Exception as error:
+                        readback[row["version"]] = type(error).__name__
+        try:
+            checkpoint()
+        except OSError as exc:
+            checks[site]["checkpoint_error"] = type(exc).__name__
 
 
 def trial(binary, root, record, checkpoint):
@@ -136,6 +211,20 @@ def trial(binary, root, record, checkpoint):
         record["phase"] = name
         checkpoint()
 
+    def verify_recovery(recovered):
+        checkpoint()
+        replicated = [v for v in history if v["key"] != CONTROL]
+        record["verified"]["outage_replay"] = check_history(
+            destination, target_bucket, replicated, replica=True, deleted=True, timeout=85)
+        phase("post-recovery-write")
+        add_version(source, record, checkpoint, AFTER, "written after destination recovery")
+        record["verified"]["final_source"] = check_history(source, source_bucket, history, deleted=True)
+        record["verified"]["final_destination"] = check_history(
+            destination, target_bucket, [v for v in history if v["key"] != CONTROL],
+            replica=True, deleted=True, timeout=45)
+        require(origin.poll() is None and recovered.poll() is None,
+                "a replication site exited during verification")
+
     with server(binary, directories[0], source_address, volumes[0], SOURCE_SETTINGS) as origin, \
             closing(client("s3", "http://" + source_address)) as source, \
             closing(boto3.client("s3", endpoint_url="http://" + target_address, region_name=REGION,
@@ -150,39 +239,57 @@ def trial(binary, root, record, checkpoint):
                 s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
             record["target_arn"] = configure(source, source_address, source_bucket, target_address, target_bucket,
                                              target_key, target_secret)
-            phase("healthy-replication")
-            add_version(source, source_bucket, history, CONTROL, "outside replication rule")
-            add_version(source, source_bucket, history, EVENT, "before target outage")
-            record["verified"]["healthy_object"] = check_history(destination, target_bucket, [history[-1]],
-                                                                 replica=True, timeout=45)
-            add_version(source, source_bucket, history, EVENT)
-            check_history(source, source_bucket, history, deleted=True)
-            record["verified"]["healthy_delete_marker"] = check_history(
-                destination, target_bucket, [v for v in history if v["key"] != CONTROL], replica=True, deleted=True, timeout=45)
-            checkpoint()
-            require(target.poll() is None, "destination exited before the requested outage")
+            try:
+                phase("healthy-replication")
+                add_version(source, record, checkpoint, CONTROL, "outside replication rule")
+                add_version(source, record, checkpoint, EVENT, "before target outage")
+                record["verified"]["healthy_object"] = check_history(destination, target_bucket, [history[-1]],
+                                                                     replica=True, timeout=45)
+                add_version(source, record, checkpoint, EVENT)
+                check_history(source, source_bucket, history, deleted=True)
+                record["verified"]["healthy_delete_marker"] = check_history(
+                    destination, target_bucket, [v for v in history if v["key"] != CONTROL], replica=True, deleted=True, timeout=45)
+                checkpoint()
+                require(target.poll() is None, "destination exited before the requested outage")
+            except Exception:
+                record["failed_phase"] = record["phase"]
+                check_after_failure(source, destination, record, checkpoint)
+                raise
             target.kill()
             record["destination_stop"] = target.wait(timeout=10)
             require(record["destination_stop"] == -signal.SIGKILL, "destination did not stop on SIGKILL")
 
-        phase("destination-offline")
-        version = add_version(source, source_bucket, history, EVENT, "written while destination offline")
-        add_version(source, source_bucket, history, EVENT)
-        status = source.head_object(Bucket=source_bucket, Key=EVENT, VersionId=version).get("ReplicationStatus")
-        require(status in ("PENDING", "FAILED"), f"offline write had unexpected replication status {status!r}")
-        record["offline_replication_status"] = status
-        record["verified"]["offline_source"] = check_history(source, source_bucket, history, deleted=True)
-        phase("recovery")
-        with destination_server() as recovered:
-            record["restarted_destination_pid"] = recovered.pid
-            checkpoint()
-            replicated = [v for v in history if v["key"] != CONTROL]
-            record["verified"]["outage_replay"] = check_history(destination, target_bucket, replicated,
-                                                               replica=True, deleted=True, timeout=85)
-            phase("post-recovery-write")
-            add_version(source, source_bucket, history, AFTER, "written after destination recovery")
-            record["verified"]["final_source"] = check_history(source, source_bucket, history, deleted=True)
-            record["verified"]["final_destination"] = check_history(
-                destination, target_bucket, [v for v in history if v["key"] != CONTROL], replica=True, deleted=True, timeout=45)
-            require(origin.poll() is None and recovered.poll() is None, "a replication site exited during verification")
+        failure = None
+        try:
+            phase("destination-offline")
+            version = add_version(source, record, checkpoint, EVENT, "written while destination offline")
+            add_version(source, record, checkpoint, EVENT)
+            status = source.head_object(Bucket=source_bucket, Key=EVENT, VersionId=version).get("ReplicationStatus")
+            record["offline_replication_status"] = status
+            require(status in ("PENDING", "FAILED"), f"offline write had unexpected replication status {status!r}")
+            record["verified"]["offline_source"] = check_history(source, source_bucket, history, deleted=True)
+        except Exception as exc:
+            failure = exc
+            record["failed_phase"] = record["phase"]
+
+        record["phase"] = "recovery"
+        try:
+            with destination_server() as recovered:
+                record["restarted_destination_pid"] = recovered.pid
+                try:
+                    if failure is None:
+                        verify_recovery(recovered)
+                except Exception as exc:
+                    failure = exc
+                    record["failed_phase"] = record["phase"]
+                if failure is not None:
+                    check_after_failure(source, destination, record, checkpoint)
+        except Exception as exc:
+            record["recovery_error"] = type(exc).__name__
+            if "partial_readback" not in record:
+                check_after_failure(source, destination, record, checkpoint)
+            if failure is None:
+                raise
+        if failure is not None:
+            raise failure
     record.update(phase="complete", status="passed")

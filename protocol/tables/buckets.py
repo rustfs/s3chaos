@@ -5,7 +5,6 @@ import argparse
 from datetime import datetime
 import json
 import os
-import re
 import sys
 from uuid import uuid4
 
@@ -13,6 +12,15 @@ if __package__:
     from .smoke import SmokeFailure, http_observation, step
 else:
     from smoke import SmokeFailure, http_observation, step
+
+
+# RustFS publishes one deployment-wide account for all S3 Tables ARNs.
+# crates/s3tables-protocol/src/s3tables.rs, TABLE_BUCKET_ACCOUNT_ID.
+TABLE_BUCKET_ACCOUNT_ID = '123456789012'
+
+
+def bucket_arn(client, name):
+    return f'arn:aws:s3tables:{client.meta.region_name}:{TABLE_BUCKET_ACCOUNT_ID}:bucket/{name}'
 
 
 def check_status(response, expected, operation):
@@ -79,17 +87,14 @@ def run(client):
             with step(f'CreateTableBucket {name}'):
                 created = client.create_table_bucket(name=name)
                 arn = created.get('arn')
-                region = re.escape(client.meta.region_name)
-                pattern = rf'arn:aws[-a-z0-9]*:s3tables:{region}:([0-9]{{12}}):bucket/{name}'
-                match = re.fullmatch(pattern, arn) if isinstance(arn, str) else None
-                if not match:
-                    raise SmokeFailure('CreateTableBucket returned an ARN outside the generated bucket name or region')
+                if arn != bucket_arn(client, name):
+                    raise SmokeFailure('CreateTableBucket returned an ARN outside the generated bucket name, region or account')
                 owned[name] = arn
                 check_status(created, 200, 'CreateTableBucket')
             with step(f'GetTableBucket {name}'):
                 got = client.get_table_bucket(tableBucketARN=arn)
                 check_status(got, 200, 'GetTableBucket')
-                if (got.get('arn'), got.get('name'), got.get('ownerAccountId')) != (arn, name, match[1]):
+                if (got.get('arn'), got.get('name'), got.get('ownerAccountId')) != (arn, name, TABLE_BUCKET_ACCOUNT_ID):
                     raise SmokeFailure('GetTableBucket returned a different bucket identity')
                 if not isinstance(got.get('createdAt'), datetime):
                     raise SmokeFailure('GetTableBucket returned no valid creation time')

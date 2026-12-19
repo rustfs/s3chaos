@@ -98,10 +98,169 @@
     dom.autoRefresh.addEventListener("change", updateAutoRefresh);
     renderEmpty();
     bindHistory();
+    bindQualification();
     refreshHistory().then(function () {
       if (state.rootExplicit || state.historyTotal === 0) refreshSnapshot();
       else document.querySelector(".dashboard").hidden = true;
     });
+  }
+
+  async function bindQualification() {
+    const field = (name) => document.getElementById("q-" + name);
+    const domain = field("domain"), profile = field("profile"), choice = field("case");
+    const message = field("status"), details = field("evidence"), live = field("live");
+    const panel = document.getElementById("qualification");
+    if (!panel) return;
+    const cases = new Map();
+    try {
+      const response = await fetch("/api/qualification");
+      if (!response.ok) throw new Error();
+      for (const group of await response.json()) {
+        for (const item of group.cases) {
+          const entry = { ...group, ...item };
+          for (const key of ["env", "tools", "packages"]) {
+            entry[key] = group[key].concat(item[key] || []);
+          }
+          for (let n = 1; n <= item.nodes; n++) entry.env.push("NODE_" + n);
+          cases.set(item.id, entry);
+        }
+      }
+    } catch {
+      message.textContent = "Test directory unavailable. Refresh to retry.";
+      return;
+    }
+    const entries = Array.from(cases.values());
+    for (const value of new Set(entries.map(c => c.domain))) domain.add(new Option(value, value));
+    for (const value of new Set([...entries.map(c => c.profile), "release"])) profile.add(new Option(value, value));
+
+    function describe() {
+      const item = cases.get(choice.value);
+      field("fields").replaceChildren();
+      field("goal").textContent = item ? item.goal : "No matching tests.";
+      field("commands").hidden = !item;
+      if (!item) return;
+      const fields = [
+        ["Requirements", item.resources], ["Estimate", item.minutes + " min"],
+        ["Environment", item.env.join(", ")], ["Dependencies", [...item.packages, ...item.tools].join(", ")],
+        ["Cleanup", item.cleanup],
+      ];
+      for (const [title, text] of fields) {
+        const term = document.createElement("dt"), value = document.createElement("dd");
+        term.textContent = title;
+        value.textContent = text;
+        field("fields").append(term, value);
+      }
+      field("commands").textContent = [
+        "python -m protocol.qualification doctor --case " + item.id,
+        "python -m protocol.qualification run --case " + item.id,
+        "", "Worker command", item.command,
+      ].join("\n");
+    }
+
+    function filter() {
+      const plan = entries.filter(c => (!domain.value || domain.value === c.domain)
+        && (!profile.value || profile.value === c.profile || (profile.value === "release" && c.release)));
+      choice.replaceChildren(...plan.map(c => new Option(c.id + (c.explicit ? " (manual)" : ""), c.id)));
+      const scheduled = plan.filter(c => !c.explicit);
+      field("plan").textContent = scheduled.length + " scheduled · ~"
+        + scheduled.reduce((sum, c) => sum + c.minutes, 0) + " min sequential";
+      describe();
+    }
+    domain.onchange = profile.onchange = filter;
+    choice.onchange = describe;
+    filter();
+
+    let timer, request = 0, selected = -1;
+    function render(view) {
+      if (view.format !== "s3chaos-qualification-v1" || !Array.isArray(view.cases) || !view.cases.length
+          || view.cases.length > 1000 || view.cases.some(row => !cases.has(row.id))) throw new Error();
+      const body = field("rows");
+      body.replaceChildren();
+      details.hidden = true;
+      const counts = new Map();
+      view.cases.forEach((row, index) => {
+        counts.set(row.status, (counts.get(row.status) || 0) + 1);
+        const tr = document.createElement("tr");
+        for (const value of [row.id, row.status, row.checks ? row.passed + "/" + row.checks : "—",
+                             row.requests ?? "—", row.cleanup ?? "—"]) {
+          const td = document.createElement("td");
+          td.textContent = value;
+          tr.append(td);
+        }
+        const button = document.createElement("button"), cell = document.createElement("td");
+        button.className = "history-select";
+        button.type = "button";
+        button.textContent = "Evidence & rerun";
+        const show = () => {
+          selected = index;
+          details.hidden = false;
+          details.textContent = "python -m protocol.qualification run --case " + row.id
+            + "\n\n" + JSON.stringify(row, null, 2);
+        };
+        button.onclick = () => {
+          domain.value = profile.value = "";
+          filter();
+          choice.value = row.id;
+          describe();
+          show();
+          details.scrollIntoView({ block: "nearest" });
+        };
+        if (selected === index) show();
+        cell.append(button);
+        tr.append(cell);
+        body.append(tr);
+      });
+      field("results").hidden = false;
+      message.textContent = [view.run_id, view.updated, ...Array.from(counts, ([k, n]) => n + " " + k)].filter(Boolean).join(" · ");
+    }
+
+    async function load(source) {
+      const id = ++request;
+      try {
+        const text = await source();
+        if (id === request) render(JSON.parse(text));
+      } catch {
+        if (id !== request) return;
+        field("results").hidden = details.hidden = true;
+        message.textContent = "Cannot load qualification-view.json. Check the selected file or artifact root.";
+      }
+    }
+
+    function stop() {
+      clearInterval(timer);
+      timer = null;
+      request++;
+      live.textContent = "Follow artifact root";
+    }
+    live.onclick = () => {
+      if (timer) return stop();
+      selected = -1;
+      const root = dom.rootInput.value.trim();
+      const url = "/api/artifact?" + new URLSearchParams({ root, path: "qualification-view.json" });
+      const tick = () => load(async () => {
+        const reply = await fetch(url, { cache: "no-store" });
+        if (!reply.ok) throw new Error();
+        return reply.text();
+      });
+      timer = setInterval(tick, AUTO_REFRESH_MS);
+      live.textContent = "Stop following";
+      tick();
+    };
+    dom.rootInput.addEventListener("input", () => {
+      stop();
+      selected = -1;
+      message.textContent = details.textContent = "";
+      details.hidden = field("results").hidden = true;
+      field("rows").replaceChildren();
+      field("file").value = "";
+    });
+    panel.ontoggle = () => { if (!panel.open) stop(); };
+    field("file").onchange = event => {
+      stop();
+      selected = -1;
+      const file = event.target.files[0];
+      if (file) load(() => file.size <= 2097152 ? file.text() : Promise.reject());
+    };
   }
 
   function bindDom() {
@@ -252,6 +411,7 @@
               state.root = run.root;
               state.rootExplicit = true;
               dom.rootInput.value = run.root;
+              dom.rootInput.dispatchEvent(new Event("input"));
               updateUrlRoot(run.root);
               refreshSnapshot();
             });

@@ -167,7 +167,14 @@ protocol-data-smoke:
 	$(PYTHON) protocol/data_smoke.py
 
 protocol-data-test:
-	$(PYTHON) -m unittest protocol.test_data_smoke protocol.test_cross_node fault.test_distributed_recovery protocol.tables.test_buckets protocol.tables.test_smoke protocol.tables.test_duckdb_readback protocol.vectors.test_smoke protocol.vectors.test_recall fault.test_local_process_recovery fault.test_local_replication
+	$(PYTHON) -m unittest $(patsubst %.py,%,$(subst /,.,$(wildcard protocol/test_*.py protocol/*/test_*.py fault/test_*.py)))
+
+.PHONY: qualification-list qualification-plan
+qualification-list:
+	$(PYTHON) -m protocol.qualification list
+
+qualification-plan:
+	$(PYTHON) -m protocol.qualification plan
 
 .PHONY: fault-process-recovery
 fault-process-recovery:

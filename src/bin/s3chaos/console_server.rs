@@ -94,6 +94,7 @@ pub async fn serve_console(default_root: impl Into<PathBuf>, addr: SocketAddr) -
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/styles.css", get(styles_css))
+        .route("/api/qualification", get(qualification_catalog))
         .route("/api/artifact", get(artifact))
         .route("/api/console", get(console_snapshot))
         .route("/api/runs", get(run_history))
@@ -332,6 +333,14 @@ async fn index() -> Html<&'static str> {
     Html(include_str!("../../../console/index.html"))
 }
 
+async fn qualification_catalog() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        include_str!("../../../console/qualification.json"),
+    )
+        .into_response()
+}
+
 async fn app_js() -> Response {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
@@ -437,6 +446,26 @@ mod tests {
     fn state(default_root: &Path) -> ConsoleServerState {
         ConsoleServerState {
             default_root: default_root.to_path_buf(),
+        }
+    }
+
+    #[tokio::test]
+    async fn qualification_catalog_serves_the_shared_case_list() {
+        let response = super::qualification_catalog().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let groups: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        for domain in ["s3", "tables", "vectors", "oidc", "fault"] {
+            assert!(groups.iter().any(|group| {
+                group["domain"] == domain
+                    && group["cases"].as_array().is_some_and(|c| !c.is_empty())
+            }));
         }
     }
 

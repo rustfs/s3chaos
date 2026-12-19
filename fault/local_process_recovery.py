@@ -19,6 +19,7 @@ from urllib.request import urlopen
 
 from botocore.exceptions import ReadTimeoutError
 
+from fault.evidence import PROCESS_SCENARIOS, REPAIR_MODES
 from fault.recovery_data import BUCKET, REGION, RecoveryFailure, check_fixtures, client, require, write_fixtures
 from protocol.tables.smoke import SmokeFailure, http_observation
 
@@ -119,7 +120,16 @@ def trial(binary, root, mode, record, checkpoint):
     with server(binary, root, address, disks) as proc:
         record.update(phase="write", pid=proc.pid, acknowledged={"discarded_replies": {}})
         checkpoint()
-        write_fixtures(endpoint, record["acknowledged"], mode == "lost-replies")
+        try:
+            write_fixtures(endpoint, record["acknowledged"], mode == "lost-replies", checkpoint)
+        except (Exception, KeyboardInterrupt):
+            record["partial_readback"] = {}
+            from fault.recovery_data import check_partial
+            try:
+                check_partial(endpoint, record["acknowledged"], record["partial_readback"], checkpoint)
+            except (Exception, KeyboardInterrupt) as exc:
+                record["readback_error"] = type(exc).__name__
+            raise
         checkpoint()
         if mode in ("pause", "lost-replies"):
             if mode == "pause":
@@ -166,13 +176,31 @@ def save(path, value):
     pending.replace(path)
 
 
+@contextmanager
+def scratch(output, report):
+    directory = tempfile.TemporaryDirectory(prefix="s3chaos-process-")
+    try:
+        yield directory.name
+    finally:
+        try:
+            directory.cleanup()
+        except OSError as exc:
+            report.update(status="cleanup_failed", cleanup="failed", cleanup_error=type(exc).__name__)
+            save(output, report)
+            raise
+        report["cleanup"] = "passed"
+
+
 def worker(binary, mode, root, path):
     record = {"status": "running"}
     try:
         def checkpoint():
             save(path, record)
 
-        if mode == "replication-outage":
+        if mode in REPAIR_MODES:
+            from fault import local_repair
+            local_repair.trial(binary, root, record, checkpoint)
+        elif mode == "replication-outage":
             from fault import local_replication
             local_replication.trial(binary, root, record, checkpoint)
         elif mode == "cluster-quorum":
@@ -201,8 +229,8 @@ def main():
     parser.add_argument("--binary", type=Path, required=True, help="RustFS executable to start on loopback")
     parser.add_argument("--output", type=Path, default=Path("target/process-recovery"))
     parser.add_argument("--timeout", type=int, default=180, help="maximum seconds per trial")
-    parser.add_argument("--scenario", choices=(*MODES, "replication-outage"),
-                        help="run one trial; replication-outage uses two local sites and is opt-in")
+    parser.add_argument("--scenario", choices=(*MODES, *PROCESS_SCENARIOS),
+                        help="run one trial (replication, repair and corruption require explicit selection)")
     args = parser.parse_args()
     modes = (args.scenario,) if args.scenario else MODES
     if args.timeout <= 0:
@@ -223,7 +251,7 @@ def main():
 
     signal.signal(signal.SIGINT, cancel)
     signal.signal(signal.SIGTERM, cancel)
-    with tempfile.TemporaryDirectory(prefix="s3chaos-process-") as directory:
+    with scratch(output, report) as directory:
         env = {"HOME": directory, "PATH": os.defpath, "AWS_CONFIG_FILE": os.devnull,
                "AWS_SHARED_CREDENTIALS_FILE": os.devnull, "AWS_ACCESS_KEY_ID": secrets.token_hex(10),
                "AWS_SECRET_ACCESS_KEY": secrets.token_hex(24), "AWS_DEFAULT_REGION": REGION,

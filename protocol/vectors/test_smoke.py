@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from protocol.vectors.smoke import (
     VectorMismatch, check_listing, check_query, check_status, check_vectors, expect_error, failure,
-    listing_pages, run, run_bucket, run_index, vector,
+    listing_pages, run, run_bucket, run_index, vector, verify_history,
 )
 
 
@@ -219,6 +219,18 @@ def query_result(metric, *neighbors):
 
 
 class VectorSmokeTests(unittest.TestCase):
+    def test_pass_requires_every_request_to_have_an_http_outcome_and_id(self):
+        good = {"http_status": 200, "outcome": "acknowledged", "request_id": "test-id", "end_ns": 10}
+        for history in ([], [good, good | {"outcome": "unknown"}], [good | {"request_id": ""}],
+                        [good | {"http_status": None}], [good | {"end_ns": None}]):
+            result = {"status": "passed", "requests": history}
+            verify_history(result)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["failure"]["phase"], "evidence")
+        result = {"status": "passed", "requests": [good, good | {"http_status": 404, "outcome": "rejected"}]}
+        verify_history(result)
+        self.assertEqual(result["status"], "passed")
+
     def test_resource_name_and_public_tag_are_logged_before_create(self):
         for bucket in (True, False):
             client = client_with_vectors()
@@ -401,8 +413,10 @@ class VectorSmokeTests(unittest.TestCase):
             self.assertEqual(queries, [
                 *(base | {"filter": {"group": {"$eq": group}}} for group in ("sample", "old", "sample")),
                 base | {"topK": 3, "filter": {"group": {"$nin": ["sample", "excluded"]}}},
+                base | {"topK": 1, "filter": {"group": {"$nin": ["sample", "excluded"]}}},
                 base | {"queryVector": {"float32": [499.0, 1.0]},
                         "filter": {"$and": [{"number": {"$gte": 498}}, {"even": {"$eq": True}}]}},
+                base | {"queryVector": {"float32": [499.0, 1.0]}, "topK": 1, "filter": {"group": {"$eq": "bulk"}}},
             ])
             self.assertEqual(result["checks"]["old_group_query"], [])
             survivor, = result["checks"]["delete_query"]
@@ -423,7 +437,63 @@ class VectorSmokeTests(unittest.TestCase):
             self.assertEqual(checks["compound_query"][0]["key"], "bulk-498")
             reads = [call.kwargs["keys"] for call in client.get_vectors.call_args_list
                      if call.kwargs["indexName"] == result["index"] and len(call.kwargs["keys"]) == 100]
-            self.assertEqual([key for chunk in reads for key in chunk], [f"bulk-{i:03}" for i in range(500)])
+            self.assertEqual([key for chunk in reads for key in chunk], [f"bulk-{i:03}" for i in range(500)] * 2)
+            self.assertTrue(checks["index_tags_verified"])
+            self.assertEqual(checks["batch_delete_get_absent"], 500)
+            self.assertEqual(checks["batch_delete_query"], [])
+
+    def test_ignored_topk_and_spurious_pagination_fail(self):
+        for defect in ("topK", "nextToken"):
+            with self.subTest(defect=defect):
+                client = client_with_vectors()
+                query = client.query_vectors.side_effect
+
+                def broken_query(**params):
+                    if defect == "topK":
+                        return query(**(params | {"topK": 100}))
+                    return query(**params) | {"nextToken": "unexpected"}
+
+                client.query_vectors.side_effect = broken_query
+                result = run_index(client, "test-bucket", "cosine")
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("QueryVectors", result["failure"]["phase"])
+
+    def test_metadata_boolean_is_not_a_number(self):
+        for actual, expected in [(0, False), (1, True), (True, 1)]:
+            with self.subTest(actual=actual):
+                wanted = {"row": {"metadata": {"field": [expected]}}}
+                row = {"key": "row", "metadata": {"field": [actual]}}
+                with self.assertRaisesRegex(VectorMismatch, "incorrect metadata"):
+                    check_vectors("GetVectors", [row], wanted, ("metadata",))
+                with self.assertRaisesRegex(VectorMismatch, "incorrect metadata"):
+                    check_query(ok(vectors=[row | {"distance": 1}], distanceMetric="cosine"), "cosine",
+                                [("row", 1)], wanted["row"]["metadata"])
+
+    def test_batch_delete_stale_read_paths_fail(self):
+        for method in ("get_vectors", "query_vectors"):
+            with self.subTest(method=method):
+                client = client_with_vectors()
+                read = getattr(client, method)
+                original = read.side_effect
+
+                def stale(**params):
+                    result = original(**params)
+                    if client.delete_vectors.call_count == 3:
+                        result["vectors"].append(vector("bulk-499", [500.0, 1.0], "bulk"))
+                    return result
+
+                read.side_effect = stale
+                result = run_index(client, "test-bucket", "cosine")
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("after maximum batch deletion", result["failure"]["phase"])
+
+    def test_missing_index_tag_prevents_data_writes_and_cleanup(self):
+        client = client_with_vectors()
+        client.list_tags_for_resource.side_effect = lambda **kwargs: ok(tags={})
+        result = run_index(client, "test-bucket", "cosine")
+        self.assertEqual((result["status"], result["cleanup"]), ("failed", "not_owned"))
+        client.put_vectors.assert_not_called()
+        client.delete_index.assert_not_called()
 
     def test_snapshot_and_fresh_listing_reject_mixed_versions(self):
         for defect in ("updated_data", "updated_metadata", "missing_deleted", "added_insert", "stale_fresh"):

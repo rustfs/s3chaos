@@ -113,6 +113,80 @@ impl Intercept for RequestShapeInterceptor {
     }
 }
 
+// An assertion owns its request observations, even when other cases run concurrently.
+#[derive(Default)]
+pub(crate) struct Exchange {
+    pub method: Option<String>,
+    pub path: Option<String>,
+    pub status: Option<u16>,
+    pub request_id: Option<String>,
+    pub backend: Option<String>,
+}
+
+tokio::task_local! {
+    static EXCHANGE: std::cell::RefCell<Exchange>;
+}
+
+pub(crate) async fn observe<F: std::future::Future>(operation: F) -> (F::Output, Exchange) {
+    EXCHANGE
+        .scope(Default::default(), async {
+            let result = operation.await;
+            (result, EXCHANGE.with(std::cell::RefCell::take))
+        })
+        .await
+}
+
+#[derive(Debug)]
+struct ExchangeInterceptor;
+
+impl Intercept for ExchangeInterceptor {
+    fn name(&self) -> &'static str {
+        "S3ChaosExchange"
+    }
+
+    fn modify_before_signing(
+        &self,
+        context: &mut BeforeTransmitInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let request = context.request();
+        let _ = EXCHANGE.try_with(|cell| {
+            let mut exchange = cell.borrow_mut();
+            exchange.method = Some(request.method().to_owned());
+            // The query may contain signed parameters. Only persist the resource path.
+            exchange.path = reqwest::Url::parse(request.uri())
+                .ok()
+                .map(|url| url.path().to_owned());
+        });
+        Ok(())
+    }
+
+    fn read_after_execution(
+        &self,
+        context: &FinalizerInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let _ = EXCHANGE.try_with(|cell| {
+            let mut exchange = cell.borrow_mut();
+            if let Some(response) = context.response() {
+                exchange.status = Some(response.status().as_u16());
+                exchange.request_id = response
+                    .headers()
+                    .get("x-amz-request-id")
+                    .map(str::to_owned);
+                let mut labels = response.headers().get_all("x-s3chaos-backend");
+                exchange.backend = match (labels.next(), labels.next()) {
+                    (Some(label), None) => Some(label.to_owned()),
+                    _ => None,
+                };
+            }
+        });
+        Ok(())
+    }
+}
+
 /// One capture per SDK invocation. The finalizer sees the response of the final attempt.
 #[derive(Clone, Debug, Default)]
 struct SdkResponseCapture(Arc<OnceLock<SdkResponseHeaders>>);
@@ -260,6 +334,7 @@ impl ProtocolS3Client {
             .await;
         let mut builder = aws_sdk_s3::config::Builder::from(&shared)
             .force_path_style(true)
+            .interceptor(ExchangeInterceptor)
             .timeout_config(
                 TimeoutConfig::builder()
                     .operation_timeout(Duration::from_secs(15))
@@ -384,6 +459,7 @@ impl ProtocolS3Client {
         bucket: &str,
     ) -> Result<ProtocolListObjectsResult, ProtocolS3Error> {
         let mut continuation = None;
+        let mut tokens = std::collections::BTreeSet::new();
         let mut keys = Vec::new();
         let mut key_count = 0usize;
         loop {
@@ -418,12 +494,24 @@ impl ProtocolS3Client {
                     status: Some(200),
                     request_id: None,
                 })?;
-            if !output.is_truncated().unwrap_or(false) {
-                break;
+            let invalid_page = || ProtocolS3Error {
+                code: "InvalidListObjectsV2Pagination".into(),
+                status: Some(200),
+                request_id: None,
+            };
+            if page_key_count != output.contents().len()
+                || output.contents().iter().any(|o| o.key().is_none())
+            {
+                return Err(invalid_page());
             }
-            continuation = output.next_continuation_token().map(str::to_string);
-            if continuation.is_none() {
-                break;
+            match (output.is_truncated(), output.next_continuation_token()) {
+                (Some(false), None) => break,
+                (Some(true), Some(token))
+                    if !token.is_empty() && tokens.insert(token.to_owned()) =>
+                {
+                    continuation = Some(token.to_owned());
+                }
+                _ => return Err(invalid_page()),
             }
         }
         Ok(ProtocolListObjectsResult { keys, key_count })
@@ -636,6 +724,13 @@ impl ProtocolS3Client {
         let response = self
             .send_raw_signed_s3_request(Method::PUT, &url, &extra_headers, body.to_vec())
             .await?;
+        if response.status != 200 {
+            return Err(ProtocolS3Error {
+                code: "UnexpectedUploadPartStatus".into(),
+                status: Some(response.status),
+                request_id: response.request_id,
+            });
+        }
         response
             .etag
             .filter(|etag| !etag.trim().is_empty())
@@ -728,6 +823,11 @@ impl ProtocolS3Client {
             .map_err(|_| local_s3_error("BuildRawS3Request"))?;
         self.sign_raw_s3_request(&mut request)?;
         let (parts, body) = request.into_parts();
+        let _ = EXCHANGE.try_with(|cell| {
+            let mut exchange = cell.borrow_mut();
+            exchange.method = Some(parts.method.to_string());
+            exchange.path = Some(parts.uri.path().to_owned());
+        });
         let response = self
             .http
             .request(parts.method, url)
@@ -749,6 +849,11 @@ impl ProtocolS3Client {
             .get("x-amz-request-id")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        let _ = EXCHANGE.try_with(|cell| {
+            let mut exchange = cell.borrow_mut();
+            exchange.status = Some(status.as_u16());
+            exchange.request_id.clone_from(&request_id);
+        });
         let etag = response
             .headers()
             .get("etag")
@@ -1786,6 +1891,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_rejects_broken_pagination_and_records_the_wire_exchange() {
+        for (flag, valid) in [
+            ("<IsTruncated>false</IsTruncated>", true),
+            ("<IsTruncated>true</IsTruncated>", false),
+            ("", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let body = format!(
+                "<ListBucketResult><KeyCount>1</KeyCount>{flag}<Contents><Key>key</Key></Contents></ListBucketResult>"
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nX-S3Chaos-Backend: n1\r\nx-amz-request-id: rid\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let capture = tokio::spawn(capture_one_request_with_response(
+                listener,
+                reply.into_bytes(),
+            ));
+            let credential = ActorCredential::generated("actor", "read-user", "resource").unwrap();
+            let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+                .await
+                .unwrap();
+            let (result, exchange) = super::observe(client.list_objects("bucket")).await;
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            assert_eq!(exchange.method.as_deref(), Some("GET"));
+            assert_eq!(exchange.path.as_deref(), Some("/bucket/"));
+            assert_eq!(exchange.status, Some(200));
+            assert_eq!(exchange.request_id.as_deref(), Some("rid"));
+            assert_eq!(exchange.backend.as_deref(), Some("n1"));
+            assert!(capture.await.unwrap().starts_with("GET /bucket/?"));
+        }
+    }
+
+    #[tokio::test]
     async fn backend_evidence_comes_from_one_get_response_header() {
         use crate::protocol::ports::ProtocolObjectPort;
         for (extra, expected) in [
@@ -2108,7 +2248,7 @@ mod tests {
     async fn raw_upload_part_signs_explicit_checksum_header_and_returns_etag() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
-        let response = b"HTTP/1.1 200 OK\r\nconnection: close\r\netag: \"part-etag-1\"\r\ncontent-length: 0\r\n\r\n".to_vec();
+        let response = b"HTTP/1.1 200 OK\r\nconnection: close\r\nx-amz-request-id: upload-123\r\netag: \"part-etag-1\"\r\ncontent-length: 0\r\n\r\n".to_vec();
         let capture = tokio::spawn(capture_one_request_with_response(listener, response));
         let credential =
             ActorCredential::generated("actor", "checksum-user", "resource-1").expect("cred");
@@ -2116,17 +2256,20 @@ mod tests {
             .await
             .expect("client");
 
-        let etag = client
-            .upload_part_with_explicit_checksum(
-                "bucket",
-                "cases/part",
-                "upload-1",
-                1,
-                b"payload",
-                Some((ProtocolChecksumAlgorithm::Sha256, "AAAA")),
-            )
-            .await
-            .expect("200 OK with ETag");
+        let (result, exchange) = super::observe(client.upload_part_with_explicit_checksum(
+            "bucket",
+            "cases/part",
+            "upload-1",
+            1,
+            b"payload",
+            Some((ProtocolChecksumAlgorithm::Sha256, "AAAA")),
+        ))
+        .await;
+        assert_eq!(exchange.status, Some(200));
+        assert_eq!(exchange.method.as_deref(), Some("PUT"));
+        assert_eq!(exchange.path.as_deref(), Some("/bucket/cases/part"));
+        assert_eq!(exchange.request_id.as_deref(), Some("upload-123"));
+        let etag = result.expect("200 OK with ETag");
         assert_eq!(etag, "\"part-etag-1\"");
 
         let head = capture.await.expect("capture");

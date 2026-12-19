@@ -7,7 +7,8 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 import pyarrow as arrow
 
-from protocol.tables.smoke import SmokeFailure, check_table_target, http_observation, make_catalog, verify_rows
+from protocol.tables.smoke import SmokeFailure, check_table_target, http_observation, make_catalog, verify_rows, verify_snapshots
+from protocol.vectors.smoke import check_contents
 
 
 REGION = "us-east-1"
@@ -84,30 +85,35 @@ def append_without_reply(catalog, table, batch, evidence):
         hooks.remove(discard)
 
 
-def write_fixtures(endpoint, receipts, drop_replies=False):
+def write_fixtures(endpoint, receipts, drop_replies=False, checkpoint=lambda: None):
     receipts.setdefault("discarded_replies", {})
     with closing(client("s3", endpoint)) as s3:
         s3.create_bucket(Bucket=BUCKET, ObjectLockEnabledForBucket=True)
-        versions = []
+        versions = receipts["object_versions"] = []
         for index, body in enumerate(BODIES):
             result = s3.put_object(Bucket=BUCKET, Key="event", Body=body,
                                    Metadata={"revision": str(index)}, Tagging=f"revision={index}")
             versions.append(result["VersionId"])
+            checkpoint()
         require(len(set(versions)) == 2 and all(v and v != "null" for v in versions), "missing distinct object versions")
-        receipts["object_versions"] = versions
         source = {"Bucket": BUCKET, "Key": "event", "VersionId": versions[0]}
         for directive in ("COPY", "REPLACE"):
             extra = {"Metadata": {"revision": "replacement"}, "Tagging": "revision=replacement"} if directive == "REPLACE" else {}
-            s3.copy_object(Bucket=BUCKET, Key=directive.lower(), CopySource=source,
-                           MetadataDirective=directive, TaggingDirective=directive, **extra)
+            copy = s3.copy_object(Bucket=BUCKET, Key=directive.lower(), CopySource=source,
+                                  MetadataDirective=directive, TaggingDirective=directive, **extra)
+            receipts.setdefault("copies", {})[directive.lower()] = copy["VersionId"]
+            checkpoint()
         deleted = s3.delete_object(Bucket=BUCKET, Key="event")
         require(deleted.get("DeleteMarker") is True and deleted.get("VersionId") not in (None, "null", *versions),
                 "DeleteObject did not create a distinct delete marker")
         receipts["delete_marker"] = deleted["VersionId"]
+        checkpoint()
         held = s3.put_object(Bucket=BUCKET, Key="held", Body=b"protected", ObjectLockLegalHoldStatus="ON")
         receipts["held_version"] = held["VersionId"]
+        checkpoint()
         expect_error(s3.delete_object, "AccessDenied", 403, Bucket=BUCKET, Key="held", VersionId=held["VersionId"])
         receipts["conditional_version"] = conditional_put(s3, drop_replies, receipts["discarded_replies"])
+        checkpoint()
 
     with closing(client("s3tables", endpoint)) as tables:
         tables.create_table_bucket(name=WAREHOUSE)
@@ -115,7 +121,9 @@ def write_fixtures(endpoint, receipts, drop_replies=False):
     catalog.create_namespace(TABLE[0])
     schema = arrow.schema([("id", arrow.int64()), ("value", arrow.string())])
     table = check_table_target(catalog.create_table(TABLE, schema), endpoint, WAREHOUSE)
-    snapshots = []
+    receipts["table_uuid"] = str(table.metadata.table_uuid)
+    checkpoint()
+    snapshots = receipts["snapshots"] = []
     for index, row in enumerate(ROWS):
         batch = arrow.Table.from_pylist([row], schema=schema)
         if drop_replies and index == 1:
@@ -129,17 +137,25 @@ def write_fixtures(endpoint, receipts, drop_replies=False):
             table.append(batch)
         table = check_table_target(catalog.load_table(TABLE), endpoint, WAREHOUSE)
         snapshots.append(table.current_snapshot().snapshot_id)
+        checkpoint()
     require(len(set(snapshots)) == 2, "missing distinct Iceberg snapshots")
-    receipts["snapshots"] = snapshots
 
     with closing(client("s3vectors", endpoint)) as vectors:
         vectors.create_vector_bucket(vectorBucketName=VECTOR_INDEX["vectorBucketName"])
         vectors.create_index(**VECTOR_INDEX, dataType="float32", dimension=2, distanceMetric="cosine")
-        if drop_replies:
-            with drop_sdk_reply(vectors, "after-call.s3vectors.PutVectors", receipts["discarded_replies"]):
-                vectors.put_vectors(**VECTOR_INDEX, vectors=VECTORS)
-        vectors.put_vectors(**VECTOR_INDEX, vectors=VECTORS)
-        receipts["vector_keys"] = [v["key"] for v in VECTORS]
+        write_vectors(vectors, endpoint, receipts, drop_replies, checkpoint)
+
+
+def write_vectors(vectors, endpoint, receipts, drop_replies, checkpoint):
+    if drop_replies:
+        with drop_sdk_reply(vectors, "after-call.s3vectors.PutVectors", receipts["discarded_replies"]):
+            vectors.put_vectors(**VECTOR_INDEX, vectors=VECTORS)
+        with closing(client("s3vectors", endpoint)) as reader:
+            receipts["before_retry"] = check_contents(reader, VECTOR_INDEX, {v["key"]: v for v in VECTORS})
+            checkpoint()
+    vectors.put_vectors(**VECTOR_INDEX, vectors=VECTORS)
+    receipts["vector_keys"] = [v["key"] for v in VECTORS]
+    checkpoint()
 
 
 def expect_error(operation, code, status, **kwargs):
@@ -196,7 +212,8 @@ def verify_objects(s3, receipts, release_hold):
         obj = {"Bucket": BUCKET, "Key": key}
         copy = s3.get_object(**obj)
         with copy["Body"] as stream:
-            require(stream.read() == BODIES[0] and copy["Metadata"] == {"revision": value}, f"{key} metadata changed")
+            require(copy["VersionId"] == receipts["copies"][key] and stream.read() == BODIES[0]
+                    and copy["Metadata"] == {"revision": value}, f"{key} metadata changed")
         require(s3.get_object_tagging(**obj)["TagSet"] == [{"Key": "revision", "Value": value}], f"{key} tags changed")
     held = {"Bucket": BUCKET, "Key": "held", "VersionId": receipts["held_version"]}
     require(s3.get_object_legal_hold(**held)["LegalHold"]["Status"] == "ON", "legal hold was lost")
@@ -217,20 +234,23 @@ def verify_objects(s3, receipts, release_hold):
                 "reconciled write changed after recovery")
 
 
-def check_fixtures(endpoint, receipts, release_hold=True):
+def check_objects(endpoint, receipts, release_hold):
     with closing(client("s3", endpoint)) as s3:
         verify_objects(s3, receipts, release_hold)
 
-    catalog = make_catalog(endpoint, WAREHOUSE, REGION)
-    table = check_table_target(catalog.load_table(TABLE), endpoint, WAREHOUSE)
-    first, second = receipts["snapshots"]
-    current = table.current_snapshot()
-    require(current and current.snapshot_id == second and current.parent_snapshot_id == first,
-            "Iceberg snapshot ancestry changed")
-    verify_rows(table, ROWS[:1], first)
-    verify_rows(table, ROWS, second)
-    verify_rows(table, ROWS)
 
+def check_table(endpoint, receipts):
+    with closing(make_catalog(endpoint, WAREHOUSE, REGION)) as catalog:
+        table = check_table_target(catalog.load_table(TABLE), endpoint, WAREHOUSE)
+        snapshots = receipts["snapshots"]
+        for i, snapshot in enumerate(snapshots):
+            verify_rows(table, ROWS[:i + 1], snapshot)
+        first, second = snapshots
+        verify_snapshots(table, receipts["table_uuid"], {first: None, second: first}, second)
+        verify_rows(table, ROWS)
+
+
+def check_index(endpoint, receipts):
     with closing(client("s3vectors", endpoint)) as vectors:
         contents = vectors.list_vectors(**VECTOR_INDEX, maxResults=10)
         require(not contents.get("nextToken") and sorted(v["key"] for v in contents["vectors"])
@@ -241,3 +261,55 @@ def check_fixtures(endpoint, receipts, release_hold=True):
         result = vectors.query_vectors(**VECTOR_INDEX, topK=2, queryVector={"float32": [1.0, 0.0]},
                                        filter={"group": {"$eq": "event"}})
         require([v["key"] for v in result["vectors"]] == ["near", "far"], "filtered vector ranking changed")
+
+
+def check_fixtures(endpoint, receipts, release_hold=True):
+    failures = []
+    for name, operation in (("S3", lambda: check_objects(endpoint, receipts, release_hold)),
+                            ("Iceberg", lambda: check_table(endpoint, receipts)),
+                            ("Vectors", lambda: check_index(endpoint, receipts))):
+        try:
+            operation()
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, (RecoveryFailure, SmokeFailure)) else type(exc).__name__
+            failures.append(f"{name}: {reason}")
+    require(not failures, " / ".join(failures))
+
+
+def check_partial(endpoint, receipts, result, checkpoint):
+    """Read each acknowledged item before disposing of an interrupted local fixture."""
+    def check(name, read):
+        try:
+            read()
+            result[name] = {"status": "passed"}
+        except Exception as exc:
+            result[name] = {"status": "failed", "error": type(exc).__name__}
+        try:
+            checkpoint()
+        except OSError as exc:
+            result[name]["checkpoint_error"] = type(exc).__name__
+
+    def check_version(key, version, payload):
+        with closing(client("s3", endpoint)) as s3:
+            response = s3.get_object(Bucket=BUCKET, Key=key, VersionId=version)
+            with response["Body"] as stream:
+                require(response["VersionId"] == version and stream.read() == payload, "wrong S3 history")
+
+    for i, version in enumerate(receipts.get("object_versions", [])):
+        check(f"event-{i}", lambda: check_version("event", version, BODIES[i]))
+    for key, version in receipts.get("copies", {}).items():
+        check(key, lambda: check_version(key, version, BODIES[0]))
+    if "held_version" in receipts:
+        check("held", lambda: check_version("held", receipts["held_version"], b"protected"))
+    if "conditional_version" in receipts:
+        check("objects", lambda: check_objects(endpoint, receipts, release_hold=False))
+    if receipts.get("snapshots"):
+        def snapshot_rows():
+            with closing(make_catalog(endpoint, WAREHOUSE, REGION)) as catalog:
+                table = check_table_target(catalog.load_table(TABLE), endpoint, WAREHOUSE)
+                require(str(table.metadata.table_uuid) == receipts["table_uuid"], "table identity changed")
+                verify_rows(table, ROWS[:i + 1], snapshot)
+        for i, snapshot in enumerate(receipts["snapshots"]):
+            check(f"snapshot-{i}", snapshot_rows)
+    if "vector_keys" in receipts:
+        check("vectors", lambda: check_index(endpoint, receipts))

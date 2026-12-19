@@ -95,7 +95,7 @@ pub(super) async fn run_put_get_delete(
         "admin",
         "get-object-after-delete",
         &bucket,
-        None,
+        Some(&key),
         ProtocolAssertionClass::NoSuchKey,
         || async { s3.get_object(&bucket, &key).await.map(|_| ()) },
     )

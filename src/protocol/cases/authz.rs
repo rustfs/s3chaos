@@ -19,6 +19,7 @@ use tokio::time::Instant;
 use crate::protocol::{
     authorization::ProtocolAuthorizationDimensions,
     cases::CaseContext,
+    clients::s3::{Exchange, observe},
     ports::{ProtocolS3Error, ProtocolS3Response},
     reporting::{
         ProtocolAssertion, ProtocolAssertionClass, ProtocolEventualConsistencyObservation,
@@ -44,12 +45,14 @@ where
     Fut: std::future::Future<Output = std::result::Result<T, ProtocolS3Error>>,
 {
     let started = Instant::now();
-    match invoke().await {
+    let (response, exchange) = observe(invoke()).await;
+    match response {
         Err(error) if error.is_access_denied() => {
             let raw_code = error.code.clone();
             let status = error.status;
             record(
                 context,
+                exchange,
                 assertion(
                     context.dimensions,
                     actor_id,
@@ -75,6 +78,7 @@ where
             let actual = class_for_error(&error);
             record(
                 context,
+                exchange,
                 assertion(
                     context.dimensions,
                     actor_id,
@@ -93,6 +97,7 @@ where
         Ok(_) => {
             record(
                 context,
+                exchange,
                 assertion(
                     context.dimensions,
                     actor_id,
@@ -147,10 +152,12 @@ where
     Fut: std::future::Future<Output = std::result::Result<T, ProtocolS3Error>>,
 {
     let started = Instant::now();
-    match invoke().await {
+    let (response, exchange) = observe(invoke()).await;
+    match response {
         Ok(value) => {
             record(
                 context,
+                exchange,
                 assertion(
                     context.dimensions,
                     actor_id,
@@ -170,6 +177,7 @@ where
             let actual = class_for_error(&error);
             record(
                 context,
+                exchange,
                 assertion(
                     context.dimensions,
                     actor_id,
@@ -206,12 +214,14 @@ where
     let started = Instant::now();
     let mut retries = 0;
     loop {
-        match invoke().await {
+        let (response, exchange) = observe(invoke()).await;
+        match response {
             Err(error) if error.is_access_denied() => {
                 let raw_code = error.code.clone();
                 let status = error.status;
                 record_eventual(
                     context,
+                    exchange,
                     assertion(
                         context.dimensions,
                         actor_id,
@@ -240,6 +250,7 @@ where
             Ok(_) => {
                 record_eventual(
                     context,
+                    exchange,
                     assertion(
                         context.dimensions,
                         actor_id,
@@ -259,6 +270,7 @@ where
                 let actual = class_for_error(&error);
                 record_eventual(
                     context,
+                    exchange,
                     assertion(
                         context.dimensions,
                         actor_id,
@@ -292,13 +304,15 @@ where
     Fut: std::future::Future<Output = std::result::Result<(), ProtocolS3Error>>,
 {
     let started = Instant::now();
-    match invoke().await {
+    let (response, exchange) = observe(invoke()).await;
+    match response {
         Err(error) => {
             let actual = class_for_error(&error);
             let raw_code = error.code.clone();
             let status = error.status;
             record(
                 context,
+                exchange,
                 assertion(
                     context.dimensions,
                     actor_id,
@@ -322,6 +336,7 @@ where
         Ok(()) => {
             record(
                 context,
+                exchange,
                 assertion(
                     context.dimensions,
                     actor_id,
@@ -357,7 +372,8 @@ where
     Fut: std::future::Future<Output = std::result::Result<T, ProtocolS3Error>>,
 {
     let started = Instant::now();
-    match invoke().await {
+    let (response, exchange) = observe(invoke()).await;
+    match response {
         Err(error) => {
             let actual = class_for_error(&error);
             let status_matches = error.status == Some(expected_status);
@@ -366,6 +382,7 @@ where
             let observed_code = error.code.clone();
             record(
                 context,
+                exchange,
                 assertion(
                     context.dimensions,
                     actor_id,
@@ -388,6 +405,7 @@ where
         Ok(_) => {
             record(
                 context,
+                exchange,
                 assertion(
                     context.dimensions,
                     actor_id,
@@ -436,7 +454,7 @@ where
     Fut: std::future::Future<Output = std::result::Result<ProtocolS3Response<T>, ProtocolS3Error>>,
 {
     let started = Instant::now();
-    let response = invoke().await;
+    let (response, exchange) = observe(invoke()).await;
     let observed = response.as_ref().err();
     let mut entry = assertion(
         context.dimensions,
@@ -463,7 +481,7 @@ where
                 .insert("x-amz-request-id".to_string(), request_id.clone());
         }
     }
-    record(context, entry);
+    record(context, exchange, entry);
     let reply = response.map_err(|err| {
         anyhow::anyhow!(
             "{operation}: expected HTTP {expected_status}, received {:?} ({})",
@@ -494,10 +512,12 @@ where
     let started = Instant::now();
     let mut retries = 0;
     loop {
-        match invoke().await {
+        let (response, exchange) = observe(invoke()).await;
+        match response {
             Ok(value) => {
                 record_eventual(
                     context,
+                    exchange,
                     assertion(
                         context.dimensions,
                         actor_id,
@@ -524,6 +544,7 @@ where
                 let actual = class_for_error(&error);
                 record_eventual(
                     context,
+                    exchange,
                     assertion(
                         context.dimensions,
                         actor_id,
@@ -544,29 +565,51 @@ where
 }
 
 fn is_transient_propagation_error(context: &CaseContext, error: &ProtocolS3Error) -> bool {
-    error.is_access_denied()
-        || (context.current_phase == "propagation"
-            && matches!(
+    context.current_phase == "propagation"
+        && (error.is_access_denied()
+            || (matches!(
                 context.dimensions.actor_source,
                 crate::protocol::authorization::ProtocolActorSource::AssumedRole
                     | crate::protocol::authorization::ProtocolActorSource::StsSession
-            )
-            && matches!(error.code.as_str(), "InvalidClientTokenId" | "InvalidToken"))
+            ) && matches!(error.code.as_str(), "InvalidClientTokenId" | "InvalidToken")))
 }
 
-fn record(context: &mut CaseContext, mut assertion: ProtocolAssertion) {
+fn record(context: &mut CaseContext, exchange: Exchange, mut assertion: ProtocolAssertion) {
+    context.last_backend = exchange.backend;
+    if let Some(method) = exchange.method {
+        assertion.exchange.method = method;
+    }
+    if let Some(path) = exchange.path {
+        assertion.exchange.resource = path;
+    }
+    if let Some(status) = exchange.status {
+        assertion.http_status = Some(status);
+        assertion.exchange.status = Some(status);
+    }
+    if let Some(id) = exchange.request_id {
+        assertion.request_id = Some(id.clone());
+        assertion.exchange.request_id = Some(id.clone());
+        assertion
+            .exchange
+            .allowed_response_headers
+            .insert("x-amz-request-id".into(), id);
+    }
     assertion.phase.clone_from(&context.current_phase);
     context.assertions.push(assertion);
 }
 
-fn record_eventual(context: &mut CaseContext, mut assertion: ProtocolAssertion) {
+fn record_eventual(
+    context: &mut CaseContext,
+    exchange: Exchange,
+    mut assertion: ProtocolAssertion,
+) {
     let policy = eventual_consistency_policy();
     assertion.eventual_consistency = Some(ProtocolEventualConsistencyObservation {
         deadline_millis: policy.deadline_millis,
         interval_millis: policy.interval_millis,
         last_observed: format!("{:?}", assertion.actual),
     });
-    record(context, assertion);
+    record(context, exchange, assertion);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -632,7 +675,8 @@ fn method_for_operation(operation: &str) -> &'static str {
         "POST"
     } else if operation.starts_with("delete-") || operation.starts_with("abort-") {
         "DELETE"
-    } else if operation.starts_with("put-")
+    } else if operation == "update-object"
+        || operation.starts_with("put-")
         || operation.starts_with("copy-")
         || operation.starts_with("upload-part")
     {
@@ -805,6 +849,35 @@ mod tests {
                 .map(String::as_str),
             Some("request-123")
         );
+    }
+
+    #[tokio::test]
+    async fn admin_denial_in_assertion_is_immediate() {
+        let mut context = CaseContext::new("admin", dimensions());
+        context.current_phase = "assertion".into();
+        let calls = AtomicUsize::new(0);
+        let result = expect_eventual_ok(
+            &mut context,
+            "admin",
+            "get-object",
+            "bucket",
+            Some("key"),
+            || async {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(ProtocolS3Error {
+                        code: "AccessDenied".into(),
+                        status: Some(403),
+                        request_id: None,
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(context.assertions[0].http_status, Some(403));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+import heapq
 import json
 import math
 import os
@@ -11,7 +12,8 @@ import sys
 import time
 from uuid import uuid4
 
-from .smoke import VectorMismatch, check_arn, check_status, expect_error, failure, recover_ownership, vector
+from .smoke import (VectorMismatch, check_arn, check_contents, check_status, expect_error, failure,
+                    observe_requests, recover_ownership, vector, verify_history)
 
 
 CASE = "s3-vectors-recall"
@@ -66,7 +68,7 @@ def distances(records, query, metric):
 
 def score(reply, metric, candidates, top_k):
     rows = check_status(reply)["vectors"]
-    if reply.get("distanceMetric") != metric or len(rows) != top_k or reply.get("nextToken") is not None:
+    if reply.get("distanceMetric") != metric or len(rows) != top_k or "nextToken" in reply:
         raise VectorMismatch("QueryVectors returned the wrong metric, count or pagination")
     keys = [row["key"] for row in rows]
     if len(set(keys)) != top_k or not set(keys) <= candidates.keys():
@@ -78,7 +80,7 @@ def score(reply, metric, candidates, top_k):
                 or not math.isclose(actual, candidates[row["key"]], abs_tol=2e-6, rel_tol=2e-6)):
             raise VectorMismatch("QueryVectors returned an incorrect or unordered distance", key=row["key"])
         previous = actual
-    ranked = sorted(candidates, key=candidates.__getitem__)
+    ranked = heapq.nsmallest(top_k, candidates, key=candidates.__getitem__)
     cutoff = candidates[ranked[top_k - 1]]
     tolerance = COSINE_TIE_ABS_TOL if metric == "cosine" else 0.0
     better = {key for key in ranked[:top_k] if cutoff - candidates[key] > tolerance}
@@ -149,6 +151,11 @@ def run_index(client, bucket, metric, records, probes, top_k, min_recall, result
         phase = "PutVectors"
         for offset in range(0, len(records), 500):
             check_status(client.put_vectors(**target, vectors=records[offset:offset + 500]))
+        phase = "Verify full vector dataset"
+        expected = {row["key"]: row for row in records}
+        if len(expected) != len(records):
+            raise VectorMismatch("Generated duplicate vector keys")
+        result["integrity"] = check_contents(client, target, expected)
         phase = "QueryVectors"
         result["queries"] = measure(client, target, metric, records, probes, top_k, min_recall)
         if not all(scope["passed"] for scope in result["queries"].values()):
@@ -229,8 +236,12 @@ def main():
 
             client = boto3.client("s3vectors", endpoint_url=args.endpoint, region_name=args.region,
                                   config=Config(connect_timeout=5, read_timeout=30, retries={"total_max_attempts": 1}))
+            history = []
+            observe_requests(client, history)
             result = run(client, args.bucket, args.rows, args.dimension, args.queries, args.top_k, args.min_recall, args.seed,
                          interrupts=interrupts)
+            result["requests"] = history
+            verify_history(result)
         except KeyboardInterrupt:
             result = {"case": CASE, "status": "interrupted"}
         except Exception as exc:
