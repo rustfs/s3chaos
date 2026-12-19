@@ -1,8 +1,8 @@
 use super::*;
 
-pub(super) const OIDC_CASES: &[ProtocolCase] = &[
+const fn console_case(id: &'static str) -> ProtocolCase {
     ProtocolCase {
-        id: ProtocolCaseId::new(OIDC_CONSOLE_LOGIN),
+        id: ProtocolCaseId::new(id),
         group: "oidc-console",
         capabilities: &[
             ProtocolCapability::S3,
@@ -13,7 +13,13 @@ pub(super) const OIDC_CASES: &[ProtocolCase] = &[
         ],
         variants: ACCESS_DENIED_VARIANTS,
         ..oidc_web_identity_case()
-    },
+    }
+}
+
+pub(super) const OIDC_CASES: &[ProtocolCase] = &[
+    console_case(OIDC_CONSOLE_DISTRIBUTED),
+    console_case(OIDC_CONSOLE_ISOLATION),
+    console_case(OIDC_CONSOLE_LOGIN),
     ProtocolCase {
         variants: ACCESS_DENIED_VARIANTS,
         ..oidc_web_identity_case()

@@ -51,6 +51,8 @@ pub const IAM_EXPLICIT_DENY_OVERRIDES_ALLOW: &str = "iam-explicit-deny-overrides
 pub const IAM_GROUP_POLICY: &str = "iam-group-policy";
 pub const IAM_USER_MANAGED_POLICY_READONLY: &str = "iam-user-managed-policy-readonly";
 pub const IAM_USER_MANAGED_POLICY_DETACH: &str = "iam-user-managed-policy-detach";
+pub const OIDC_CONSOLE_DISTRIBUTED: &str = "oidc-console-distributed";
+pub const OIDC_CONSOLE_ISOLATION: &str = "oidc-console-isolation";
 pub const OIDC_CONSOLE_LOGIN: &str = "oidc-console-login";
 pub const OIDC_WEB_IDENTITY_BASIC: &str = "oidc-web-identity-basic";
 pub const PUBLIC_ACCESS_BLOCK_ROUND_TRIP: &str = "public-access-block-round-trip";
@@ -1085,9 +1087,10 @@ mod tests {
         COMPAT_VERSIONING_HEAD_REMOVAL, DELETE_FORCE_HEADER_CONTRACT,
         IAM_CANNED_POLICY_CONSOLE_ADMIN_DELETE, IAM_CANNED_POLICY_MATRIX,
         IAM_EXPLICIT_DENY_OVERRIDES_ALLOW, IAM_GROUP_POLICY, IAM_USER_MANAGED_POLICY_DETACH,
-        IAM_USER_MANAGED_POLICY_READONLY, OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC,
-        PUBLIC_ACCESS_BLOCK_ROUND_TRIP, STS_ASSUME_ROLE_BASIC, STS_EXPIRED_TOKEN_DENIED,
-        STS_SESSION_POLICY_DENY_PUT, STS_SESSION_POLICY_NARROWS_ROLE, protocol_case_catalog,
+        IAM_USER_MANAGED_POLICY_READONLY, OIDC_CONSOLE_DISTRIBUTED, OIDC_CONSOLE_ISOLATION,
+        OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC, PUBLIC_ACCESS_BLOCK_ROUND_TRIP,
+        STS_ASSUME_ROLE_BASIC, STS_EXPIRED_TOKEN_DENIED, STS_SESSION_POLICY_DENY_PUT,
+        STS_SESSION_POLICY_NARROWS_ROLE, protocol_case_catalog,
     };
     use std::collections::BTreeSet;
 
@@ -1124,6 +1127,8 @@ mod tests {
                 IAM_GROUP_POLICY,
                 IAM_USER_MANAGED_POLICY_READONLY,
                 IAM_USER_MANAGED_POLICY_DETACH,
+                OIDC_CONSOLE_DISTRIBUTED,
+                OIDC_CONSOLE_ISOLATION,
                 OIDC_CONSOLE_LOGIN,
                 OIDC_WEB_IDENTITY_BASIC,
                 PUBLIC_ACCESS_BLOCK_ROUND_TRIP,

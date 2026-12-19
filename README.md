@@ -670,7 +670,7 @@ realm and matching RustFS OIDC configuration:
   the user attribute `policy` to an ID-token claim `policy` (multivalued
   enabled; a single string is also accepted). The Keycloak admin user needs
   permission to create, look up and delete users in that realm.
-  For `oidc-console-login`, enable Standard Flow with public subject identifiers
+  For all Console cases, enable Standard Flow with public subject identifiers
   and register the exact redirect URI
   `<RustFS endpoint>/rustfs/admin/v3/oidc/callback/default`. Use the standard
   Keycloak username/password form without additional interactive steps for
@@ -685,15 +685,37 @@ realm and matching RustFS OIDC configuration:
   `_CLIENT_ID`, `_CLIENT_SECRET`, `_ADMIN_USERNAME`, `_ADMIN_PASSWORD`,
   `_ADMIN_REALM` (see constants in `src/protocol/clients/keycloak.rs`).
 
-The external release profile runs both OIDC cases with `--require-all`.
+The external release profile runs all four OIDC cases with `--require-all`.
 `oidc-console-login` follows HTTP redirects with a fresh cookie jar. It checks
 that the authorization response sets browser state, that missing and mismatched
 cookies are rejected, and that the original login completes and clears state.
 It uses the resulting Console session to list and read the seeded object,
 compares the bytes, and requires access denial for writes and unrelated buckets.
-The case exercises the HTTP flow through the configured endpoint. It does not
-run Console JavaScript or require requests to reach different backend nodes.
 `oidc-web-identity-basic` covers the separate direct grant and STS exchange.
+`oidc-console-isolation` signs two users in concurrently with independent cookie
+jars and distinct policies. Each session must read its own object and receive
+access denied when listing the other bucket or reading its object.
+
+`oidc-console-distributed` uses one Console session through the shared endpoint.
+Set the Actions repository variable `RUSTFS_PROTOCOL_OIDC_BACKENDS` (or export
+it locally) to the complete list of 2–32 distinct backend names, for example
+`n1,n2,n3,n4`. Choose non-sensitive labels as they appear in the report.
+Configure the trusted test proxy to preserve affinity within a login, distribute
+S3 requests per request, disable caching and overwrite `X-S3Chaos-Backend` on
+responses with the actual server name. For example, in the HAProxy S3 backend:
+
+```haproxy
+balance roundrobin
+http-response set-header X-S3Chaos-Backend %[srv_name]
+```
+
+After initial policy propagation, each read must return the expected bytes.
+The case allows up to four reads per configured backend on average to account
+for interleaved traffic. Missing or unexpected labels, incomplete coverage and
+failed reads fail the required profile. Configure the proxy and variable before
+enabling this release gate. For local single-node checks select
+`--case oidc-console-login`. The Console cases use HTTP without executing
+JavaScript. They do not require authorization and callback on different nodes.
 
 ```bash
 make protocol-list                                            # case catalog
