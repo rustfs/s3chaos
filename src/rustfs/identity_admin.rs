@@ -16,10 +16,69 @@
 
 use super::{RustfsAdminResponse, RustfsAdminTransport};
 use http::Method;
+#[cfg(test)]
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(crate) const ADMIN_PREFIX: &str = "/rustfs/admin/v3";
+#[cfg(test)]
+pub(crate) const ACCOUNT_PERMISSIONS_PATH: &str = "/rustfs/admin/v4/account/permissions";
 type AdminResult<T> = std::result::Result<T, RustfsAdminError>;
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AccountPermissionCheck {
+    pub id: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_type: Option<String>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct AccountPermissionDecision {
+    pub id: String,
+    pub decision: String,
+    #[serde(default)]
+    pub potential: Option<bool>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Deserialize)]
+struct AccountPermissionsEnvelope {
+    results: Vec<AccountPermissionDecision>,
+}
+
+#[cfg(test)]
+pub(crate) fn console_bucket_settings_permission_checks(
+    bucket: &str,
+    cors_action: &str,
+) -> Vec<AccountPermissionCheck> {
+    let s3_bucket_check = |id: &str, action: &str| AccountPermissionCheck {
+        id: id.to_string(),
+        action: action.to_string(),
+        bucket: Some(bucket.to_string()),
+        auth_type: Some("REST-HEADER".to_string()),
+    };
+    vec![
+        s3_bucket_check("0", "s3:PutBucketPolicy"),
+        s3_bucket_check("1", "s3:DeleteBucketPolicy"),
+        s3_bucket_check("2", "s3:PutBucketEncryption"),
+        s3_bucket_check("3", cors_action),
+        s3_bucket_check("4", "s3:PutBucketTagging"),
+        s3_bucket_check("5", "s3:PutBucketVersioning"),
+        AccountPermissionCheck {
+            id: "6".to_string(),
+            action: "admin:SetBucketQuota".to_string(),
+            bucket: None,
+            auth_type: None,
+        },
+        s3_bucket_check("7", "s3:PutBucketObjectLockConfiguration"),
+    ]
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RustfsAdminError {
@@ -73,14 +132,30 @@ pub(crate) async fn checked_admin_request(
     if !path.starts_with('/') {
         return Err(RustfsAdminError::protocol("InvalidAdminRequestPath"));
     }
+    checked_raw_admin_request(
+        transport,
+        method,
+        &format!("{ADMIN_PREFIX}{path}"),
+        query,
+        body,
+        content_type,
+    )
+    .await
+}
+
+pub(crate) async fn checked_raw_admin_request(
+    transport: &RustfsAdminTransport,
+    method: Method,
+    absolute_path: &str,
+    query: &[(&str, &str)],
+    body: Vec<u8>,
+    content_type: Option<&str>,
+) -> AdminResult<RustfsAdminResponse> {
+    if !absolute_path.starts_with('/') {
+        return Err(RustfsAdminError::protocol("InvalidAdminRequestPath"));
+    }
     let response = transport
-        .request(
-            method,
-            &format!("{ADMIN_PREFIX}{path}"),
-            query,
-            body,
-            content_type,
-        )
+        .request(method, absolute_path, query, body, content_type)
         .await
         .map_err(|_| RustfsAdminError {
             code: "AdminTransportError".to_string(),
@@ -322,6 +397,32 @@ impl RustfsIdentityAdminClient {
         Ok(policy_names
             .is_some_and(|names| names.split(',').map(str::trim).any(|name| name == policy)))
     }
+
+    #[cfg(test)]
+    pub(crate) async fn query_account_permissions(
+        &self,
+        checks: &[AccountPermissionCheck],
+    ) -> AdminResult<Vec<AccountPermissionDecision>> {
+        let body = serde_json::to_vec(&json!({ "checks": checks }))
+            .map_err(|_| RustfsAdminError::protocol("EncodeAccountPermissionsRequest"))?;
+        let response = checked_raw_admin_request(
+            &self.transport,
+            Method::POST,
+            ACCOUNT_PERMISSIONS_PATH,
+            &[],
+            body,
+            Some("application/json"),
+        )
+        .await?;
+        let envelope: AccountPermissionsEnvelope = serde_json::from_slice(&response.body)
+            .map_err(|_| RustfsAdminError::protocol("InvalidAccountPermissionsResponse"))?;
+        if envelope.results.len() != checks.len() {
+            return Err(RustfsAdminError::protocol(
+                "IncompleteAccountPermissionsResponse",
+            ));
+        }
+        Ok(envelope.results)
+    }
 }
 
 pub(crate) fn policy_attachment_body(
@@ -537,6 +638,97 @@ mod tests {
             .expect("malformed response");
         assert_eq!(error.code, "InvalidListUsersResponse");
         assert!(client.policies_inventory().await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn console_bucket_settings_permissions_batch_signs_v4_wire_and_classifies_400() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let observed = seen.clone();
+        let app = Router::new().fallback(any(move |request: axum::extract::Request| {
+            let observed = observed.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = to_bytes(body, 64 * 1024).await.expect("body");
+                let payload: Value = serde_json::from_slice(&bytes).expect("json");
+                observed.lock().expect("seen").push((
+                    parts.method,
+                    parts.uri.path().to_string(),
+                    parts.headers,
+                    payload.clone(),
+                ));
+                let checks = payload["checks"].as_array().expect("checks array");
+                if checks
+                    .iter()
+                    .any(|item| item["action"] == "s3:InvalidBucketCORS")
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        "<Error><Code>InvalidRequest</Code><Message>invalid permission action</Message></Error>"
+                            .to_string(),
+                    );
+                }
+                let results: Vec<Value> = checks
+                    .iter()
+                    .map(|item| json!({ "id": item["id"], "decision": "allowed" }))
+                    .collect();
+                (
+                    StatusCode::OK,
+                    serde_json::to_string(&json!({ "results": results })).expect("response json"),
+                )
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let endpoint = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+        let transport = RustfsAdminTransport::new(
+            &endpoint,
+            "us-east-1",
+            "admin-access",
+            "admin-secret",
+            None,
+            "permissions-wire-test",
+        )
+        .expect("transport");
+        let client = RustfsIdentityAdminClient::from_transport(transport);
+
+        for cors_action in ["s3:PutBucketCORS", "s3:PutBucketCors"] {
+            let checks = console_bucket_settings_permission_checks("repro-bucket", cors_action);
+            let decisions = client
+                .query_account_permissions(&checks)
+                .await
+                .expect("bucket settings permissions batch");
+            assert_eq!(decisions.len(), 8);
+            assert!(decisions.iter().all(|item| item.decision == "allowed"));
+        }
+
+        let bad_checks =
+            console_bucket_settings_permission_checks("repro-bucket", "s3:InvalidBucketCORS");
+        let error = client
+            .query_account_permissions(&bad_checks)
+            .await
+            .expect_err("unrecognized action must fail closed");
+        assert_eq!(error.code, "InvalidRequest");
+        assert_eq!(error.status, Some(400));
+        assert!(!error.transient);
+
+        let recorded = seen.lock().expect("seen");
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].0, Method::POST);
+        assert_eq!(recorded[0].1, "/rustfs/admin/v4/account/permissions");
+        assert_eq!(recorded[0].3["checks"][3]["action"], "s3:PutBucketCORS");
+        assert_eq!(recorded[1].3["checks"][3]["action"], "s3:PutBucketCors");
+        assert!(
+            recorded[0]
+                .2
+                .get("authorization")
+                .expect("sigv4")
+                .to_str()
+                .expect("header")
+                .starts_with("AWS4-HMAC-SHA256 Credential=admin-access/")
+        );
         server.abort();
     }
 }
