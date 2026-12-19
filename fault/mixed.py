@@ -454,7 +454,8 @@ def epoch(args, directory, seed, duration, records, samples, publish):
                 report['restored'] = recovery.wait_members(active[0], args.endpoint, None, report['baseline'],
                                                           args.transition_timeout)
                 report['membership_recovery_seconds'] = time.monotonic() - requested
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
+                interrupted |= isinstance(exc, KeyboardInterrupt)
                 report['failures'].append('recovery: ' + describe(exc))
         checkpoint(publish, 'verification')
         checkpoint(save, path, state)
@@ -466,7 +467,8 @@ def epoch(args, directory, seed, duration, records, samples, publish):
                     audit = inspection['reconciliation'] = {}
                 try:
                     inspection.update(data=verify(state, endpoint, service, audit), status='passed')
-                except Exception as exc:
+                except (Exception, KeyboardInterrupt) as exc:
+                    interrupted |= isinstance(exc, KeyboardInterrupt)
                     inspection.update(error=describe(exc))
                     report['failures'].append(service + ' readback: ' + describe(exc))
                 report['verified'].append(inspection)
@@ -484,7 +486,8 @@ def epoch(args, directory, seed, duration, records, samples, publish):
             try:
                 cleanup(path, state, active[0])
                 report['cleanup'][service] = 'passed'
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
+                interrupted |= isinstance(exc, KeyboardInterrupt)
                 report['cleanup'][service] = 'failed'
                 report['failures'].append(service + ' cleanup: ' + describe(exc))
         save(directory / 'readback.json', report)

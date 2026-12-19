@@ -43,6 +43,8 @@ def lifecycle_report(*names):
         events.append(dict(operation_id=f"{len(events):032x}", operation=op, method=method, status=status, **values))
         if node:
             events[-1]["node"] = node
+        if values.get("service") == "s3" or values.get("actor") == "fixture-owner":
+            events[-1]["request_id"] = f"s3-{len(events)}"
 
     def sdk(op, node, actor, service, path, status, method="GET"):
         start = 2 * len(events)
@@ -706,13 +708,15 @@ class QualificationTests(unittest.TestCase):
                 self.assertFalse(q.complete(self.cases["oidc-" + name], data, history))
         data = lifecycle_report("sessions")
         own, peer = [r for r in data["requests"] if r["operation"] == "get_object"][:2]
-        for changed in ({"path": own["path"]}, {"service": "s3vectors"}, {"finished_ns": peer["started_ns"]-1}):
+        for changed in ({"path": own["path"]}, {"service": "s3vectors"}, {"finished_ns": peer["started_ns"]-1},
+                        {"request_id": None}, {"request_id": own["request_id"]}):
             with self.subTest(changed=changed), patch.dict(peer, changed):
                 self.assertFalse(q.complete(self.cases["oidc-sessions"], data, data["requests"]))
 
     def test_oidc_requires_real_operations_on_each_node_and_verified_effects(self):
         for op, mutation in [("providers", {"node": NODES[1]}), ("get_object", {"node": NODES[1]}),
                              ("delete_object", {"status": 200}), ("get_object", {"method": ""}),
+                             ("verify_side_effects", {"request_id": None}),
                              ("verify_side_effects", {"version_changed": True}),
                              ("verify_side_effects", {"delete_markers": 1}),
                              ("verify_side_effects", {"current_version": "extra"}),
@@ -746,6 +750,31 @@ class QualificationTests(unittest.TestCase):
             for nodes, ok in (("", False), ("one, one", False), ("one,two", True)):
                 os.environ["SAVED_NODES"] = nodes
                 self.assertEqual(key not in q.prerequisites(case), ok)
+
+    def test_fault_smoke_requires_the_same_plan_and_successful_attempts(self):
+        planned = dict(index=1, runId="attempt", scenario="io-eio", repetition=1)
+        plan = dict(suite="rustfs-fault-smoke", runId="suite", attempts=[planned])
+        suite = plan | dict(status="succeeded", failures=[], attempts=[planned | {"status": "succeeded"}])
+        worker = dict(runId="outer", execution="passed", exitCode=0, status="passed",
+                      cleanup="cleaned", artifactValidation="passed")
+        data = dict(result="passed", artifactResult="passed", kind="fault", summary=worker,
+                    record=dict(id="outer", state="finished", kind="fault", result="passed", exitCode=0),
+                    cleanup=dict(status="cleaned"), fault=dict(suitePlan=plan, suiteSummary=suite))
+        case = self.cases["fault-smoke"]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "stdout.log").write_text("Run: outer\n")
+            q.save(root / "result.json", data)
+            self.assertEqual(q.inspect_case(case, root, 0)["status"], "passed")
+            for target, change in [(data, {"fault": None}), (worker, {"runId": "other"}),
+                                   (worker, {"execution": "failed", "exitCode": 1}), (worker, {"cleanup": "retained"}),
+                                   (suite, {"suite": "other"}), (suite, {"runId": "other"}),
+                                   (suite, {"status": "failed"}), (suite, {"attempts": []}),
+                                   (plan, {"attempts": [planned, planned]}),
+                                   (suite["attempts"][0], {"status": "failed"})]:
+                with self.subTest(change=change), patch.dict(target, change):
+                    q.save(root / "result.json", data)
+                    self.assertEqual(q.inspect_case(case, root, 0)["status"], "incomplete")
 
     def test_native_reports_match_the_process_suite_and_certified_cases(self):
         with tempfile.TemporaryDirectory() as folder:

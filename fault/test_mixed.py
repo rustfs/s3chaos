@@ -148,6 +148,24 @@ class MixedTests(unittest.TestCase):
             self.assertEqual(report['cleanup'], dict.fromkeys(mixed.SERVICES, 'passed'))
             self.assertEqual(report['workload_seconds'], 0)
 
+    def test_interruption_during_recovery_still_checks_every_service(self):
+        args = SimpleNamespace(endpoint=[f'http://node{i}:9000' for i in range(4)], fault_node=4,
+                               large_mib=1, metrics_url=[], transition_timeout=5)
+        for point in ('restart', 'read', 'cleanup'):
+            with self.subTest(point=point), TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, S3CHAOS_TABLE_WAREHOUSE='test', S3CHAOS_VECTOR_BUCKET='test'), \
+                    patch.object(mixed.cross, 'create'), patch.object(mixed.recovery, 'wait_members', return_value={}), \
+                    patch.object(mixed.recovery, 'wait_state', side_effect=[TimeoutError(), None]), \
+                    patch.object(mixed.recovery, 'transition', side_effect=[None, KeyboardInterrupt() if point == 'restart' else None]), \
+                    patch.object(mixed, 'verify', side_effect=[KeyboardInterrupt() if point == 'read' else {}] + [{}]*11) as check, \
+                    patch.object(mixed.cross, 'cleanup_vectors', side_effect=KeyboardInterrupt if point == 'cleanup' else None), \
+                    patch.object(mixed.cross, 'cleanup_table') as tables, patch.object(mixed.cross, 'cleanup_bucket') as bucket:
+                with self.assertRaises(KeyboardInterrupt):
+                    mixed.epoch(args, Path(directory) / 'case', 1, 1, [], [], lambda p: None)
+                self.assertEqual(check.call_count, 12)
+                tables.assert_called_once()
+                bucket.assert_called_once()
+
     def test_competing_appends_reject_multiple_winners_and_stale_planning(self):
         state = {'namespace': 'ns', 'snapshots': [123]}
         table = Mock()

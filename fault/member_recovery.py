@@ -590,12 +590,16 @@ def run(args, root):
             if report['failures'] and not any(s['action'] == 'reconcile' for s in report['steps']):
                 try:
                     invoke(args, root, report, 'reconcile')
-                except Exception as exc:
+                except (Exception, KeyboardInterrupt) as exc:
+                    if isinstance(exc, KeyboardInterrupt):
+                        report['interrupted'] = True
                     report['failures'].append({'phase': 'reconcile', 'error': describe(exc)})
             try:
                 invoke(args, root, report, 'cleanup', [1])
                 report['fixture_cleanup'] = 'passed'
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    report['interrupted'] = True
                 report['fixture_cleanup'] = 'failed'
                 report['failures'].append({'phase': 'cleanup', 'error': describe(exc)})
         passed = (not report['failures'] and report['fixture_cleanup'] == report['cleanup'] == 'passed'

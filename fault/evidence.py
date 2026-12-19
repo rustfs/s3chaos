@@ -1,4 +1,4 @@
-"""Verify saved local process, mixed workload and rolling upgrade results."""
+"""Verify saved fault suite, local process, mixed workload and rolling upgrade results."""
 
 import math
 import re
@@ -12,6 +12,28 @@ from protocol.vectors.evidence import vector_counts
 
 REPAIR_MODES = ("shard-repair", "shard-corruption", "metadata-corruption")
 PROCESS_SCENARIOS = ("replication-outage", *REPAIR_MODES)
+
+
+def native_smoke_complete(data):
+    """The supervisor, suite and each attempt have separate run identifiers."""
+    summary = data["summary"]
+    if (data["kind"] != "fault" or summary["runId"] != data["record"]["id"]
+            or summary["status"] != "passed" or summary["execution"] != "passed"
+            or summary["artifactValidation"] != "passed" or type(summary["exitCode"]) is not int
+            or summary["exitCode"] != 0 or summary["cleanup"] != "cleaned" or data["cleanup"]["status"] != "cleaned"):
+        return False
+    plan, suite = data["fault"]["suitePlan"], data["fault"]["suiteSummary"]
+    if (plan["suite"] != "rustfs-fault-smoke" or suite["suite"] != plan["suite"]
+            or not plan["runId"] or plan["runId"] != suite["runId"]
+            or suite["status"] != "succeeded" or suite["failures"] or not suite["attempts"]):
+        return False
+
+    def attempts(rows):
+        return [(r["index"], r["runId"], r["scenario"], r["repetition"]) for r in rows]
+
+    rows = suite["attempts"]
+    return (attempts(plan["attempts"]) == attempts(rows) and len({r["runId"] for r in rows}) == len(rows)
+            and all(r["runId"] and r["scenario"] and r["status"] == "succeeded" for r in rows))
 
 
 def mixed_complete(data, scheduled):

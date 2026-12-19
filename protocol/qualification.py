@@ -16,7 +16,8 @@ import sys
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fault.evidence import PROCESS_SCENARIOS, mixed_complete, mixed_readback, process_complete, upgrade_complete
+from fault.evidence import (PROCESS_SCENARIOS, mixed_complete, mixed_readback, native_smoke_complete, process_complete,
+                            upgrade_complete)
 from protocol.cross_node import save
 from protocol.evidence import all_passed
 from protocol.oidc.evidence import oidc_complete, oidc_ranges
@@ -143,8 +144,7 @@ def native_complete(case, data, root):
         return False
     summary = data["summary"]
     if case["domain"] == "fault":
-        return (data["kind"] == "fault" and summary["artifactValidation"] == "passed"
-                and data["cleanup"]["status"] == "cleaned")
+        return case["id"] == "fault-smoke" and native_smoke_complete(data)
     # The saved-target CLI runs an individual OIDC case with the custom profile.
     if case["domain"] == "oidc":
         suite, profile = "rustfs-oidc-keycloak", "custom"

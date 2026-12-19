@@ -159,6 +159,34 @@ class DeploymentQuorumTest(TestCase):
         self.assertEqual([f['phase'] for f in report['failures']][:len(phases)], phases)
         self.assertEqual(report['cleanup'], 'passed')
 
+    def test_interruption_cannot_skip_other_restarts_or_other_readers(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from fault import deployment_quorum as job
+
+        def stage(url, warehouse, bucket, probes, checkpoint):
+            probes.update(namespace='owned', warehouse=warehouse, bucket=bucket)
+
+        for point in (1, 2, 3, 'wait', 'inspect'):
+            times = [KeyboardInterrupt() if i == point else i for i in range(1, 5)]
+            observer = MagicMock(__enter__=Mock(return_value=Mock(samples=1, first_mismatch=None)))
+            with self.subTest(point=point), TemporaryDirectory() as temp, \
+                    patch.dict(job.os.environ, S3CHAOS_TABLE_WAREHOUSE='w', S3CHAOS_VECTOR_BUCKET='v'), \
+                    patch.object(job, 'cluster_view', return_value=self.view), patch.object(job, 'wait_state'), \
+                    patch.object(job, 'ObserveWindow', return_value=observer), patch.object(job, 'transition') as control, \
+                    patch.object(job, 'wait_members', side_effect=KeyboardInterrupt if point == 'wait' else None, return_value={}), \
+                    patch.object(job, 'make_catalog'), patch.object(job, 'client'), patch.object(job, 'cleanup') as cleanup, \
+                    patch.object(job, 'time_ns', side_effect=times), patch.object(job, 'readiness', side_effect=['ready', 'http-503']*2), \
+                    patch.object(quorum, 'stage', side_effect=stage), patch.object(quorum, 'writers'), \
+                    patch.object(quorum, 'inspect', side_effect=[KeyboardInterrupt() if point == 'inspect' else None, None, None, None]) as inspect:
+                report = job.run(self.nodes, Path(temp))
+                self.assertEqual(report['status'], 'interrupted')
+                actions = [c.args[:2] for c in control.call_args_list]
+                stopped = [4] if point == 1 else [4, 3]
+                self.assertEqual(actions, [('stop', n) for n in stopped] + [('start', n) for n in reversed(stopped)])
+                self.assertEqual([c.args[0] for c in inspect.call_args_list], self.nodes)
+                cleanup.assert_called_once()
+
     def test_split_sets_and_missing_fault_observations_fail(self):
         from fault import deployment_quorum as job
         baseline = job.layout(self.view, self.nodes)

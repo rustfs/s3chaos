@@ -72,7 +72,7 @@ def cleanup(endpoint, probes, failure):
                 catalog.drop_namespace(ns)
                 require((ns,) not in catalog.list_namespaces(), 'namespace still visible')
                 probes['namespace_recovery'] = 'removed'
-        except Exception as exc:
+        except (Exception, KeyboardInterrupt) as exc:
             failure('cleanup-namespace', exc)
         return
     if probes.get('owns_namespace'):
@@ -91,11 +91,11 @@ def cleanup(endpoint, probes, failure):
                         require(all(str(table.metadata.table_uuid) == v for v in versions), 'table identity changed')
                         catalog.drop_table(target)
                         require(not catalog.table_exists(target), 'table still visible')
-                    except Exception as exc:
+                    except (Exception, KeyboardInterrupt) as exc:
                         failure('cleanup-table-' + key, exc)
                 catalog.drop_namespace(ns)
                 require((ns,) not in catalog.list_namespaces(), 'namespace still visible')
-        except Exception as exc:
+        except (Exception, KeyboardInterrupt) as exc:
             failure('cleanup-namespace', exc)
     with closing(client('s3vectors', endpoint)) as vectors:
         for key in ('data', 'config', 'drop', 'created'):
@@ -122,7 +122,7 @@ def cleanup(endpoint, probes, failure):
                     require(exc.response['ResponseMetadata']['HTTPStatusCode'] == 404, 'invalid index absence')
                 else:
                     raise RecoveryFailure('index still visible')
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
                 failure('cleanup-index-' + key, exc)
 
 
@@ -167,8 +167,8 @@ def run(nodes, root):
                 wait_state(nodes[n-1], 'refused', 60)
                 report['stopped'].append(n)
                 observer = stack.enter_context(ObserveWindow(nodes[n-1], 'refused'))
-                observers[nodes[n-1]] = observer
                 report['windows'][nodes[n-1]] = dict(start_ns=time_ns())
+                observers[nodes[n-1]] = observer
                 checkpoint()
             report['survivors'] = {url: dict(live=readiness(url, '/health'), ready=readiness(url))
                                    for url in nodes[:2]}
@@ -181,8 +181,11 @@ def run(nodes, root):
     finally:
         recovering = True
         for node, observer in observers.items():
-            report['windows'][node].update(end_ns=time_ns(), samples=observer.samples,
-                                           first_mismatch=observer.first_mismatch)
+            try:
+                report['windows'][node].update(end_ns=time_ns(), samples=observer.samples,
+                                               first_mismatch=observer.first_mismatch)
+            except (Exception, KeyboardInterrupt) as exc:
+                failure('window', exc)
         for n in reversed(requested):
             try:
                 transition('start', n, 120)
@@ -192,27 +195,29 @@ def run(nodes, root):
         if baseline:
             try:
                 report['recovered'] = wait_members(endpoint, nodes, None, baseline, 180)
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
                 failure('recovery', exc)
         if probes:
             for node in nodes:
                 try:
                     service_quorum.inspect(node, probes, checkpoint)
-                except Exception as exc:
+                except (Exception, KeyboardInterrupt) as exc:
                     failure('inspect', exc)
             checkpoint()
             before = len(report['failures'])
             try:
                 cleanup(endpoint, probes, failure)
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
                 failure('cleanup', exc)
             report['cleanup'] = 'passed' if len(report['failures']) == before else 'failed'
     report.update(finished_at=timestamp(), status='passed' if not report['failures'] else 'failed')
     try:
         verify(report)
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         report['status'] = 'failed'
         failure('verification', exc)
+    if any(item['error'] == 'KeyboardInterrupt' for item in report['failures']):
+        report['status'] = 'interrupted'
     save(path, report)
     return report
 

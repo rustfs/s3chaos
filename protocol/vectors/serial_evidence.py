@@ -1,8 +1,7 @@
-"""Replay serial SDK receipts for the recall, bounds, pagination and text workers."""
+"""Replay vector SDK receipts, allowing overlap only for the designated pair of racing writes."""
 
 from collections import deque
 import hashlib
-import math
 import random
 import re
 from urllib.parse import quote, unquote
@@ -24,15 +23,16 @@ class Trace:
         self.bucket = bucket
         self.end = 0
 
-    def take(self, operation, node, status=200, *, arn=None, request_id=None):
+    def take(self, operation, node, status=200, *, arn=None, request_id=None, after=None):
         r = self.pending.popleft()
+        start = self.end if after is None else after
         route = ("GET", "/tags/" + quote(arn, safe="")) if arn else ("POST", "/" + operation)
         require(r["operation"] == operation and r["node"] == node and r["http_status"] == status
-                and (r["method"], r["path"]) == route and self.end <= r["start_ns"] <= r["end_ns"]
+                and (r["method"], r["path"]) == route and start <= r["start_ns"] <= r["end_ns"]
                 and (request_id is None or r["request_id"] == request_id)
                 and r.get("error_code") == {400: "ValidationException", 404: "NotFoundException"}.get(status)
                 and re.fullmatch("[a-f0-9]{64}", r["body_sha256"]))
-        self.end = r["end_ns"]
+        self.end = max(self.end, r["end_ns"])
         return r["body_sha256"]
 
     def call(self, operation, node, params, status=200):
@@ -68,6 +68,16 @@ class Trace:
     def put(self, target, rows):
         for offset in range(0, len(rows), 500):
             self.call("PutVectors", self.writer, dict(target, vectors=rows[offset:offset+500]))
+
+    def racing_puts(self, target, writers, proposals):
+        # Both requests start after the ownership check. Reads wait for the later completion.
+        after = self.end
+        first, second = self.pending[0], self.pending[1]
+        require(max(first["start_ns"], second["start_ns"]) < min(first["end_ns"], second["end_ns"]))
+        by_id = {w["request_id"]: (w["node"], p) for w, p in zip(writers, proposals, strict=True)}
+        for request in (first, second):
+            node, row = by_id.pop(request["request_id"])
+            require(self.take("PutVectors", node, after=after) == digest(**target, vectors=[row]))
 
     def get(self, node, target, keys):
         for offset in range(0, len(keys), 100):
@@ -156,8 +166,13 @@ def pagination(t, check, nodes):
     writer, reader = nodes[0], nodes[-1]
     primary, secondary, anchor = check["resources"]
     prefix = primary["index"][:-1]
-    require([r["index"] for r in check["resources"]] == [prefix+k for k in "bca"]
-            and check["prefix_pages"] == 3 and check["query_pages"] == 3 and check["list_pages"] == 13)
+    require([r["index"] for r in check["resources"]] == [prefix+k for k in "bca"])
+    # A short page is valid. The worker requires the very first query page to contain
+    # 100 rows, then at least one row on every subsequent query page.
+    prefix_pages, query_pages, list_pages = check["prefix_pages"], check["query_pages"], check["list_pages"]
+    require(positive_int(prefix_pages) and 3 <= prefix_pages <= 4
+            and positive_int(query_pages) and 3 <= query_pages <= 1 + 205 - 100
+            and positive_int(list_pages) and list_pages * 17 >= 205 and list_pages <= 206)
     target, arn = t.create(primary, 2)
     other = t.create(secondary, 2)
     listing = dict(vectorBucketName=t.bucket, prefix=prefix, maxResults=1)
@@ -165,7 +180,7 @@ def pagination(t, check, nodes):
     removed = t.create(anchor, 2)
     t.call("ListIndexes", writer, listing)
     t.cleanup(*removed)
-    t.pages("ListIndexes", reader, listing, 3, resume=True)
+    t.pages("ListIndexes", reader, listing, prefix_pages, resume=True)
 
     rows = [vector(f"row-{i:03}", [float(i), 0.0], "original") for i in range(205)]
     query = dict(target, topK=205, queryVector={"float32": [0.0, 0.0]}, returnDistance=True, returnMetadata=True)
@@ -176,20 +191,28 @@ def pagination(t, check, nodes):
     change = [vector("row-200", [0.25, 0.0], "updated"), vector("row-250", [0.5, 0.0], "new")]
     t.call("PutVectors", reader, dict(target, vectors=change))
     t.call("DeleteVectors", reader, dict(target, keys=["row-201"]))
-    t.pages("QueryVectors", reader, query, 3, resume=True)
-    t.pages("ListVectors", reader, scan, 13, resume=True)
+    t.pages("QueryVectors", reader, query, query_pages, resume=True)
+    t.pages("ListVectors", reader, scan, list_pages, resume=True)
     t.take("QueryVectors", reader, 400)
     keys = [r["key"] for r in rows if r["key"] != "row-201"] + ["row-250"]
     for node in check["nodes"]:
         endpoint = node["endpoint"]
-        require(node["query_pages"] == 3)
-        t.pages("QueryVectors", endpoint, query, 3)
+        require(positive_int(node["query_pages"]) and 3 <= node["query_pages"] <= len(keys))
+        t.pages("QueryVectors", endpoint, query, node["query_pages"])
         t.scan(endpoint, target, keys, node["integrity"])
         t.get(endpoint, target, ["row-201"])
-    # RustFS strides through live row positions, beginning at segmentIndex.
-    for i in range(4):
-        params = dict(target, segmentIndex=i, segmentCount=4, maxResults=20, returnData=True, returnMetadata=True)
-        t.pages("ListVectors", reader, params, math.ceil(len(keys[i::4])/20))
+    # The report has a single segmented_count. Each segment starts with its own
+    # reproducible body, followed by opaque continuations in live row stride order.
+    starts = [digest(**target, segmentIndex=i, segmentCount=4, maxResults=20, returnData=True, returnMetadata=True)
+              for i in range(4)]
+    for i, first in enumerate(starts):
+        require(t.take("ListVectors", reader) == first)
+        seen = {first}
+        while t.pending and t.pending[0]["operation"] == "ListVectors" and t.pending[0]["body_sha256"] not in starts:
+            body = t.take("ListVectors", reader)
+            require(body not in seen and len(seen) < 206)
+            seen.add(body)
+        require(len(seen)*20 >= len(keys[i::4]))
     t.cleanup(*other)
     t.cleanup(target, arn)
 

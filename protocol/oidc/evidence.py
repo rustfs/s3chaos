@@ -31,6 +31,10 @@ def oidc_ranges(cases, history, *, release=False):
         return False
     if not release:
         selected.sort(key=lambda c: c["first_request"])
+    s3_ids = [r.get("request_id") for r in history
+              if r.get("service") == "s3" or r.get("actor") == "fixture-owner"]
+    if not all(isinstance(x, str) and x.strip() for x in s3_ids) or len(set(s3_ids)) != len(s3_ids):
+        return False
     offset = 4
     for check in selected:
         if check["first_request"] != offset:

@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import random
 import unittest
+from unittest.mock import patch
+from urllib.parse import quote
 
 from protocol import qualification as audit
 from .evidence import quality_complete, readback_receipts, vector_search_complete
@@ -23,9 +25,16 @@ def race_report(legacy, count=4):
 
     def record(op, node, code=200, **params):
         request_id = str(len(history))
-        history.append(dict(operation=op, node=node, method="POST", path="/" + op, http_status=code, request_id=request_id, retries=0,
-                            start_ns=1, end_ns=2, outcome="acknowledged" if code == 200 else "rejected",
-                            body_sha256=hashlib.sha256(json.dumps(params).encode()).hexdigest()))
+        tag = op == "ListTagsForResource"
+        body = b"" if tag else json.dumps(params).encode()
+        start = len(history)*10 + 1
+        history.append(dict(operation=op, node=node, method="GET" if tag else "POST",
+                            path="/tags/"+quote(arn, safe="") if tag else "/" + op, http_status=code,
+                            request_id=request_id, retries=0, start_ns=start, end_ns=start+5,
+                            outcome="acknowledged" if code == 200 else "rejected",
+                            body_sha256=hashlib.sha256(body).hexdigest()))
+        if code == 404:
+            history[-1]["error_code"] = "NotFoundException"
         return request_id
 
     def check_contents(node):
@@ -33,8 +42,12 @@ def race_report(legacy, count=4):
         record("ListVectors", node, **target, maxResults=500, returnData=True, returnMetadata=True)
         return dict(get_count=1, list_count=1, list_pages=1)
 
-    resource = dict(arn=arn, index="sample", create=dict(request_id=record("CreateIndex", nodes[0])),
+    owner = {"s3chaos-owner": "0123456789abcdef"*2}
+    rid = record("CreateIndex", nodes[0], **target, dataType="float32", distanceMetric="euclidean", dimension=2, tags=owner)
+    resource = dict(arn=arn, index="sample", ownership_tag=owner, create=dict(request_id=rid, http_status=200),
                     cleanup="passed", deleted_status=404)
+    record("GetIndex", nodes[0], **target)
+    record("ListTagsForResource", nodes[0])
     writes = []
     # Completion order differs from the order of the worker futures.
     for i in (1, 0):
@@ -44,6 +57,7 @@ def race_report(legacy, count=4):
         if not legacy:
             write["outcome"] = "acknowledged"
         writes.insert(0, write)
+    history[-2]["end_ns"] = history[-1]["end_ns"]+1
     observations = []
     for i, node in enumerate(nodes):
         if i == 0 or not legacy:
@@ -55,6 +69,8 @@ def race_report(legacy, count=4):
     winner = deepcopy(writes[1]["row"])
     record("PutVectors", nodes[-1], **target, vectors=[winner])
     after = check_contents(nodes[0])
+    record("GetIndex", nodes[0], **target)
+    record("ListTagsForResource", nodes[0])
     record("DeleteIndex", nodes[0], **target)
     record("GetIndex", nodes[0], 404, **target)
     check = dict(status="passed", request_start=0, request_end=len(history), resources=[resource], writes=writes,
@@ -291,12 +307,65 @@ class VectorEvidenceTests(unittest.TestCase):
                         check["after_replay"]["list_count"] = 2
                     elif defect == "serialized-http":
                         puts = [r for r in history if r["operation"] == "PutVectors"]
-                        puts[1].update(start_ns=2, end_ns=3)
+                        puts[0]["end_ns"] = puts[1]["start_ns"]
                     elif defect == "non-overlap":
                         second["start"] = first["end"]
                     elif defect == "wrong-winner":
                         check["winner"] = first["row"]
                     self.assertEqual(self.verdict(data), "incomplete")
+
+    def test_race_requires_ownership_before_writes_and_immediately_before_cleanup(self):
+        for legacy in (False, True):
+            for op in ("GetIndex", "ListTagsForResource"):
+                data = race_report(legacy)
+                data["requests"] = [r for r in data["requests"] if (r["operation"], r["http_status"]) != (op, 200)]
+                data["checks"]["race"]["request_end"] = len(data["requests"])
+                self.assertEqual(self.verdict(data), "incomplete")
+            for index in (0, 1, 2, -4, -3, -2, -1):
+                data = race_report(legacy)
+                data["requests"].pop(index)
+                data["checks"]["race"]["request_end"] -= 1
+                self.assertEqual(self.verdict(data), "incomplete")
+            for change in (lambda h: h[2].update(method="POST"), lambda h: h[-3].update(path="/tags/other"),
+                           lambda h: h[-3].update(node=h[3]["node"]), lambda h: h[0].update(body_sha256="0"*64),
+                           lambda h: h[5].update(start_ns=h[4]["end_ns"]-1),
+                           lambda h: h[4].update(start_ns=h[2]["end_ns"]-1),
+                           lambda h: h[-4].update(body_sha256="0"*64)):
+                data = race_report(legacy)
+                change(data["requests"])
+                self.assertEqual(self.verdict(data), "incomplete")
+
+    def test_pagination_binds_short_pages_to_actual_receipts(self):
+        from . import test_serial_evidence as sdk
+
+        client = sdk.paging_backend()
+        listing = client.list_vectors.side_effect
+
+        def shorter(**params):
+            # The SDK still requests 17 rows per snapshot page and 20 per segment.
+            if params["maxResults"] in (17, 20):
+                params["maxResults"] = 15
+            return listing(**params)
+
+        client.list_vectors.side_effect = shorter
+        with patch.object(sdk, "paging_backend", return_value=client):
+            data = sdk.archive("vectors-pages")
+
+        def verdict():
+            return audit.review(audit.catalog()["vectors-pages"], Path("result.json"), 0, document=data)["status"]
+
+        check = data["checks"]["pages"]
+        self.assertEqual(check["list_pages"], 14)
+        self.assertEqual(verdict(), "passed")
+        for count in (12, 13, 15, 207, 14.0):
+            check["list_pages"] = count
+            with self.subTest(count=count):
+                self.assertEqual(verdict(), "incomplete")
+        check["list_pages"] = 14
+        first = next(i for i, r in enumerate(data["requests"]) if r["operation"] == "ListVectors")
+        data["requests"].pop(first)
+        check["request_end"] -= 1
+        self.assertEqual(verdict(), "incomplete")
 
     def test_readback_must_come_from_each_node_and_name_the_same_winner(self):
         for defect in ("missing-outcome", "wrong-node", "different-winner", "wrong-read-route", "wrong-body"):

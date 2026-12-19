@@ -6,8 +6,8 @@ import math
 from protocol.cross_node import origins
 from protocol.evidence import all_passed, positive_int
 from protocol.tables.smoke import SmokeFailure
-from .readback import digest, readback_receipts, vector_counts
-from .serial_evidence import serial_receipts
+from .readback import readback_receipts, vector_counts
+from .serial_evidence import Trace, serial_receipts
 
 
 def vector_history(data):
@@ -142,44 +142,32 @@ def vector_race_complete(check, endpoints, bucket, history, scheduled):
         return False
     winner, = [i for i, row in enumerate(proposals) if same_value(check["winner"], row)]
     resource, = check["resources"]
-    target = dict(vectorBucketName=bucket, indexName=resource["index"])
-
-    if (any(r.get("method") != "POST" or r.get("path") != "/" + r["operation"]
-            for r in history if r["operation"] != "ListTagsForResource")
-            or [(r["operation"], r["http_status"], r["node"], r["body_sha256"]) for r in history[-2:]]
-            != [("DeleteIndex", 200, endpoints[0], digest(**target)), ("GetIndex", 404, endpoints[0], digest(**target))]):
-        return False
-    puts = [r for r in history if r["operation"] == "PutVectors"]
-    if (len(puts) != 3 or any(r["http_status"] != 200 for r in puts)
-            or max(r["start_ns"] for r in puts[:2]) >= min(r["end_ns"] for r in puts[:2])):
-        return False
     # Earlier archived runs issued one ARN read, then a named Get/List on each node.
     legacy = (not scheduled and all("outcome" not in w for w in writers)
               and all("endpoint" not in n and "observed" not in n for n in observed))
-    for i, write in enumerate(writers):
+    for write in writers:
         if (write["http_status"] != 200 or write.get("failure") or not positive_int(write["start"])
                 or not positive_int(write["end"])
-                or not legacy and write["outcome"] != "acknowledged"
-                or not any(r["node"] == write["node"] and r["request_id"] == write["request_id"]
-                           and r["body_sha256"] == digest(**target, vectors=[proposals[i]]) for r in puts[:2])):
+                or not legacy and write["outcome"] != "acknowledged"):
             return False
-    by_arn = digest(indexArn=resource["arn"], keys=["shared"], returnMetadata=True, returnData=True)
-    get = digest(**target, keys=["shared"], returnData=True, returnMetadata=True)
-    listing = digest(**target, maxResults=500, returnData=True, returnMetadata=True)
-    expected = []
-    for i, (node, endpoint) in enumerate(zip(observed, endpoints, strict=True)):
-        if (node.get("failure") or not vector_counts(node, 1) or node["list_pages"] != 1
-                or not legacy and (node["endpoint"] != endpoint or type(node["observed"]) is not int
-                                   or node["observed"] != winner)):
-            return False
-        if not i or not legacy:
-            expected.append(("GetVectors", endpoint, by_arn))
-        expected.extend([("GetVectors", endpoint, get), ("ListVectors", endpoint, listing)])
-    expected.extend([("PutVectors", endpoints[-1], digest(**target, vectors=[proposals[winner]])),
-                     ("GetVectors", endpoints[0], get), ("ListVectors", endpoints[0], listing)])
-    trace = [r for r in history if r["operation"] in ("GetVectors", "ListVectors", "PutVectors")]
-    return (trace[:2] == puts[:2] and all(r["http_status"] == 200 for r in trace)
-            and [(r["operation"], r["node"], r["body_sha256"]) for r in trace[2:]] == expected)
+    try:
+        trace = Trace(history, endpoints[0], bucket)
+        target, arn = trace.create(resource, 2)
+        trace.racing_puts(target, writers, proposals)
+        for i, (node, endpoint) in enumerate(zip(observed, endpoints, strict=True)):
+            if (node.get("failure") or node["list_pages"] != 1
+                    or not legacy and (node["endpoint"] != endpoint or type(node["observed"]) is not int
+                                       or node["observed"] != winner)):
+                return False
+            if not i or not legacy:
+                trace.call("GetVectors", endpoint, dict(indexArn=arn, keys=["shared"], returnMetadata=True, returnData=True))
+            trace.scan(endpoint, target, ["shared"], node)
+        trace.call("PutVectors", endpoints[-1], dict(target, vectors=[proposals[winner]]))
+        trace.scan(endpoints[0], target, ["shared"], check["after_replay"])
+        trace.cleanup(target, arn)
+        return not trace.pending
+    except (IndexError, KeyError, TypeError, ValueError):
+        return False
 
 
 def vector_search_complete(scores):
