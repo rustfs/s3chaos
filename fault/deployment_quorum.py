@@ -236,7 +236,7 @@ def main():
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     report = run(nodes, root)
     print(json.dumps({key: report[key] for key in ('case', 'status', 'path', 'run_id')}))
-    return int(report['status'] != 'passed')
+    return 130 if report['status'] == 'interrupted' else int(report['status'] != 'passed')
 
 
 if __name__ == '__main__':

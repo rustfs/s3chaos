@@ -159,6 +159,22 @@ class DeploymentQuorumTest(TestCase):
         self.assertEqual([f['phase'] for f in report['failures']][:len(phases)], phases)
         self.assertEqual(report['cleanup'], 'passed')
 
+    def test_cli_propagates_interruption_to_the_qualification_launcher(self):
+        from tempfile import TemporaryDirectory
+        from fault import deployment_quorum as job
+        import sys
+
+        with TemporaryDirectory() as folder:
+            args = ['quorum', '--output', folder]
+            for node in self.nodes:
+                args.extend(['--endpoint', node])
+            with patch('sys.argv', args), patch.object(job.signal, 'signal'), patch('builtins.print'), \
+                    patch.dict(job.os.environ, S3CHAOS_FAULT_CONTROL=sys.executable):
+                for status, code in [('passed', 0), ('failed', 1), ('interrupted', 130)]:
+                    report = dict(case='deployment-quorum', status=status, path=folder, run_id='trial')
+                    with self.subTest(status=status), patch.object(job, 'run', return_value=report):
+                        self.assertEqual(job.main(), code)
+
     def test_interruption_cannot_skip_other_restarts_or_other_readers(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
