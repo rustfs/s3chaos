@@ -4,6 +4,7 @@ metadata:
   name: rustfs-oidc-keycloak
 selector:
   cases:
+    - oidc-console-login
     - oidc-web-identity-basic
 execution:
   profile: external

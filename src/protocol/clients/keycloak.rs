@@ -343,6 +343,10 @@ impl ProtocolExternalIdentityPort for KeycloakExternalIdentityProvider {
             .bearer_auth(token.expose())
             .json(&json!({
                 "username": credential.username,
+                "firstName": "Protocol",
+                "lastName": "Test",
+                "email": format!("{}@example.test", credential.username),
+                "emailVerified": true,
                 "enabled": true,
                 "credentials": [{
                     "type": "password",
@@ -359,6 +363,20 @@ impl ProtocolExternalIdentityPort for KeycloakExternalIdentityProvider {
             return Err(external_service("KeycloakCreateUserRejected", status));
         }
         Ok(())
+    }
+
+    async fn console_identity(
+        &self,
+        username: &str,
+    ) -> ExternalResult<crate::protocol::ports::ConsoleIdentity> {
+        let users = self.matching_users(username).await?;
+        let [user] = users.as_slice() else {
+            return Err(external_protocol("ExpectedOneKeycloakSubject"));
+        };
+        Ok(crate::protocol::ports::ConsoleIdentity {
+            subject_id: user.id.clone(),
+            client_id: self.client_id.clone(),
+        })
     }
 
     async fn issue_id_token(
@@ -581,6 +599,13 @@ mod tests {
                 .await
                 .expect("subject exists")
         );
+        let identity = provider
+            .console_identity("oidc-user")
+            .await
+            .expect("Console identity");
+        assert_eq!(identity.subject_id, "user-1");
+        assert_eq!(identity.client_id, "rustfs-ci");
+        assert!(provider.console_identity("absent").await.is_err());
         let token = provider.issue_id_token(&subject).await.expect("ID token");
         assert_eq!(token.expose(), "header.payload.signature");
 
@@ -592,6 +617,8 @@ mod tests {
             .expect("created user");
         assert_eq!(created["attributes"]["policy"], json!(["readonly"]));
         assert_eq!(created["credentials"][0]["temporary"], false);
+        assert_eq!(created["email"], "oidc-user@example.test");
+        assert_eq!(created["emailVerified"], true);
 
         provider
             .delete_subject("oidc-user")

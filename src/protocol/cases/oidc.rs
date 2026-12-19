@@ -23,9 +23,10 @@ use crate::protocol::{
     },
     cases::{
         CaseContext, ProtocolCaseExecution,
-        authz::{expect_access_denied, expect_eventual_ok},
+        authz::{expect_access_denied, expect_eventual_ok, expect_eventual_value},
     },
-    catalog::OIDC_WEB_IDENTITY_BASIC,
+    catalog::{OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC},
+    clients::{console_login, web_identity::oidc_parent},
     credentials::ExternalIdentityCredential,
     fixture::{
         naming::ProtocolResourceNamer,
@@ -66,15 +67,16 @@ where
             policy_effect: ProtocolPolicyEffect::Allow,
         },
     );
-    let result = if case_id == OIDC_WEB_IDENTITY_BASIC {
-        run_basic(registry, &services, &mut context).await
+    let result = if matches!(case_id, OIDC_WEB_IDENTITY_BASIC | OIDC_CONSOLE_LOGIN) {
+        run_login(case_id, registry, &services, &mut context).await
     } else {
         Err(anyhow!("unsupported OIDC case {case_id}"))
     };
     context.finish(result)
 }
 
-async fn run_basic<A, S, F>(
+async fn run_login<A, S, F>(
+    case_id: &str,
     registry: &mut ResourceRegistry,
     services: &OidcCaseServices<'_, A, S, F>,
     context: &mut CaseContext,
@@ -84,7 +86,6 @@ where
     S: ProtocolBucketPort + ProtocolObjectPort,
     F: ActorS3ClientFactory,
 {
-    let case_id = OIDC_WEB_IDENTITY_BASIC;
     let bucket = services.namer.bucket(case_id, 0)?;
     let bucket_handle = registry.plan(ResourceKind::Bucket, &bucket, case_id, Vec::new())?;
     create_registered_s3_bucket(registry, &bucket_handle, services.admin_s3).await?;
@@ -144,31 +145,66 @@ where
     .await?;
 
     context.current_phase = "token-exchange".to_string();
-    let token = services.external_identity.issue_id_token(&subject).await?;
-    context.add_forbidden_secret(token.expose().to_string());
-    let cleanup_parent = services.web_identity_sts.cleanup_parent(&token)?;
+    // Register cleanup before the callback can create a session. Keycloak's
+    // default public subject is the realm user ID, scoped to its issuer.
+    let issuer = services.external_identity.coordinates().issuer;
+    enum Login {
+        Console(String),
+        WebIdentity(crate::protocol::credentials::WebIdentityToken),
+    }
+    let (parent, login) = if case_id == OIDC_CONSOLE_LOGIN {
+        context.current_phase = "console-login".into();
+        let identity = services
+            .external_identity
+            .console_identity(&username)
+            .await?;
+        (
+            oidc_parent(&issuer, &identity.subject_id)?,
+            Login::Console(identity.client_id),
+        )
+    } else {
+        let token = services.external_identity.issue_id_token(&subject).await?;
+        context.add_forbidden_secret(token.expose().to_string());
+        (
+            services.web_identity_sts.cleanup_parent(&token)?,
+            Login::WebIdentity(token),
+        )
+    };
     let session_handle = registry.plan_sts_session_for_provider(
-        cleanup_parent,
+        parent,
         "openid",
         case_id,
         vec![subject_handle.id, policy_handle.id],
     )?;
     registry.transition(&session_handle.id, ResourceState::Creating, None)?;
-    let session = match services
-        .web_identity_sts
-        .assume_role_with_web_identity(
-            &ProtocolWebIdentityRequest {
-                duration_seconds: 900,
-                session_policy: None,
-                token,
-            },
-            &session_handle.id,
-        )
-        .await
-    {
+    let result = match login {
+        Login::Console(client_id) => {
+            console_login::login(
+                &registry.target_fingerprint.endpoint,
+                &issuer,
+                &client_id,
+                &subject,
+                &session_handle.id,
+            )
+            .await
+        }
+        Login::WebIdentity(token) => services
+            .web_identity_sts
+            .assume_role_with_web_identity(
+                &ProtocolWebIdentityRequest {
+                    duration_seconds: 900,
+                    session_policy: None,
+                    token,
+                },
+                &session_handle.id,
+            )
+            .await
+            .map_err(|error| anyhow!("AssumeRoleWithWebIdentity failed: {error}")),
+    };
+    let session = match result {
         Ok(session) => session,
         Err(error) => {
-            let message = format!("AssumeRoleWithWebIdentity failed: {error}");
+            let message = error.to_string();
             registry.transition(
                 &session_handle.id,
                 ResourceState::Failed,
@@ -181,43 +217,49 @@ where
     context.add_actor(session.clone());
     let session_s3 = services.actor_clients.for_actor(&session).await?;
 
+    let actor = if case_id == OIDC_CONSOLE_LOGIN {
+        "oidc-console"
+    } else {
+        "web-identity"
+    };
     context.current_phase = "propagation".to_string();
     expect_eventual_ok(
         context,
-        "web-identity",
+        actor,
         "list-bucket-with-oidc-policy-claim",
         &bucket,
         None,
         || async { session_s3.list_objects(&bucket).await.map(|_| ()) },
     )
     .await?;
-    expect_eventual_ok(
+    let received = expect_eventual_value(
         context,
-        "web-identity",
+        actor,
         "get-object-with-oidc-policy-claim",
         &bucket,
         Some(&key),
-        || async { session_s3.get_object(&bucket, &key).await.map(|_| ()) },
+        || async { session_s3.get_object(&bucket, &key).await },
     )
     .await?;
+    ensure!(
+        received == b"oidc-seed",
+        "OIDC session read unexpected object content"
+    );
 
     context.current_phase = "assertion".to_string();
+    let denied_key = format!("{prefix}denied-write");
     expect_access_denied(
         context,
-        "web-identity",
+        actor,
         "put-object-denied-by-oidc-readonly-policy",
         &bucket,
-        Some("denied-write"),
-        || async {
-            session_s3
-                .put_object(&bucket, "denied-write", b"denied")
-                .await
-        },
+        Some(&denied_key),
+        || async { session_s3.put_object(&bucket, &denied_key, b"denied").await },
     )
     .await?;
     expect_access_denied(
         context,
-        "web-identity",
+        actor,
         "list-unrelated-bucket-denied",
         &unrelated_bucket,
         None,
@@ -253,7 +295,7 @@ fn readonly_policy(bucket: &str) -> Result<String> {
 mod tests {
     use super::{OidcCaseServices, run_oidc_case};
     use crate::protocol::{
-        catalog::OIDC_WEB_IDENTITY_BASIC,
+        catalog::{OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC},
         credentials::{ActorCredential, ExternalIdentityCredential, WebIdentityToken},
         fixture::{
             naming::ProtocolResourceNamer,
@@ -297,6 +339,7 @@ mod tests {
 
     #[derive(Clone)]
     struct FakeExternalIdentity {
+        issuer: String,
         state: Arc<Mutex<State>>,
     }
 
@@ -554,7 +597,7 @@ mod tests {
             ProtocolExternalIdentityCoordinates {
                 provider: "keycloak".to_string(),
                 profile: "keycloak-ci".to_string(),
-                issuer: "https://idp.example/realms/ci".to_string(),
+                issuer: self.issuer.clone(),
                 subject_namespace: "https://idp.example/admin/realms/ci/users".to_string(),
             }
         }
@@ -570,7 +613,7 @@ mod tests {
             Ok(ProtocolExternalIdentityProviderInfo {
                 provider: "keycloak".to_string(),
                 profile: "keycloak-ci".to_string(),
-                issuer: "https://idp.example/realms/ci".to_string(),
+                issuer: self.issuer.clone(),
                 policy_claim: "policy".to_string(),
             })
         }
@@ -591,6 +634,18 @@ mod tests {
                 .subjects
                 .insert(credential.username.clone());
             Ok(())
+        }
+
+        async fn console_identity(
+            &self,
+            username: &str,
+        ) -> Result<crate::protocol::ports::ConsoleIdentity, ProtocolExternalIdentityError>
+        {
+            assert!(self.subject_exists(username).await?);
+            Ok(crate::protocol::ports::ConsoleIdentity {
+                subject_id: "test-id".into(),
+                client_id: "rustfs".into(),
+            })
         }
 
         async fn issue_id_token(
@@ -657,7 +712,15 @@ mod tests {
     impl ActorS3ClientFactory for FakeActorClients {
         type Client = FakeS3;
 
-        async fn for_actor(&self, _credential: &ActorCredential) -> anyhow::Result<Self::Client> {
+        async fn for_actor(&self, credential: &ActorCredential) -> anyhow::Result<Self::Client> {
+            if credential.creation_phase == "console-login" {
+                anyhow::ensure!(
+                    credential.access_key() == "console-key"
+                        && credential.secret_key() == "console-secret"
+                        && credential.session_token() == Some("console-token"),
+                    "unusable Console credentials"
+                );
+            }
             Ok(FakeS3 {
                 state: self.state.clone(),
                 actor: true,
@@ -684,6 +747,7 @@ mod tests {
             actor: false,
         };
         let external_identity = FakeExternalIdentity {
+            issuer: "https://idp.example/realms/ci".into(),
             state: state.clone(),
         };
         let actor_clients = FakeActorClients { state };
@@ -732,5 +796,206 @@ mod tests {
             .expect("STS session");
         assert_eq!(session.principal.as_deref(), Some("virtual-openid-parent"));
         assert_eq!(session.identity_provider.as_deref(), Some("openid"));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Scenario {
+        Success,
+        MissingCookie,
+        MissingClear,
+        AcceptMissing,
+        AcceptMismatch,
+        BadCredentials,
+        WrongDestination,
+        UntrustedForm,
+        WrongState,
+    }
+
+    async fn console_case(scenario: Scenario) -> super::ProtocolCaseExecution {
+        use axum::{
+            Router,
+            http::{
+                HeaderMap, StatusCode,
+                header::{COOKIE, LOCATION, SET_COOKIE},
+            },
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let issuer = format!("{origin}/realm");
+        let redirect = serde_urlencoded::to_string([(
+            "redirect_uri",
+            format!("{origin}/rustfs/admin/v3/oidc/callback/default"),
+        )])
+        .unwrap();
+        let authorize = format!(
+            "{issuer}/protocol/openid-connect/auth?state=test-state&client_id=rustfs&{redirect}"
+        );
+        let form_issuer = if scenario == Scenario::UntrustedForm {
+            "https://example.invalid"
+        } else {
+            &issuer
+        };
+        let form = format!(
+            r#"<form id="kc-form-login" action="{form_issuer}/login-actions/authenticate?a=1&amp;b=2"></form>"#
+        );
+        let state = if scenario == Scenario::WrongState {
+            "other"
+        } else {
+            "test-state"
+        };
+        let target =
+            format!("{origin}/rustfs/admin/v3/oidc/callback/default?state={state}&code=test-code");
+        let start = move || async move {
+            let mut reply = (StatusCode::FOUND, [(LOCATION, authorize)]).into_response();
+            if scenario != Scenario::MissingCookie {
+                reply.headers_mut().insert(SET_COOKIE, concat!(
+                    "rustfs_oidc_state=test-state; Path=/rustfs/admin/v3/oidc/callback/default;",
+                    " Max-Age=300; HttpOnly; SameSite=Lax"
+                ).parse().unwrap());
+            }
+            reply
+        };
+        let submit =
+            move |uri: http::Uri,
+                  headers: HeaderMap,
+                  axum::Form(data): axum::Form<BTreeMap<String, String>>| async move {
+                assert_eq!(uri.query(), Some("a=1&b=2"));
+                assert_eq!(headers[COOKIE], "kc=fixture");
+                assert!(!data["username"].is_empty() && !data["password"].is_empty());
+                (StatusCode::FOUND, [(LOCATION, target)])
+            };
+        let callback = move |headers: HeaderMap| async move {
+            let accepted = match headers.get(COOKIE) {
+                None => scenario == Scenario::AcceptMissing,
+                Some(cookie) => {
+                    cookie == "rustfs_oidc_state=test-state" || scenario == Scenario::AcceptMismatch
+                }
+            };
+            if !accepted {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let key = if scenario == Scenario::BadCredentials {
+                "invalid"
+            } else {
+                "console-key"
+            };
+            let prefix = if scenario == Scenario::WrongDestination {
+                "https://example.invalid"
+            } else {
+                ""
+            };
+            let location = format!(
+                "{prefix}/rustfs/console/auth/oidc-callback/#accessKey={key}&secretKey=console-secret&sessionToken=console-token&expiration=2099-01-01T00%3A00%3A00Z"
+            );
+            let mut reply = (StatusCode::FOUND, [(LOCATION, location)]).into_response();
+            if scenario != Scenario::MissingClear {
+                reply.headers_mut().insert(
+                    SET_COOKIE,
+                    concat!(
+                        "rustfs_oidc_state=; Path=/rustfs/admin/v3/oidc/callback/default;",
+                        " Max-Age=0; HttpOnly; SameSite=Lax"
+                    )
+                    .parse()
+                    .unwrap(),
+                );
+            }
+            reply
+        };
+        let app = Router::new()
+            .route("/rustfs/admin/v3/oidc/authorize/default", get(start))
+            .route(
+                "/realm/protocol/openid-connect/auth",
+                get(move || async move { ([(SET_COOKIE, "kc=fixture; Path=/realm")], form) }),
+            )
+            .route("/realm/login-actions/authenticate", post(submit))
+            .route("/rustfs/admin/v3/oidc/callback/default", get(callback));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(Mutex::new(State::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let fingerprint =
+            TargetFingerprint::new(origin, "us-east-1", "deployment", None, None).unwrap();
+        let mut registry = ResourceRegistry::create(dir.path(), "run", fingerprint).unwrap();
+        let execution = run_oidc_case(
+            OIDC_CONSOLE_LOGIN,
+            &mut registry,
+            OidcCaseServices {
+                namer: &ProtocolResourceNamer::new("s3c", "s3chaos", "run").unwrap(),
+                admin: &FakeAdmin {
+                    state: state.clone(),
+                },
+                admin_s3: &FakeS3 {
+                    state: state.clone(),
+                    actor: false,
+                },
+                external_identity: &FakeExternalIdentity {
+                    state: state.clone(),
+                    issuer: issuer.clone(),
+                },
+                web_identity_sts: &FakeWebIdentitySts,
+                actor_clients: &FakeActorClients { state },
+            },
+        )
+        .await;
+        server.abort();
+        let parent = super::oidc_parent(&issuer, "test-id").unwrap();
+        assert!(
+            registry.resources.iter().any(
+                |r| r.kind == ResourceKind::StsSession && r.principal.as_ref() == Some(&parent)
+            )
+        );
+        let report = serde_json::to_string(&execution.report).unwrap();
+        for sensitive in [
+            "test-state",
+            "test-code",
+            "console-key",
+            "console-secret",
+            "console-token",
+        ] {
+            assert!(!report.contains(sensitive));
+        }
+        execution
+    }
+
+    #[tokio::test]
+    async fn console_login_requires_browser_binding_and_usable_scoped_session() {
+        let result = console_case(Scenario::Success).await;
+        assert_eq!(
+            result.report.status,
+            ProtocolCaseStatus::Passed,
+            "{:?}",
+            result.report.failure
+        );
+        assert_eq!(result.report.assertions.len(), 4);
+        assert_eq!(result.report.actors[0].creation_phase, "console-login");
+        for (scenario, expected) in [
+            (Scenario::MissingCookie, "missing OIDC state cookie"),
+            (Scenario::MissingClear, "missing OIDC state cookie"),
+            (Scenario::AcceptMissing, "callback without cookie"),
+            (Scenario::AcceptMismatch, "callback with mismatched cookie"),
+            (Scenario::BadCredentials, "unusable Console credentials"),
+            (
+                Scenario::WrongDestination,
+                "unexpected Console callback destination",
+            ),
+            (
+                Scenario::UntrustedForm,
+                "Keycloak form: unexpected redirect destination",
+            ),
+            (Scenario::WrongState, "Keycloak returned different state"),
+        ] {
+            let result = console_case(scenario).await;
+            assert_eq!(
+                result.report.status,
+                ProtocolCaseStatus::Failed,
+                "{scenario:?}"
+            );
+            assert!(
+                result.report.failure.as_deref().unwrap().contains(expected),
+                "{scenario:?}: {:?}",
+                result.report.failure
+            );
+        }
     }
 }

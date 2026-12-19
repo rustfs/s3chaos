@@ -59,6 +59,22 @@ impl RustfsWebIdentityStsClient {
     }
 }
 
+pub(crate) fn oidc_parent(
+    issuer: &str,
+    subject: &str,
+) -> std::result::Result<String, ProtocolStsError> {
+    if issuer.is_empty() || subject.is_empty() {
+        return Err(sts_protocol_error("InvalidWebIdentityToken"));
+    }
+    let mut source = Vec::with_capacity(23 + subject.len() + issuer.len());
+    source.extend_from_slice(b"openid:");
+    source.extend_from_slice(&(subject.len() as u64).to_be_bytes());
+    source.extend_from_slice(subject.as_bytes());
+    source.extend_from_slice(&(issuer.len() as u64).to_be_bytes());
+    source.extend_from_slice(issuer.as_bytes());
+    Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(source)))
+}
+
 #[async_trait::async_trait]
 impl ProtocolWebIdentityStsPort for RustfsWebIdentityStsClient {
     fn cleanup_parent(
@@ -81,16 +97,7 @@ impl ProtocolWebIdentityStsPort for RustfsWebIdentityStsClient {
             .map_err(|_| sts_protocol_error("InvalidWebIdentityToken"))?;
         let claims: TokenClaims = serde_json::from_slice(&payload)
             .map_err(|_| sts_protocol_error("InvalidWebIdentityToken"))?;
-        if claims.iss.is_empty() || claims.sub.is_empty() {
-            return Err(sts_protocol_error("InvalidWebIdentityToken"));
-        }
-        let mut source = Vec::with_capacity(23 + claims.sub.len() + claims.iss.len());
-        source.extend_from_slice(b"openid:");
-        source.extend_from_slice(&(claims.sub.len() as u64).to_be_bytes());
-        source.extend_from_slice(claims.sub.as_bytes());
-        source.extend_from_slice(&(claims.iss.len() as u64).to_be_bytes());
-        source.extend_from_slice(claims.iss.as_bytes());
-        Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(source)))
+        oidc_parent(&claims.iss, &claims.sub)
     }
 
     async fn assume_role_with_web_identity(

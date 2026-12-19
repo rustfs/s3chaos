@@ -706,6 +706,12 @@ mod tests {
             .expect("slow profile");
 
         let external = resolve_example("oidc-keycloak.yaml");
+        assert!(
+            external
+                .cases
+                .iter()
+                .any(|case| case.id == "oidc-console-login")
+        );
         validate_protocol_execution_profile_as(&external, Some(ProtocolExecutionProfile::External))
             .expect("external profile");
     }
