@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -182,6 +184,70 @@ def distributed_report():
 class QualificationTests(unittest.TestCase):
     def setUp(self):
         self.cases = q.catalog()
+
+    def test_launcher_waits_for_interrupted_worker_cleanup_and_records_its_exit(self):
+        # The worker handles cancellation but exits zero after publishing.
+        worker = '''import json, os, signal, time
+def stop(*_):
+    time.sleep(0.5)
+    print(json.dumps({"status": "interrupted", "cleanup": "passed", "isolated": os.getsid(0) == os.getpid()}))
+    raise SystemExit(0)
+signal.signal(signal.SIGINT, stop)
+os.kill(os.getppid(), signal.SIGTERM)
+time.sleep(5)
+'''
+        first = self.cases["s3-vectors-recall"] | {"command": "python -c " + shlex.quote(worker), "env": []}
+        previous = signal.signal(signal.SIGTERM, q.interrupt)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            root = Path(folder) / ("a" * 32)
+            sentinel = self.cases["s3-bucket"] | {"command": "python -c pass", "env": []}
+            self.assertEqual(q.run([first, sentinel], root.parent, root.name), 130)
+            manifest = q.read(root / "manifest.json")
+            self.assertEqual(manifest["exits"], {first["id"]: 0})
+            self.assertEqual(manifest["status"], "interrupted")
+            self.assertEqual(q.read(root / q.VIEW)["counts"], {"interrupted": 1, "pending": 1})
+            evidence = root / first["id"]
+            self.assertEqual(q.read(evidence / "result.json")["cleanup"], "passed")
+            self.assertTrue(q.read(evidence / "result.json")["isolated"])
+            self.assertIn("result.json", manifest["sha256"][first["id"]])
+            self.assertEqual(manifest["sha256"][first["id"]], q.evidence_digest(evidence, first))
+
+    def test_final_checkpoint_error_cannot_resume_an_interrupted_plan(self):
+        save = q.save
+        for name in ("manifest.json", q.VIEW):
+            def full(path, data):
+                if path.name == name and (data.get("status") == "interrupted" or "interrupted" in data.get("counts", {})):
+                    raise OSError(28, "no space")
+                save(path, data)
+
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder, patch.object(q, "save", full), \
+                    patch.object(q, "launch", return_value=143) as launch, redirect_stdout(io.StringIO()), \
+                    redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(q.run([self.cases["s3-vectors-recall"], self.cases["s3-bucket"]], Path(folder)), 130)
+                launch.assert_called_once()
+                self.assertIn("Cannot save interrupted plan", errors.getvalue())
+
+    def test_native_report_interruption_takes_precedence_over_ordinary_worker_failure(self):
+        for worker, report, expected in ((1, 143, 143), (130, 143, 130), (1, 0, 1)):
+            with self.subTest(worker=worker, report=report), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(q.subprocess, "run", return_value=subprocess.CompletedProcess([], report)):
+                case = self.cases["native-smoke"] | {"command": f'''python -c "print('Run: example');exit({worker})"''',
+                                                      "env": []}
+                self.assertEqual(q.launch(case, Path(folder), lambda: None), expected)
+
+    def test_worker_signal_stops_the_plan_even_without_a_complete_result(self):
+        first = self.cases["s3-vectors-recall"]
+        for code in (143, 130, -15, -2):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()), \
+                    patch.object(q, "launch", return_value=code) as launch:
+                root = Path(folder) / ("a" * 32)
+                self.assertEqual(q.run([first, self.cases["s3-bucket"]], root.parent, root.name), 130)
+                launch.assert_called_once()
+                manifest = q.read(root / "manifest.json")
+                self.assertEqual(manifest["status"], "interrupted")
+                self.assertEqual(manifest["exits"], {first["id"]: code})
+                self.assertEqual(q.read(root / q.VIEW)["counts"], {"interrupted": 1, "pending": 1})
 
     def test_directory_tracks_worker_case_lists_and_profiles(self):
         release = q.selected(self.cases, profile="release")

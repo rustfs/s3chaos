@@ -9,13 +9,12 @@ import json
 import math
 import random
 import resource
-import signal
 import sys
 import threading
 import time
 
-from .qualification import (client_args, clients, interrupt, require, restart_checkpoint,
-                            temporary_index)
+from .qualification import (client_args, clients, finish, require, restart_checkpoint,
+                            temporary_index, worker)
 from .recall import distances, point, score
 from .smoke import (VectorMismatch, check_absent, check_contents, check_status, failure, observe_requests,
                     response_evidence, vector, verify_history)
@@ -135,21 +134,20 @@ def measure(nodes, target, data, metric, probes, k, scope, concurrency, minimum,
     stop, ready = threading.Event(), threading.Event()
     history = []
     with ThreadPoolExecutor(max_workers=concurrency+int(churn)) as pool:
-        if churn:
-            writer = pool.submit(write_while_querying, nodes[-1], target, data.dimension, stop, ready, history)
-            if not ready.wait(10):
-                stop.set()
-                writer.result()
-                raise TimeoutError("Writer did not start")
-        start = time.monotonic()
+        writer = None
         try:
+            if churn:
+                writer = pool.submit(write_while_querying, nodes[-1], target, data.dimension, stop, ready, history)
+                if not ready.wait(10):
+                    raise TimeoutError("Writer did not start")
+            start = time.monotonic()
             pending = [pool.submit(query_sample, nodes[i % len(nodes)], target, probe, k, predicate)
                        for i, probe in enumerate(probes)]
             answers = [f.result() for f in pending]
             seconds = time.monotonic() - start
         finally:
             stop.set()
-            if churn:
+            if writer is not None:
                 writer.result()
 
     # Score after the timed window to keep local exhaustive scans out of throughput.
@@ -189,11 +187,11 @@ def wait_for_maintenance(report, seconds):
         wait.update(elapsed_seconds=(time.monotonic_ns() - start) / 1e9, end_ns=time.time_ns())
 
 
-def trial(nodes, bucket, report, args):
+def trial(nodes, bucket, report, args, *, interrupts=None):
     rows, dim, distribution, seed, metric = (report[k] for k in ("rows", "dimension", "distribution", "seed", "metric"))
     data = Dataset(rows, dim, seed, distribution)
     rng = random.Random(seed ^ 0x957D)
-    with temporary_index(nodes[0], bucket, report, dim, metric=metric) as (target, arn):
+    with temporary_index(nodes[0], bucket, report, dim, metric=metric, interrupts=interrupts) as (target, arn):
         writer = nodes[0]
         keys = iter(data)
         while batch := list(islice(keys, min(500, 500000//dim))):
@@ -274,10 +272,9 @@ def main():
     parser.add_argument("--require-index-evidence", action="store_true",
                         help="require server-side proof of physical index construction and use")
     args = parser.parse_args()
-    signal.signal(signal.SIGTERM, interrupt)
     result = {"case": "s3-vectors-quality", "scope": "SDK data integrity and query quality", "status": "failed", "bucket": args.bucket,
               "queries_per_scope": args.queries, "min_recall": args.min_recall, "trials": [], "requests": []}
-    try:
+    with worker(result) as interrupts:
         trials = plan(args)
         if args.plan:
             print(json.dumps({"trials": trials, "maintenance_wait_seconds_per_trial": args.maintenance_wait,
@@ -293,11 +290,14 @@ def main():
                 report.update(status="failed", data_status="not_run", query_status="not_run",
                               maintenance_wait={"requested_seconds": args.maintenance_wait, "status": "not_run"})
                 try:
-                    trial(nodes, args.bucket, report, args)
+                    trial(nodes, args.bucket, report, args, interrupts=interrupts)
                     if report["data_status"] == report["query_status"] == "passed":
                         report["status"] = "passed"
-                except Exception as exc:
+                except (KeyboardInterrupt, Exception) as exc:
                     report["failure"] = failure("quality", exc)
+                    if isinstance(exc, KeyboardInterrupt) or interrupts.signum:
+                        report["status"] = result["status"] = "interrupted"
+                        break
                 if any(i["cleanup"] != "passed" for i in report.get("resources", [])):
                     report["status"] = "cleanup_failed"
         if result["requests"] and all(t["status"] == "passed" for t in trials):
@@ -305,16 +305,11 @@ def main():
             verify_history(result)
             if result["status"] == "passed" and args.require_index_evidence:
                 result["status"] = "inconclusive"
-    except KeyboardInterrupt:
-        result["status"] = "interrupted"
-    except Exception as exc:
-        result["failure"] = failure("setup", exc)
     usage = resource.getrusage(resource.RUSAGE_SELF)
     result["client_usage"] = {"cpu_seconds": usage.ru_utime+usage.ru_stime,
                               "max_rss_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
                               "block_reads": usage.ru_inblock, "block_writes": usage.ru_oublock}
-    print(json.dumps(result, allow_nan=False))
-    return 0 if result["status"] == "passed" else 1
+    return finish(result)
 
 
 if __name__ == "__main__":

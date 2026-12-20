@@ -4,6 +4,7 @@ import json
 from io import BytesIO
 import os
 from pathlib import Path
+import signal
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -51,6 +52,106 @@ class LifecycleTests(unittest.TestCase):
         self.browser.http.request.side_effect = [self.response(200, body=form.encode()),
             self.response(302, self.callback + '?state=state-test-only&code=code-test-only')]
         return self.response(302, auth)
+
+    def test_interrupted_setup_registers_policy_and_user_cleanup(self):
+        for target in ('policy', 'user'):
+            with self.subTest(target=target), TemporaryDirectory() as folder, ExitStack() as mocks:
+                root = Path(folder) / 'work'
+                args = ['lifecycle', '--case', 'sessions', '--public-url', self.args.public_url, '--work-dir', str(root)]
+                for url in self.args.endpoint:
+                    args.extend(['--endpoint', url])
+
+                def fixture(action, path, *_):
+                    state = dict(run_id='1' * 32, phase='cleaned' if action == 'cleanup' else 'prepared')
+                    path.write_text(json.dumps(state))
+
+                def create_policy(*_):
+                    if target == 'policy':
+                        signal.raise_signal(signal.SIGTERM)
+
+                def create_user(*_, **kwargs):
+                    signal.raise_signal(signal.SIGTERM)
+                    return Mock(headers={'Location': 'https://id.test/users/00000000-0000-0000-0000-000000000001'})
+
+                mocks.enter_context(patch.object(lifecycle.sys, 'argv', args))
+                mocks.enter_context(patch('builtins.print'))
+                mocks.enter_context(patch.object(cross_node, 'run', fixture))
+                mocks.enter_context(patch.multiple(lifecycle, providers=Mock(), Keycloak=Mock(return_value=self.service)))
+                mocks.enter_context(patch.multiple(access, set_policy=create_policy, revoke=Mock()))
+                delete = mocks.enter_context(patch.object(access, 'admin'))
+                self.service.admin_request = create_user
+                self.service.delete_user = Mock()
+                self.service.discovery = self.service.check_user = Mock()
+                self.assertEqual(lifecycle.main(), 130)
+                self.assertEqual(delete.call_args.args[1:3], ('DELETE', 'remove-canned-policy'))
+                self.assertEqual(self.service.delete_user.call_count, int(target == 'user'))
+                report = json.loads((root / 'report.json').read_text())
+                self.assertEqual((report['status'], report['fixtures'], report['cleanup']),
+                                 ('interrupted', 'cleaned', 'passed'))
+
+    def test_interrupted_session_stops_execution_and_keeps_the_report(self):
+        with TemporaryDirectory() as directory, patch.object(lifecycle, 'Lifecycle') as client:
+            root = Path(directory) / 'work'
+            args = ['lifecycle', '--case', 'sessions', '--case', 'refresh', '--public-url', self.args.public_url,
+                    '--work-dir', str(root)]
+            for url in self.args.endpoint:
+                args.extend(['--endpoint', url])
+            def interrupt(local):
+                local.callback(Mock(side_effect=SmokeFailure('logout cleanup failed')))
+                signal.raise_signal(signal.SIGTERM)
+
+            client.return_value.sessions.side_effect = interrupt
+            with patch.object(lifecycle.sys, 'argv', args), patch('builtins.print'):
+                self.assertEqual(lifecycle.main(), 130)
+            report = json.loads((root / 'report.json').read_text())
+            self.assertEqual(report['status'], 'interrupted')
+            self.assertEqual(report['cases']['sessions']['status'], 'interrupted')
+            self.assertEqual(report['signal'], 'SIGTERM')
+            self.assertEqual(report['cleanup'], 'failed')
+            self.assertIn('logout cleanup failed', report['message'])
+            self.assertEqual(report['cases']['refresh']['status'], 'not_run')
+            client.return_value.refresh.assert_not_called()
+
+    def test_cancellation_waits_for_keycloak_restart_and_fixture_cleanup(self):
+        for target in ('start-keycloak', 'session', 'fixture', 'failed-restart'):
+            with self.subTest(target=target), TemporaryDirectory() as folder:
+                events = []
+                root = Path(folder) / 'work'
+                argv = ['lifecycle', '--case', 'sessions', '--case', 'refresh', '--public-url', self.args.public_url,
+                        '--work-dir', str(root)]
+                for url in self.args.endpoint:
+                    argv.extend(['--endpoint', url])
+
+                def finish(action):
+                    if target == 'failed-restart' and action == 'start-keycloak':
+                        signal.raise_signal(signal.SIGTERM)
+                        events.append(action)
+                        raise SmokeFailure('restart failed')
+                    if action == target:
+                        signal.raise_signal(signal.SIGTERM)
+                    events.append(action)
+
+                def setup(args, report, stack):
+                    stack.callback(finish, 'fixture')
+
+                    def session(local):
+                        local.callback(finish, 'session')
+                        with lifecycle.outage(args, self.service, report):
+                            pass
+
+                    return Mock(sessions=Mock(side_effect=session))
+
+                with patch.object(lifecycle.sys, 'argv', argv), patch('builtins.print'), \
+                        patch.object(lifecycle, 'Lifecycle', side_effect=setup), patch.object(lifecycle, 'unavailable'), \
+                        patch.object(self.service, 'discovery'), \
+                        patch.object(lifecycle, 'control', side_effect=lambda a, r, action: finish(action)):
+                    self.assertEqual(lifecycle.main(), 130)
+                report = json.loads((root / 'report.json').read_text())
+                self.assertEqual(report['status'], 'interrupted')
+                self.assertEqual(report['cleanup'], 'failed' if target == 'failed-restart' else 'passed')
+                self.assertEqual(events, ['stop-keycloak', 'start-keycloak', 'session', 'fixture'])
+                if target != 'fixture':
+                    self.assertEqual(report['cases']['refresh']['status'], 'not_run')
 
     def test_affine_login_logout_retains_no_session_values_in_evidence(self):
         logout = self.service.protocol + 'logout?' + urlencode({'id_token_hint': 'test-only', 'client_id': 'test',

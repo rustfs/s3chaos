@@ -18,6 +18,7 @@ from uuid import uuid4
 from fault import distributed_recovery as recovery
 from protocol.cross_node import origins, require, save
 from protocol.data_smoke import now, sdk_versions
+from protocol.evidence import interrupted_exit
 from protocol.s3.conditional import (enable_versioning, observe_after_failure, part_checksum, prepare_part, put,
                                      receipt, resolve, verify_history)
 from protocol.s3.evidence import cleanup_receipts
@@ -120,14 +121,24 @@ class Controller:
     def __init__(self, args, root, baseline):
         self.args, self.root, self.baseline = args, root, baseline
         self.samples = []
+        self.lock = threading.Lock()
 
-    def observe(self, operation, active):
+    def observe(self, operation, active, *, stop=None):
+        # A signal can interrupt join() while a probe still owns the controller.
+        with self.lock:
+            if stop is not None and stop.is_set():
+                return
+            return self._observe(operation, active)
+
+    def _observe(self, operation, active):
         record = {'action': operation, 'started_at': now(), 'start_ns': time.monotonic_ns(), 'status': 'failed'}
         args = self.args
         try:
             process = subprocess.run([args.control, operation, args.fault], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=args.transition_timeout)
             record['exit_code'] = process.returncode
+            if interrupted_exit(process.returncode):
+                raise KeyboardInterrupt(f'control {operation} interrupted')
             require(process.returncode == 0, f'control {operation} failed')
             raw = json.loads(process.stdout)
             state = raw.get('details', {}).get('state')
@@ -162,21 +173,24 @@ class Controller:
         def monitor():
             while not done.wait(self.args.probe_interval):
                 try:
-                    self.observe('probe', live)
-                except Exception as exc:
+                    self.observe('probe', live, stop=done)
+                except (Exception, KeyboardInterrupt) as exc:
+                    if isinstance(exc, KeyboardInterrupt):
+                        report['interrupted'] = True
                     failures.append(describe(exc))
                     return
 
         worker = threading.Thread(target=monitor)
         window = report['window'] = {'active': live, 'started_at': now(), 'start_ns': time.monotonic_ns(),
                                      'status': 'running', 'errors': failures}
-        worker.start()
         try:
+            worker.start()
             yield
         finally:
-            end = time.monotonic_ns()
             done.set()
-            worker.join()
+            end = time.monotonic_ns()
+            if worker.ident is not None:
+                worker.join()
             completed = sum(s['received_ns'] <= end for s in self.samples[before:])
             window.update(finished_at=now(), end_ns=end, periodic_samples=completed, status='failed')
             try:
@@ -214,17 +228,23 @@ def invoke(args, root, report, action, nodes=()):
         command = [sys.executable, '-m', 'protocol.cross_node', action, '--state', str(path), *flags]
         result = subprocess.run(command, capture_output=True, text=True, timeout=args.phase_timeout)
         row['exit_code'] = result.returncode
+        if interrupted_exit(result.returncode):
+            raise KeyboardInterrupt(f'{action} interrupted')
         if result.stdout.splitlines():
             row['result'] = json.loads(result.stdout.splitlines()[-1])
         require(result.returncode == 0 and recovery.complete(row.get('result'), json.loads(path.read_text()),
                                                              action, nodes or ALL), f'incomplete {action} evidence')
         row['status'] = 'passed'
+    except KeyboardInterrupt:
+        report['interrupted'] = True
+        row['status'] = 'interrupted'
+        raise
     except BaseException:
         row['status'] = 'failed'
         raise
     finally:
         row['finished_at'] = now()
-        checkpoint(root / 'summary.json', report, recovering=recovering)
+        checkpoint(root / 'summary.json', report, recovering=recovering or report.get('interrupted'))
 
 
 def member_trial(args, root, report, nodes):
@@ -254,13 +274,20 @@ def member_trial(args, root, report, nodes):
                 report['interrupted'] = True
         checkpoint(summary, report, recovering=report['phase'] == 'recover')
 
+    def check_interruption():
+        if report.get('interrupted'):
+            raise KeyboardInterrupt
+
     def complete_upload():
+        check_interruption()
         options = {'Key': key, 'UploadId': target['UploadId']}
         target['MultipartUpload']['Parts'].append(upload(nodes[1], options, 2, bodies[1]))
+        check_interruption()
         result = nodes[2].call('complete_multipart_upload', **target, IfMatch=history[0][1])
         history.append(receipt(result, b''.join(bodies), part_checksum(bodies)))
         report['multipart']['versions'].append(history[1][0])
         for node in nodes[:3]:
+            check_interruption()
             verify_history(node, key, history)
 
     def verify_match(i, stage):
@@ -289,15 +316,16 @@ def member_trial(args, root, report, nodes):
         report['phase'] = 'workload'
         with controller.window(report):
             save(summary, report)
+            check_interruption()
             attempt('if-match-race', lambda: compete(nodes, root, conditional, match_history, payloads))
             for i in ALL[:3]:
-                if report.get('interrupted'):
-                    raise KeyboardInterrupt
+                check_interruption()
                 attempt(f'if-match-survivor-{i}', lambda: verify_match(i, 'survivors'))
-            if report.get('interrupted'):
-                raise KeyboardInterrupt
+            check_interruption()
             invoke(args, root, report, 'advance', [2])
             complete_upload()
+            require(len(history) == 2, 'missing multipart completion receipt')
+            check_interruption()
             invoke(args, root, report, 'verify', [1, 2, 3])
     except (Exception, KeyboardInterrupt) as exc:
         report['failures'].append({'phase': report['phase'], 'error': describe(exc)})
@@ -326,7 +354,6 @@ def member_trial(args, root, report, nodes):
                     lambda: conditional.update(observations=observe_after_failure(nodes, MATCH_KEY)))
         report['readback_finished_at'] = now()
         report['recovery_to_readback_seconds'] = time.monotonic() - recovery_start
-        require(len(history) == 2, 'missing multipart completion receipt')
 
 
 def validate_window(report, observations):
@@ -611,7 +638,12 @@ def run(args, root):
         if report['status'] == 'passed' and not validate_evidence(root, report):
             report.update(status='failed')
             report['failures'].append({'phase': 'evidence', 'error': 'incomplete saved evidence'})
-        save(summary, report)
+        try:
+            save(summary, report)
+        except OSError as exc:
+            if not report.get('interrupted'):
+                raise
+            print(f'Cannot save interrupted recovery summary: {type(exc).__name__}', file=sys.stderr)
     return report
 
 

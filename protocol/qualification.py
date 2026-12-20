@@ -19,7 +19,7 @@ from uuid import uuid4
 from fault.evidence import (PROCESS_SCENARIOS, mixed_complete, mixed_readback, native_smoke_complete, process_complete,
                             upgrade_complete)
 from protocol.cross_node import save
-from protocol.evidence import all_passed
+from protocol.evidence import all_passed, interrupted_exit
 from protocol.oidc.evidence import oidc_complete, oidc_ranges
 from protocol.tables.evidence import (engine_exchanges, engines_complete, maintenance_complete, publication_complete,
                                       table_race_complete)
@@ -517,11 +517,18 @@ def command(case, directory):
     return args
 
 
+class WorkerInterrupted(KeyboardInterrupt):
+    def __init__(self, returncode):
+        super().__init__()
+        self.returncode = returncode
+
+
 def launch(case, directory, progress):
     native = case["runner"] == "native"
     output = directory / ("result.json" if case["runner"] == "stdout" else "stdout.log")
     with output.open("xb") as stdout, (directory / "stderr.log").open("xb") as stderr:
-        with subprocess.Popen(command(case, directory), stdout=stdout, stderr=stderr) as child:
+        # Forward a terminal interrupt once. A second SIGINT could abort cleanup.
+        with subprocess.Popen(command(case, directory), stdout=stdout, stderr=stderr, start_new_session=True) as child:
             try:
                 while True:
                     try:
@@ -529,9 +536,18 @@ def launch(case, directory, progress):
                         break
                     except subprocess.TimeoutExpired:
                         progress()
-            except BaseException:
+            except BaseException as exc:
                 if child.poll() is None:
                     child.send_signal(signal.SIGINT)
+                # Popen.__exit__ only waits briefly on KeyboardInterrupt. A worker
+                # may still be restoring the deployment and writing evidence.
+                while child.poll() is None:
+                    try:
+                        child.wait()
+                    except KeyboardInterrupt:
+                        exc = KeyboardInterrupt()
+                if isinstance(exc, KeyboardInterrupt):
+                    raise WorkerInterrupted(child.returncode) from exc
                 raise
         if native:
             # Only a run ID emitted by this invocation may select a native report.
@@ -539,7 +555,8 @@ def launch(case, directory, progress):
             if run_id:
                 with (directory / "result.json").open("xb") as result:
                     report = subprocess.run(["s3chaos", "report", run_id, "--json"], stdout=result, stderr=stderr)
-                    code = code or report.returncode
+                    if not code or (interrupted_exit(report.returncode) and not interrupted_exit(code)):
+                        code = report.returncode
                 if not code and case["domain"] != "fault":
                     try:
                         data = read(directory / "result.json")
@@ -581,8 +598,12 @@ def run(plan, output, run_id=None):
                 row.update(inspect_case(case, folder, None, running=True))
                 checkpoint()
 
+            cancelled = False
             try:
                 code = launch(case, folder, progress)
+            except WorkerInterrupted as exc:
+                code = exc.returncode
+                cancelled = True
             except OSError:
                 code = 127
             manifest["exits"][key] = code
@@ -590,8 +611,10 @@ def run(plan, output, run_id=None):
             manifest["sha256"][key] = evidence_digest(folder, case)
             if row["status"] == "passed" and not manifest["sha256"][key]:
                 row["status"] = "incomplete"
+            if cancelled or interrupted_exit(code):
+                row["status"] = "interrupted"
             print(key, row["status"], flush=True)
-            if code in (130, -signal.SIGINT, -signal.SIGTERM):
+            if row["status"] == "interrupted":
                 raise KeyboardInterrupt
             checkpoint()
         manifest["status"] = "finished"
@@ -603,7 +626,12 @@ def run(plan, output, run_id=None):
         return 130
     finally:
         manifest["finished"] = now()
-        checkpoint()
+        try:
+            checkpoint()
+        except OSError as exc:
+            if manifest["status"] != "interrupted":
+                raise
+            print(f"Cannot save interrupted plan: {type(exc).__name__}", file=sys.stderr)
     return 0 if all_passed(rows) else 1
 
 

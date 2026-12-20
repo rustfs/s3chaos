@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -13,7 +14,7 @@ from uuid import uuid4
 from protocol.cross_node import OWNER, client, empty_prefix, require, save
 from protocol.data_smoke import now, sdk_versions
 from . import catalog, commits, extensions
-from .buckets import bucket_arn, check_status, delete_bucket, run as bucket_smoke
+from .buckets import bucket_arn, check_status, defer_mutation_interrupt, delete_bucket, finish_mutation, run as bucket_smoke
 from .smoke import SmokeFailure, make_catalog, step
 
 
@@ -111,37 +112,46 @@ def blocked_delete(tables, state):
     state['blocked_deletes'] = state.get('blocked_deletes', 0) + 1
 
 
+def failure_message(exc):
+    return str(exc) if isinstance(exc, SmokeFailure) else type(exc).__name__
+
+
 @contextmanager
 def managed_bucket(tables, state, denied):
     """Clean up any verified successful create even if its peer or the race check fails."""
     name = state['warehouse']
     state.update(arn=bucket_arn(tables, name), bucket_owned=False, cleanup='pending')
     try:
-        bucket_race(tables, state, True)
+        with finish_mutation():
+            bucket_race(tables, state, True)
         access_checks(tables, state, denied)
         yield
         with step('table bucket deletion and recreation'):
             state['cleanup'] = 'pending'
-            bucket_race(tables, state, False)
+            with finish_mutation():
+                bucket_race(tables, state, False)
             expect_error(tables.get_table_bucket, 404, 'NotFoundException', tableBucketARN=state['arn'])
-            created = tables.create_table_bucket(name=name)
-            check_status(created, 200, 'CreateTableBucket')
-            require(created.get('arn') == state['arn'], 'recreated bucket identity differs')
-            state['bucket_owned'] = True
-    except Exception as exc:
-        state.setdefault('primary_failure', str(exc) if isinstance(exc, SmokeFailure) else type(exc).__name__)
+            with finish_mutation():
+                created = tables.create_table_bucket(name=name)
+                check_status(created, 200, 'CreateTableBucket')
+                require(created.get('arn') == state['arn'], 'recreated bucket identity differs')
+                state['bucket_owned'] = True
+    except (Exception, KeyboardInterrupt) as exc:
+        state.setdefault('primary_failure', failure_message(exc))
         raise
     finally:
         if state['bucket_owned']:
             try:
                 with step('table bucket cleanup'):
+                    if state['cleanup'] != 'failed':
+                        state['cleanup'] = 'running'
                     delete_bucket(tables, state['arn'])
                 state['bucket_owned'] = False
                 if state['cleanup'] != 'failed':
                     state['cleanup'] = 'passed'
-            except SmokeFailure as exc:
-                state.update(cleanup='failed', bucket_cleanup_failure=str(exc))
-                if 'primary_failure' not in state:
+            except (SmokeFailure, KeyboardInterrupt) as exc:
+                state.update(cleanup='failed', bucket_cleanup_failure=failure_message(exc))
+                if 'primary_failure' not in state or isinstance(exc, KeyboardInterrupt):
                     raise
         elif state['cleanup'] == 'pending':
             state['cleanup'] = 'not_run'
@@ -154,21 +164,32 @@ def bucket_lifecycle(tables, state, denied):
             catalog.instrument(c, state['requests'])
             extensions.bucket_toggle(c, state)
             ns = state['namespace']
-            c.create_namespace(ns, {OWNER: state['run_id']})
+            created = False
             try:
+                with finish_mutation():
+                    c.create_namespace(ns, {OWNER: state['run_id']})
+                    created = True
                 blocked_delete(tables, state)
             finally:
-                require(c.load_namespace_properties(ns).get(OWNER) == state['run_id'], 'namespace ownership lost')
-                c.drop_namespace(ns)
+                if created:
+                    with finish_mutation():
+                        owner = c.load_namespace_properties(ns).get(OWNER)
+                        require(owner == state['run_id'], 'namespace ownership lost')
+                        c.drop_namespace(ns)
         with closing(client('s3', state['endpoints'][0], state)) as s3:
             control = {'Bucket': name, 'Key': state['control']}
-            s3.put_object(**control, Body=b'preserved')
+            created = False
             try:
+                with finish_mutation():
+                    s3.put_object(**control, Body=b'preserved')
+                    created = True
                 blocked_delete(tables, state)
                 with closing(s3.get_object(**control)['Body']) as body:
                     require(body.read() == b'preserved', 'failed deletion changed object contents')
             finally:
-                s3.delete_object(**control)
+                if created:
+                    with finish_mutation():
+                        s3.delete_object(**control)
 
 
 def cleanup(c, state):
@@ -228,12 +249,19 @@ def run(args, state):
         if args.state:
             save(args.state, state)
 
-    owned_namespace = False
+    def check_interrupt():
+        if getattr(args, 'signal', None):
+            raise KeyboardInterrupt
+
+    first = None
+    owned_namespace = interrupted = False
     with ExitStack() as stack:
         try:
             if args.case == 'catalog':
                 tables = stack.enter_context(closing(client('s3tables', nodes[0], state)))
-                state['bucket_smoke'] = bucket_smoke(tables)
+                state['bucket_smoke'] = progress = {}
+                state['bucket_smoke'] = bucket_smoke(tables, progress=progress)
+                check_interrupt()
                 if dedicated:
                     stack.enter_context(managed_bucket(tables, state, args.check_denied))
                 else:
@@ -241,6 +269,7 @@ def run(args, state):
                         region=args.region, namespace=state['namespace'], control=state['control'], endpoints=nodes,
                         requests=[], cleanup='pending')
                     bucket_lifecycle(tables, fixture, args.check_denied)
+                    check_interrupt()
             catalogs = []
             for endpoint in nodes:
                 c = stack.enter_context(closing(make_catalog(endpoint, warehouse, args.region)))
@@ -248,7 +277,8 @@ def run(args, state):
                 catalogs.append(c)
             first = catalogs[0]
             if not restoring:
-                first.create_namespace(state['namespace'], {OWNER: run_id, 'initial': 'yes'})
+                with finish_mutation():
+                    first.create_namespace(state['namespace'], {OWNER: run_id, 'initial': 'yes'})
             require(first.load_namespace_properties(state['namespace']).get(OWNER) == run_id, 'namespace owner mismatch')
             owned_namespace = True
             if args.case == 'catalog':
@@ -273,24 +303,36 @@ def run(args, state):
             else:
                 from .engines import engine_matrix
                 engine_matrix(first, state, args.engines)
-        except Exception as exc:
-            state['primary_failure'] = str(exc) if isinstance(exc, SmokeFailure) else type(exc).__name__
+        except (Exception, KeyboardInterrupt) as exc:
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            state['primary_failure'] = failure_message(exc)
             raise
         finally:
-            preserve = args.stage == 'prepare' and state['phase'] in ('prepared', 'sending')
-            if not preserve:
+            preserve = args.stage == 'prepare' and state['phase'] in ('prepared', 'sending') and args.state.is_file()
+            if preserve:
+                state['cleanup'] = 'deferred'
+            else:
                 try:
                     with step('fixture cleanup'):
+                        # A create may have committed before the interrupted client saw the response.
+                        # cleanup() verifies the owner before deleting anything.
+                        if interrupted and first is not None and not owned_namespace:
+                            owned_namespace = first.namespace_exists(state['namespace'])
                         if owned_namespace:
+                            state['cleanup'] = 'running'
                             cleanup(first, state)
-                        if state['cleanup'] == 'pending':
-                            lifecycle_cleanup = state.get('bucket_lifecycle', {}).get('cleanup', 'not_run')
-                            state['cleanup'] = 'passed' if owned_namespace else lifecycle_cleanup
-                except SmokeFailure as exc:
-                    state.update(cleanup='failed', cleanup_failure=str(exc))
-                    if 'primary_failure' not in state:
+                            state['cleanup'] = 'passed'
+                        elif state['cleanup'] == 'pending':
+                            fixture = state.get('bucket_lifecycle', state.get('bucket_smoke', {}))
+                            state['cleanup'] = fixture.get('cleanup', 'not_run')
+                except (SmokeFailure, KeyboardInterrupt) as exc:
+                    state.update(cleanup='failed', cleanup_failure=failure_message(exc))
+                    if 'primary_failure' not in state or isinstance(exc, KeyboardInterrupt):
                         raise
-                    raise SmokeFailure(state['primary_failure'] + ' / ' + str(exc)) from exc
+                    if not interrupted:
+                        raise SmokeFailure(state['primary_failure'] + ' / ' + str(exc)) from exc
+                if 'primary_failure' not in state:
+                    check_interrupt()
     state.update(status='cleaned' if args.stage == 'cleanup' else 'passed', phase='finished')
     checkpoint()
 
@@ -317,15 +359,36 @@ def main():
         parser.error('prepare requires a fresh state path')
     if args.case != 'catalog' and (args.require_vended or args.check_denied or args.fresh_bucket):
         parser.error('credential checks require catalog')
-    result = {'case': args.case, 'started_at': now(), 'sdk_versions': sdk_versions()}
-    try:
-        with step('Iceberg ' + args.case):
-            run(args, result)
-    except SmokeFailure as exc:
-        result.update(status='failed', failure={'message': str(exc)})
-    result['finished_at'] = now()
-    print(json.dumps(result, allow_nan=False))
-    return int(result['status'] == 'failed')
+    result = {'case': args.case, 'started_at': now(), 'cleanup': 'not_run'}
+    args.signal = None
+    finalizing = False
+
+    def cancel(signum, _frame):
+        # Finish active cleanup and ignore a second interrupt forwarded by the launcher.
+        if args.signal:
+            return
+        args.signal = signal.Signals(signum).name
+        stages = (result, result.get('bucket_smoke', {}), result.get('bucket_lifecycle', {}))
+        if not finalizing and not defer_mutation_interrupt() and not any(stage.get('cleanup') == 'running' for stage in stages):
+            raise KeyboardInterrupt
+
+    with ExitStack() as handlers:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            handlers.callback(signal.signal, signum, signal.signal(signum, cancel))
+        try:
+            with step('Iceberg ' + args.case):
+                result['sdk_versions'] = sdk_versions()
+                run(args, result)
+        except KeyboardInterrupt:
+            args.signal = args.signal or 'SIGINT'
+        except SmokeFailure as exc:
+            result.update(status='failed', failure={'message': str(exc)})
+        finalizing = True
+        if args.signal:
+            result.update(status='interrupted', signal=args.signal)
+        result['finished_at'] = now()
+        print(json.dumps(result, allow_nan=False), flush=True)
+        return 130 if args.signal else int(result['status'] == 'failed')
 
 
 if __name__ == '__main__':

@@ -7,7 +7,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event, Thread
 import time
 from types import SimpleNamespace
 import unittest
@@ -91,6 +91,46 @@ class ObservationTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             self.assertFalse(member.validate_evidence(Path(tmp), {'case': 'member-recovery', 'status': 'passed'}))
 
+    def test_interrupted_join_serializes_recovery_with_inflight_probe(self):
+        probing, release, ending, ended = Event(), Event(), Event(), Event()
+        actions = []
+
+        def control(command, **kwargs):
+            action = command[1]
+            actions.append(action)
+            if len(actions) == 2:
+                probing.set()
+                if not release.wait(5):
+                    raise TimeoutError
+            return SimpleNamespace(returncode=0, stdout=json.dumps(sample(active=action != 'end')))
+
+        with TemporaryDirectory() as directory, patch.object(member.subprocess, 'run', side_effect=control):
+            root = Path(directory)
+            controller = member.Controller(options('pause'), root, BASELINE)
+
+            def recover():
+                ending.set()
+                controller.observe('end', False)
+                ended.set()
+
+            recovery = Thread(target=recover)
+            try:
+                with patch.object(Thread, 'join', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    with controller.window({}):
+                        self.assertTrue(probing.wait(3))
+                recovery.start()
+                self.assertTrue(ending.wait(3))
+                self.assertFalse(ended.wait(0.1))
+            finally:
+                release.set()
+                if recovery.ident is not None:
+                    recovery.join(5)
+            self.assertTrue(ended.is_set())
+            rows = [json.loads(line) for line in (root / 'observations.jsonl').read_text().splitlines()]
+            self.assertEqual([r['action'] for r in rows], ['probe', 'probe', 'end'])
+            self.assertTrue(all(r['status'] == 'passed' for r in rows))
+            self.assertLessEqual(rows[1]['end_ns'], rows[2]['start_ns'])
+
     def test_rules_without_traffic_and_early_recovery_must_fail(self):
         for mode in ('control', 'early', 'no-traffic'):
             with self.subTest(mode=mode), TemporaryDirectory() as directory:
@@ -144,17 +184,29 @@ class RestorationTests(unittest.TestCase):
                 patch.object(member, 'verify_history') as history, patch.object(member, 'invoke') as invoke, \
                 patch.object(member.Controller, 'observe', side_effect=control), \
                 patch.object(member.recovery, 'wait_state'), patch.object(member.recovery, 'wait_members', return_value=BASELINE):
-            with self.assertRaises(SmokeFailure):
-                member.member_trial(args, Path(directory), report, [Mock() for _ in range(4)])
+            member.member_trial(args, Path(directory), report, [Mock() for _ in range(4)])
             self.assertEqual(observed, [('probe', False), ('begin', True), ('end', False), ('probe', False)])
             keys = [c.args[1] for c in history.call_args_list]
             self.assertEqual(keys.count('fault/multipart'), 8)
             self.assertEqual(keys.count(member.MATCH_KEY), 8)
             self.assertEqual(report['conditional']['readers'], member.ALL)
             self.assertEqual(invoke.call_args.args[-1], 'reconcile')
-            self.assertEqual(report['failures'][0]['error'], 'TimeoutError')
+            self.assertEqual([f for f in report['failures'] if f['phase'] != 'recovery-evidence'],
+                             [{'phase': 'begin', 'error': 'TimeoutError'}])
             self.assertEqual(report['restored'], BASELINE)
             self.assertEqual(any(f['phase'] == 'recovery-evidence' for f in report['failures']), full)
+
+    def test_interrupted_child_remains_visible_when_progress_cannot_be_saved(self):
+        report = {'steps': [], 'phase': 'workload', 'failures': []}
+        result = SimpleNamespace(returncode=143, stdout='partial')
+        with TemporaryDirectory() as folder, patch.object(member.subprocess, 'run', return_value=result), \
+                patch.object(member, 'save', side_effect=[None, OSError(28, 'no space')]):
+            with self.assertRaises(KeyboardInterrupt):
+                member.invoke(options('pause'), Path(folder), report, 'advance')
+        self.assertTrue(report['interrupted'])
+        self.assertEqual(report['steps'][0]['exit_code'], 143)
+        self.assertEqual(report['steps'][0]['status'], 'interrupted')
+        self.assertEqual(report['failures'][0]['error'], 'OSError')
 
     def test_failed_preflight_never_begins_an_injection(self):
         args = options('pause')
@@ -167,7 +219,7 @@ class RestorationTests(unittest.TestCase):
 
 
 class ConditionalRecoveryTests(unittest.TestCase):
-    def trial(self, loser=412, winner=1, corrupt=False):
+    def trial(self, loser=412, winner=1, corrupt=False, interrupt=None):
         args = options('pause')
         root = Path(self.enterContext(TemporaryDirectory()))
         report = {'baseline': deepcopy(BASELINE), 'failures': [], 'evidence_version': 2, 'requests': 0,
@@ -196,6 +248,8 @@ class ConditionalRecoveryTests(unittest.TestCase):
                     return dict(response, UploadId='upload')
                 if operation == 'upload_part':
                     parts.append(kw['Body'])
+                    if interrupt == 'part' and len(parts) == 2:
+                        report['interrupted'] = True
                     return dict(response, ETag=f'"part-{len(parts)}"', ChecksumSHA256=member.checksum(parts[-1]))
                 if operation == 'list_object_versions':
                     return dict(response, IsTruncated=False, Versions=[
@@ -236,7 +290,16 @@ class ConditionalRecoveryTests(unittest.TestCase):
                              side_effect=lambda *a: dict(sample(), received_ns=time.monotonic_ns())), \
                 patch.object(member.recovery, 'wait_state'), patch.object(member.recovery, 'wait_members', return_value=BASELINE), \
                 patch.object(member, 'invoke') as invoke, member.fixture(report, root, args.endpoint) as nodes:
+            if interrupt == 'advance':
+                invoke.side_effect = lambda *_: report.update(interrupted=True)
             member.member_trial(args, root, report, nodes)
+        if interrupt:
+            self.assertEqual([c.args[3] for c in invoke.call_args_list], ['advance', 'reconcile'])
+            self.assertEqual(report['multipart']['readers'], member.ALL)
+            self.assertEqual(report['multipart']['versions'], ['v1'])
+            self.assertEqual(len(parts), 1 if interrupt == 'advance' else 2)
+            self.assertEqual(report['failures'], [{'phase': 'workload', 'error': 'KeyboardInterrupt'}])
+            return
         self.assertEqual([c.args[3] for c in invoke.call_args_list],
                          ['advance', 'verify', 'reconcile' if loser is None else 'verify'])
         self.assertEqual(report['multipart']['readers'], member.ALL)
@@ -248,6 +311,11 @@ class ConditionalRecoveryTests(unittest.TestCase):
             return [json.loads(line) for line in (root / name).read_text().splitlines()]
 
         return report, rows('requests.jsonl'), rows('events.jsonl')
+
+    def test_monitor_interruption_stops_multipart_before_the_next_write(self):
+        for stage in ('advance', 'part'):
+            with self.subTest(stage=stage):
+                self.trial(interrupt=stage)
 
     def test_either_peer_can_win_and_only_the_two_writers_can_reorder(self):
         for code, winner in [(409, 1), (412, 2)]:

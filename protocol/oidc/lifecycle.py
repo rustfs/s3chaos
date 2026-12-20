@@ -50,6 +50,35 @@ def unavailable(http, url):
 
 
 @contextmanager
+def defer_interrupt(args, report, *, cleanup=False):
+    """Finish registering ownership or restoring resources before cancellation."""
+    pending = 'signal' in report
+    args.deferring = True
+    try:
+        yield
+    except BaseException:
+        if cleanup:
+            report['cleanup'] = 'failed'
+        raise
+    finally:
+        args.deferring = False
+    if not pending and 'signal' in report:
+        raise KeyboardInterrupt
+
+
+@contextmanager
+def resources(args, report, *, final=False):
+    stack = ExitStack()
+    try:
+        yield stack
+    finally:
+        with defer_interrupt(args, report, cleanup=True):
+            stack.close()
+            if final and report.get('cleanup') != 'failed':
+                report['cleanup'] = 'passed'
+
+
+@contextmanager
 def outage(args, provider, report):
     provider.discovery()
     try:
@@ -57,8 +86,9 @@ def outage(args, provider, report):
         unavailable(provider.http, provider.discovery_url)
         yield
     finally:
-        control(args, report, 'start-keycloak')
-    provider.discovery()
+        with defer_interrupt(args, report, cleanup=True):
+            control(args, report, 'start-keycloak')
+            provider.discovery()
 
 
 def distinct(left, right):
@@ -160,15 +190,21 @@ class Lifecycle:
             fixture.run('prepare', path, args.endpoint)
             state = json.loads(path.read_text())
             self.resources.append(state)
-            policy = access.add_policy(stack, state, 'oidc-' + state['run_id'], name == 'writer')
+            policy = self.add_policy(stack, state, 'oidc-', name == 'writer')
             self.policies.append(policy)
-            report.setdefault('policies', []).append(policy)
             self.subjects.append(self.create_user(stack, self.provider, policy))
 
+    def add_policy(self, stack, state, prefix, writable):
+        with defer_interrupt(self.args, self.report):
+            policy = access.add_policy(stack, state, prefix + state['run_id'], writable)
+            self.report.setdefault('policies', []).append(policy)
+            return policy
+
     def create_user(self, stack, provider, policy):
-        user = provider.create_user(stack, policy, self.report)
-        stack.callback(access.revoke, self.resources[0], provider.issuer, user['id'])
-        return user
+        with defer_interrupt(self.args, self.report):
+            user = provider.create_user(stack, policy, self.report)
+            stack.callback(access.revoke, self.resources[0], provider.issuer, user['id'])
+            return user
 
     def login(self, stack, index=0, *, provider=None, user=None):
         browser = Browser(stack, provider or self.provider, self.args, self.report)
@@ -244,8 +280,7 @@ class Lifecycle:
 
     def policy(self, stack):
         state = self.resources[0]
-        alternate = access.add_policy(stack, state, 'oidc-change-' + state['run_id'], True)
-        self.report['policies'].append(alternate)
+        alternate = self.add_policy(stack, state, 'oidc-change-', True)
         user = self.create_user(stack, self.provider, self.policies[0])
 
         def verify_policy(label, writable):
@@ -375,7 +410,7 @@ def run(args, report):
     report['cases'] = {name: {'status': 'not_run'} for name in CASES}
     report['cleanup'] = 'pending'
     try:
-        with ExitStack() as stack:
+        with resources(args, report, final=True) as stack:
             scenario = Lifecycle(args, report, stack)
             for name in selected:
                 if not required.get(name, True):
@@ -385,20 +420,23 @@ def run(args, report):
                 fixture.save(args.work_dir / 'report.json', report)
                 print('OIDC ' + name, file=sys.stderr, flush=True)
                 try:
-                    with step('OIDC ' + name), ExitStack() as local:
+                    with step('OIDC ' + name), resources(args, report) as local:
                         getattr(scenario, name)(local)
-                except SmokeFailure as exc:
+                except (KeyboardInterrupt, SmokeFailure) as exc:
+                    if isinstance(exc, KeyboardInterrupt) or 'signal' in report:
+                        result.update(status='interrupted')
+                        raise
                     result.update(status='failed', message=str(exc))
                 else:
                     result.update(status='passed')
-                result.update(finished=now(), requests=len(report['requests']) - result['first_request'])
+                finally:
+                    result.update(finished=now(), requests=len(report['requests']) - result['first_request'])
                 fixture.save(args.work_dir / 'report.json', report)
     finally:
         if all(not (args.work_dir / (user + '.json')).exists() or
                json.loads((args.work_dir / (user + '.json')).read_text())['phase'] == 'cleaned'
                for user in ('reader', 'writer')):
             report['fixtures'] = 'cleaned'
-    report['cleanup'] = 'passed'
     require(all(report['cases'][name]['status'] == 'passed' for name in selected if required.get(name, True)),
             'one or more OIDC cases failed')
 
@@ -417,22 +455,37 @@ def main():
     parser.add_argument('--switch-nodes', nargs=2)
     parser.add_argument('--secondary-provider')
     args = parser.parse_args()
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
     result = {'status': 'running', 'started': now(), 'run_id': uuid4().hex, 'requests': [], 'sdk_versions': sdk_versions()}
-    try:
-        with step('OIDC lifecycle'):
-            run(args, result)
-    except KeyboardInterrupt:
-        result.update(status='interrupted')
-    except SmokeFailure as exc:
-        result.update(status='failed', message=str(exc))
-    else:
-        result['status'] = 'passed'
-    result['finished'] = now()
-    if 'cases' in result:
-        fixture.save(args.work_dir / 'report.json', result)
-    print(json.dumps(result))
-    return int(result['status'] != 'passed')
+
+    def cancel(signum, _frame):
+        if 'signal' not in result:
+            result['signal'] = signal.Signals(signum).name
+            if not getattr(args, 'deferring', False):
+                raise KeyboardInterrupt
+
+    with ExitStack() as handlers:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            handlers.callback(signal.signal, signum, signal.signal(signum, cancel))
+        try:
+            with step('OIDC lifecycle'):
+                run(args, result)
+        except KeyboardInterrupt:
+            result.update(status='interrupted')
+        except SmokeFailure as exc:
+            result.update(status='failed', message=str(exc))
+        else:
+            result['status'] = 'passed'
+        cases = result.get('cases', {})
+        if 'signal' in result or any(case['status'] == 'interrupted' for case in cases.values()):
+            result['status'] = 'interrupted'
+            for case in cases.values():
+                if case['status'] == 'running':
+                    case.update(status='interrupted')
+        result['finished'] = now()
+        if 'cases' in result:
+            fixture.save(args.work_dir / 'report.json', result)
+        print(json.dumps(result))
+    return {'passed': 0, 'failed': 1, 'interrupted': 130}[result['status']]
 
 
 if __name__ == '__main__':

@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from protocol.cross_node import ROWS, SmokeFailure, body, expected_vectors, origins, validate_writes
+from protocol.evidence import interrupted_exit
 
 
 def timestamp():
@@ -313,14 +314,22 @@ def transition(operation, node, timeout):
         return
     if not Path(command).is_absolute():
         raise ValueError('S3CHAOS_FAULT_CONTROL must be an absolute path')
-    subprocess.run([command, f'{operation}-node-{node}'], check=True,
-                   timeout=timeout, stdout=subprocess.DEVNULL)
+    result = subprocess.run([command, f'{operation}-node-{node}'], timeout=timeout, stdout=subprocess.DEVNULL)
+    if interrupted_exit(result.returncode):
+        raise KeyboardInterrupt(f'{operation} interrupted')
+    result.check_returncode()
 
 
 def run(args, directory):
     state = directory / 'fixtures.json'
     report = {'mode': args.mode, 'endpoints': args.endpoint, 'fault_node': args.fault_node,
               'started_at': timestamp(), 'status': 'running', 'steps': []}
+
+    def fail(exc, field):
+        report['status'] = 'failed'
+        report[field] = str(exc) or type(exc).__name__
+        if isinstance(exc, KeyboardInterrupt):
+            report['interrupted'] = True
 
     def publish(phase):
         report['phase'] = phase
@@ -331,9 +340,14 @@ def run(args, directory):
         except (OSError, KeyboardInterrupt) as exc:
             # Fail closed before an outage. Once recovery starts, keep attempting
             # restoration and readback even if the controller cannot write.
-            if not recovering or phase == 'finished':
+            if not report.get('interrupted') and (not recovering or phase == 'finished'):
                 raise
+            if phase == 'finished':
+                print(f'Cannot save interrupted recovery summary: {type(exc).__name__}', file=sys.stderr)
+                return
             report['status'] = 'failed'
+            if isinstance(exc, KeyboardInterrupt):
+                report['interrupted'] = True
             report.setdefault('evidence_errors', []).append({'phase': phase, 'error': type(exc).__name__})
 
     def invoke(action, flags=()):
@@ -343,12 +357,18 @@ def run(args, directory):
         try:
             process = subprocess.run([sys.executable, '-m', 'protocol.cross_node', action, '--state', str(state), *flags],
                                      capture_output=True, text=True, timeout=args.phase_timeout)
+            step['exit_code'] = process.returncode
+            if interrupted_exit(process.returncode):
+                raise KeyboardInterrupt(f'{action} interrupted')
             result = json.loads(process.stdout.splitlines()[-1]) if process.stdout.splitlines() else {}
-            step.update(exit_code=process.returncode, result=result)
+            step['result'] = result
             nodes = [int(n) for n in flags[1::2]] if flags and flags[0] == '--node' else list(range(1, 5))
             if (process.returncode != 0 or not state.exists()
                     or not complete(result, json.loads(state.read_text()), action, nodes)):
                 raise RuntimeError(f'{action} did not report successful verification')
+        except KeyboardInterrupt:
+            report['interrupted'] = True
+            raise
         finally:
             step['finished_at'] = timestamp()
             publish(action)
@@ -388,7 +408,7 @@ def run(args, directory):
         if window.first_mismatch:
             raise RuntimeError('selected endpoint changed state during the workload')
     except (Exception, KeyboardInterrupt) as exc:
-        report.update(status='failed', error=str(exc) or type(exc).__name__)
+        fail(exc, 'error')
     finally:
         recovering = True
         if outage_requested or 'window' in report:
@@ -401,23 +421,25 @@ def run(args, directory):
                 report['recovery'] = 'ready'
                 invoke('verify' if report['status'] == 'running' else 'reconcile')
             except (Exception, KeyboardInterrupt) as exc:
-                report.update(status='failed', recovery_error=str(exc) or type(exc).__name__)
+                fail(exc, 'recovery_error')
         if state.exists() and report['status'] == 'failed' and not any(
                 s['action'] == 'reconcile' for s in report['steps']):
             try:
                 invoke('reconcile')
             except (Exception, KeyboardInterrupt) as exc:
-                report['reconciliation_error'] = str(exc) or type(exc).__name__
+                fail(exc, 'reconciliation_error')
         if state.exists():
             try:
                 invoke('cleanup', ['--node', survivors[0]])
             except (Exception, KeyboardInterrupt) as exc:
-                report.update(status='failed', cleanup_error=str(exc) or type(exc).__name__)
-        if report['status'] == 'running':
+                fail(exc, 'cleanup_error')
+        if report.get('interrupted'):
+            report['status'] = 'interrupted'
+        elif report['status'] == 'running':
             report['status'] = 'passed'
         report['finished_at'] = timestamp()
         publish('finished')
-    return 0 if report['status'] == 'passed' else 1
+    return {'passed': 0, 'failed': 1, 'interrupted': 130}[report['status']]
 
 
 def main():
