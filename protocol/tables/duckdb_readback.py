@@ -47,7 +47,7 @@ def execute(sql, phase, *, with_credentials=False):
         return batches
 
 
-def cross_engine(reload_table, identifier, endpoint, warehouse, region, scans):
+def connection_sql(endpoint, warehouse, region):
     origin = urlsplit(endpoint)
     if (origin.scheme not in ('http', 'https') or not origin.hostname or origin.path not in ('', '/')
             or origin.username is not None or origin.password is not None or origin.query or origin.fragment):
@@ -59,6 +59,16 @@ def cross_engine(reload_table, identifier, endpoint, warehouse, region, scans):
         f"ENDPOINT {literal(origin.netloc)}, URL_STYLE 'path', USE_SSL {str(origin.scheme == 'https').lower()}, "
         f"SCOPE {literal('s3://' + warehouse + '/')});\n"
     )
+    attach = (
+        f'ATTACH {literal(warehouse)} AS rustfs (TYPE iceberg, ENDPOINT {literal(endpoint + "/iceberg")}, '
+        f"AUTHORIZATION_TYPE 'sigv4', SECRET 'rustfs_s3', SIGV4_REGION {literal(region)}, SIGV4_SERVICE 's3', "
+        "ACCESS_DELEGATION_MODE 'none', DISABLE_MULTI_TABLE_COMMIT true, SUPPORT_NESTED_NAMESPACES false);\n"
+    )
+    return secret, attach
+
+
+def cross_engine(reload_table, identifier, endpoint, warehouse, region, scans):
+    secret, attach = connection_sql(endpoint, warehouse, region)
     table = reload_table()
     metadata_file = literal(table.metadata_location)
     evidence = {'duckdb_version': VERSION, 'reads': []}
@@ -73,11 +83,6 @@ def cross_engine(reload_table, identifier, endpoint, warehouse, region, scans):
                                       'mode': 'current' if snapshot_id is None else 'historical', 'rows': len(rows)})
 
         qualified = 'rustfs.' + '.'.join('"' + part.replace('"', '""') + '"' for part in identifier)
-        attach = (
-            f'ATTACH {literal(warehouse)} AS rustfs (TYPE iceberg, ENDPOINT {literal(endpoint + "/iceberg")}, '
-            f"AUTHORIZATION_TYPE 'sigv4', SECRET 'rustfs_s3', SIGV4_REGION {literal(region)}, SIGV4_SERVICE 's3', "
-            "ACCESS_DELEGATION_MODE 'none', DISABLE_MULTI_TABLE_COMMIT true, SUPPORT_NESTED_NAMESPACES false);\n"
-        )
         current_rows = scans[-1][1]
         select = f'SELECT * FROM {qualified} ORDER BY id;\n'
         extra = {'id': 8, 'value': 'duckdb-append', 'origin': 'duckdb'}

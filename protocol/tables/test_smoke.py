@@ -20,6 +20,7 @@ class TablesSmokeTest(unittest.TestCase):
 
     def table(self):
         table = Mock()
+        table.metadata.table_uuid = 'f19ed575-52aa-4428-841a-1202b1371cc0'
         table.io.properties = {'s3.endpoint': self.endpoint}
         table.location.return_value = 's3://sdk-warehouse/example'
         table.metadata_location = 's3://sdk-warehouse/example/metadata/table.json'
@@ -117,6 +118,8 @@ class TablesSmokeTest(unittest.TestCase):
             table.schema.return_value = schemas[index]
         self.added.current_snapshot.return_value = SimpleNamespace(snapshot_id=15, parent_snapshot_id=14, schema_id=1)
         self.evolved.current_snapshot.return_value = SimpleNamespace(snapshot_id=16, parent_snapshot_id=15, schema_id=2)
+        self.evolved.snapshots.return_value = [
+            SimpleNamespace(snapshot_id=i, parent_snapshot_id=i - 1 if i > 11 else None) for i in range(11, 17)]
         self.evolved.schemas.return_value = schemas
         self.evolved.refs.return_value = {'before_schema_change': SimpleNamespace(snapshot_id=14, snapshot_ref_type='tag')}
         original_rows = self.base_rows + self.writer_rows
@@ -128,7 +131,7 @@ class TablesSmokeTest(unittest.TestCase):
             ],
         }
         self.evolved.scan.side_effect = lambda snapshot_id: self.scan(self.evolved_rows[snapshot_id])
-        return [self.final, self.added, self.renamed, self.evolved]
+        return [self.final, self.added, self.renamed, self.evolved, self.evolved]
 
     def test_two_commits_include_exact_current_and_historical_rows(self):
         result = run(self.catalog, self.arrow, self.endpoint, self.warehouse)
@@ -196,6 +199,16 @@ class TablesSmokeTest(unittest.TestCase):
     def test_duplicate_after_retry_with_same_row_count_fails(self):
         self.final_rows[None] = self.base_rows + [self.writer_rows[0]] * 2
         with self.assertRaisesRegex(SmokeFailure, 'row values differ for snapshot current'):
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+
+    def test_duplicate_id_masks_wrong_parent(self):
+        self.evolved.snapshots.return_value.insert(0, SimpleNamespace(snapshot_id=12, parent_snapshot_id=42))
+        with self.assertRaisesRegex(SmokeFailure, 'duplicate Iceberg'):
+            run(self.catalog, self.arrow, self.endpoint, self.warehouse)
+
+    def test_unexpected_table_replacement(self):
+        self.evolved.metadata.table_uuid = '6bd62748-f1af-4a6e-8861-08b79642ae87'
+        with self.assertRaisesRegex(SmokeFailure, 'UUID changed'):
             run(self.catalog, self.arrow, self.endpoint, self.warehouse)
 
     def test_renamed_column_must_retain_its_field_id(self):

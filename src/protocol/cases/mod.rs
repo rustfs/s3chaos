@@ -253,6 +253,7 @@ where
 }
 
 pub(crate) struct CaseContext {
+    pub last_backend: Option<String>,
     case_id: String,
     pub assertions: Vec<crate::protocol::reporting::ProtocolAssertion>,
     pub actors: Vec<ActorCredential>,
@@ -267,6 +268,7 @@ impl CaseContext {
         Self {
             case_id: case_id.to_string(),
             assertions: Vec::new(),
+            last_backend: None,
             actors: Vec::new(),
             forbidden_secrets: Vec::new(),
             current_phase: "setup".to_string(),

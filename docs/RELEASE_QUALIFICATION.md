@@ -1,5 +1,93 @@
 # Qualifying a RustFS release
 
+## Candidate dispatch and runtime evidence
+
+The [operation inventory](coverage.csv) records the reviewed RustFS routes and
+links to their implementations, API references, case names, assertions and
+side effects. A dash indicates no documented check for that dimension. The
+inventory describes test design. A release decision needs the matching
+run manifest, individual case reports and cleanup evidence. The SDK test
+gate checks the matrix structure and the active S3 Vectors inventory.
+
+The [qualification guide](QUALIFICATION.md) gives the CLI, Console, worker
+dependencies and commands for individual and combined runs. It links to
+the protocol, upgrade, mixed-load and host fault instructions.
+
+For a release, configure the dedicated `rustfs-protocol-test` environment:
+
+* Use a trusted runner label in `S3CHAOS_RELEASE_RUNNER` with the dependencies
+  listed by `python -m protocol.qualification doctor --profile release`.
+  Provide the SDK clients, the configured engines, direct access to the
+  four members and a public test endpoint that supports TLS and bucket DNS.
+* Set secrets `S3CHAOS_NODE_1` through `S3CHAOS_NODE_4` to direct origins in
+  controller order. Keep the public endpoint and its deployment fingerprint
+  pinned to this same deployment. Set variables `S3CHAOS_TABLE_WAREHOUSE`,
+  `S3CHAOS_VECTOR_BUCKET`, `S3CHAOS_TRINO_URL`, `S3CHAOS_KMS_KEY_ID` and the
+  OIDC settings in [OIDC.md](OIDC.md). Configure the separate secondary
+  provider and label the backends `n1` through `n4` for the login switch.
+* Set `S3CHAOS_INVENTORY` and `S3CHAOS_FAULT_CONTROL` to absolute executable
+  paths installed on that runner. The inventory command takes no arguments
+  and writes one JSON document. Collect the actual running executable
+  digest and its build metadata on each machine. On Linux, hash
+  `/proc/<MainPID>/exe` and confirm the process identity is unchanged after
+  hashing. For an image, include the immutable resolved image digest.
+  The scheduler and inventory commands receive access to the test environment.
+  Keep both outside the checked-out repository and restrict runner access.
+* The control executable accepts `stop-node-N`, `start-node-N`,
+  `restart-node-N`, `stop-keycloak` and `start-keycloak`. It must verify
+  ownership and exact machine identities before acting. For every disruptive
+  run, arrange recovery independent of the runner in case it terminates.
+  Storage and network experiments use a separate [member controller](MEMBER_RECOVERY.md).
+
+An inventory has the following shape, with one node record for each of
+the four origins. Use the full lowercase hexadecimal values.
+
+```json
+{
+  "deployment_id": "<deployment ID>",
+  "nodes": [
+    {
+      "endpoint": "https://node1.example.test:9000",
+      "machine_id": "<unique machine ID>",
+      "version": "<running version>",
+      "commit": "<40 hex digits>",
+      "binary_sha256": "<64 hex digits>",
+      "image_digest": null
+    }
+  ]
+}
+```
+
+Use `workflow_dispatch` or configure the upstream publisher to send
+`repository_dispatch` with event type `rustfs-release-candidate`. Send
+`rustfs_version` and `rustfs_commit` or `rustfs_binary_sha256`, or provide
+`rustfs_image_digest`. Every supplied value must match every node. The
+workflow serializes runs against the shared test environment. The publisher
+must check completion for each candidate and treat missing or cancelled
+runs as unqualified. The start and end artifacts bind the target, build,
+members and disks to one run. The final job also requires native, SDK,
+OIDC and distributed job success.
+
+### Two-member quorum loss on dedicated hosts
+
+```bash
+python -m protocol.qualification plan --case deployment-quorum
+python -m protocol.qualification run --case deployment-quorum
+```
+
+Allow about fifteen minutes. Use four equal members of a single erasure set.
+This explicit case temporarily stops members four and three. It stages
+independent tables and indexes, prepares an Iceberg append, records each
+of ten requests with no SDK retry, checks the outage at both endpoints and
+requests restoration even on a failed stop. Each member must expose its
+original drives, metadata, rows, vector contents and configuration after
+recovery. An unchanged ENHANCED descriptor can be returned successfully.
+Unknown outcomes and incomplete observations block success. Keep
+`summary.json` for review. Cleanup checks table UUIDs and ownership
+properties, index ARNs and owner tags and verifies absence. Run
+`python -m protocol.qualification inspect RUN_DIRECTORY` to recheck the
+saved results.
+
 ## Select the release scope
 
 Record the supported APIs, configurations, client versions, upgrade paths and service objectives for the candidate. Map each promised behavior to a case, a target and an observable pass condition. Use `s3chaos list cases --kind protocol`, `s3chaos list cases --kind fault` and `make fault-qualify-list` to find executors. Record a missing executor or an unmet prerequisite as an open qualification item.

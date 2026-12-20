@@ -111,6 +111,8 @@ class CrossNodeTests(unittest.TestCase):
         table = Mock()
         snapshots = [SimpleNamespace(snapshot_id=91, parent_snapshot_id=None),
                      SimpleNamespace(snapshot_id=102, parent_snapshot_id=91)]
+        self.state["table_uuid"] = "example"
+        table.metadata.table_uuid = "example"
         table.current_snapshot.return_value = snapshots[1]
         table.snapshots.return_value = snapshots
         table.scan.side_effect = lambda snapshot_id: Mock(to_arrow=lambda: Mock(to_pylist=lambda: cross.ROWS[:1]
@@ -119,6 +121,10 @@ class CrossNodeTests(unittest.TestCase):
         table.scan.side_effect = lambda snapshot_id: Mock(to_arrow=lambda: Mock(to_pylist=lambda: cross.ROWS))
         with self.assertRaisesRegex(SmokeFailure, "row values"):
             cross.verify_iceberg(table, self.state)
+        table.snapshots.return_value = [snapshots[0], SimpleNamespace(snapshot_id=102, parent_snapshot_id=42), snapshots[1]]
+        with self.assertRaisesRegex(SmokeFailure, "duplicate"):
+            cross.verify_iceberg(table, self.state)
+        table.snapshots.return_value = snapshots
         snapshots[1].parent_snapshot_id = None
         with self.assertRaisesRegex(SmokeFailure, "ancestry"):
             cross.verify_iceberg(table, self.state)
@@ -246,6 +252,50 @@ class CrossNodeTests(unittest.TestCase):
         self.assertEqual([c.args[:2] for c in client.call_args_list],
                          [(s, ENDPOINTS[n]) for n in (0, 2) for s in ("s3", "s3vectors")])
         self.assertEqual([c.args[0] for c in catalog.call_args_list], [ENDPOINTS[0], ENDPOINTS[2]])
+
+    def test_failed_append_preserves_other_receipts_and_reconciles_all_services(self):
+        self.state["phase"] = "prepared"
+        self.state["writes"].pop()
+        cross.save(self.path, self.state)
+        s3 = Mock()
+        s3.put_object.return_value = {"VersionId": "received"}
+        vectors = client_with_vectors()
+        vectors.create_index(**cross.vector_target(self.state), dataType="float32", dimension=2, distanceMetric="cosine", tags={})
+        table = Mock()
+        table.current_snapshot.return_value.snapshot_id = 91
+        table.append.side_effect = TimeoutError()
+        with patch.dict("sys.modules", {"pyarrow": Mock()}), patch.object(cross, "table_for", return_value=table), \
+             patch.object(cross, "catalog_for"), patch.object(cross, "client", side_effect=[s3, vectors]):
+            with self.assertRaisesRegex(SmokeFailure, "TimeoutError"):
+                cross.run("advance", self.path, nodes=[2])
+        state = json.loads(self.path.read_text())
+        self.assertEqual([op["outcome"] for op in state["operations"]], ["acknowledged", "unknown", "acknowledged"])
+        self.assertEqual(state["writes"][-1]["version_id"], "received")
+        self.assertEqual(state["writes"][-1]["vector_keys_written"], ["left"])
+        with patch.object(cross, "inspect_service", side_effect=[[], SmokeFailure("stale"), [], [], [], []]) as inspect:
+            report = cross.run("reconcile", self.path, nodes=[1, 2])
+        self.assertEqual(inspect.call_count, 6)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["nodes"][0]["errors"]["iceberg"], "stale")
+        self.assertIn("vectors", report["nodes"][0])
+
+    def test_unknown_put_requires_exact_data_and_distinct_version(self):
+        self.state["writes"][1].pop("version_id")
+        self.state["operations"] = [{"service": "s3", "stage": 1, "outcome": "unknown"}]
+        client = Mock()
+        client.list_object_versions.return_value = {"Versions": [
+            {"VersionId": "two", "Key": cross.KEY, "IsLatest": True},
+            {"VersionId": "one", "Key": cross.KEY, "IsLatest": False}]}
+        def read(Bucket, Key, VersionId="two"):
+            return {"Body": io.BytesIO(cross.body(self.state, int(VersionId == "two"))), "VersionId": VersionId}
+        client.get_object.side_effect = read
+        with patch.object(cross, "client", return_value=client):
+            result = cross.inspect_service(self.state, 1, "s3", partial=True)
+            self.assertTrue(result["unknown_observed"])
+            self.assertEqual(result["verified_writes"], 2)
+            self.state["operations"][0]["outcome"] = "rejected"
+            with self.assertRaisesRegex(SmokeFailure, "version listing"):
+                cross.inspect_service(self.state, 1, "s3", partial=True)
 
     def test_untagged_bucket_is_preserved_after_an_interrupted_create(self):
         self.state["resources"] = {"s3": "creating"}

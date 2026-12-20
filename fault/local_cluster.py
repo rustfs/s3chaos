@@ -15,7 +15,8 @@ from uuid import uuid4
 
 from botocore.exceptions import ClientError
 
-from fault.recovery_data import BUCKET, check_fixtures, client, expect_error, require, write_fixtures
+from fault import service_quorum
+from fault.recovery_data import BUCKET, WAREHOUSE, VECTOR_INDEX, REGION, make_catalog, check_fixtures, client, expect_error, require, write_fixtures
 from protocol.tables.smoke import http_observation
 
 
@@ -124,6 +125,44 @@ def trial(binary, root, record, checkpoint):
     run_id = uuid4().hex
     key = f"quorum/{run_id}/accepted"
     body = f"accepted with three nodes: {run_id}".encode()
+    rejected_keys = []
+    failures = []
+    probes = record["services"] = {}
+    recovery_attempted = False
+
+    def recover():
+        nonlocal recovery_attempted
+        recovery_attempted = True
+        for node in nodes:
+            if node.process is not None and node.process.poll() is not None:
+                try:
+                    start_node(node, binary, volumes)
+                    record["nodes"][node.index]["restarted_pid"] = node.process.pid
+                except Exception as exc:
+                    failures.append(f"restart {node.index}: {type(exc).__name__}")
+        try:
+            wait_ready(nodes)
+            require(erasure_set(nodes) == record["erasure_set"], "erasure set identity changed after restart")
+            phase("restored-write", [0, 1, 2, 3])
+        except Exception as exc:
+            failures.append(f"restoring cluster: {type(exc).__name__}")
+        for node in nodes:
+            checks = [("fixtures", lambda: check_fixtures(node.endpoint, record["acknowledged"], release_hold=False))]
+            if probes.get("namespace"):
+                checks.append(("services", lambda: service_quorum.inspect(node.endpoint, probes, checkpoint)))
+            if "quorum_write" in record:
+                checks.append(("versions", lambda: verify_quorum_writes(
+                    node.endpoint, key, body, record["quorum_write"]["version"], rejected_keys)))
+            for label, check in checks:
+                try:
+                    check()
+                    record["verified"].append({"node": node.index, "phase": "restored-read", "checks": [label]})
+                except Exception as exc:
+                    failures.append(f"{label} on {node.index}: {type(exc).__name__}")
+                checkpoint()
+        record["failures"] = failures
+        checkpoint()
+
     try:
         for node in nodes:
             start_node(node, binary, volumes)
@@ -132,7 +171,10 @@ def trial(binary, root, record, checkpoint):
         wait_ready(nodes)
         record["erasure_set"] = erasure_set(nodes)
         phase("healthy-write", [0, 1, 2, 3])
-        write_fixtures(nodes[0].endpoint, record["acknowledged"], False)
+        write_fixtures(nodes[0].endpoint, record["acknowledged"], False, checkpoint)
+        service_quorum.stage(nodes[0].endpoint, WAREHOUSE, VECTOR_INDEX["vectorBucketName"], probes, checkpoint)
+        catalog = reservations.enter_context(closing(make_catalog(nodes[0].endpoint, WAREHOUSE, REGION)))
+        vectors = reservations.enter_context(closing(client("s3vectors", nodes[0].endpoint, read_timeout=35)))
         checkpoint()
 
         stop(nodes[3])
@@ -148,31 +190,34 @@ def trial(binary, root, record, checkpoint):
 
         stop(nodes[2])
         phase("two-node-write", [0, 1])
-        rejected_keys = []
         for node in nodes[:2]:
             rejected = f"quorum/{run_id}/rejected-{node.index}"
             attempt = {"node": node.index, "key": rejected}
             record["two_node_writes"].append(attempt)
             checkpoint()
-            with closing(client("s3", node.endpoint, read_timeout=35)) as s3:
-                try:
-                    reply = s3.put_object(Bucket=BUCKET, Key=rejected, Body=b"must not be stored", IfNoneMatch="*")
-                except ClientError as exc:
-                    reply = exc.response
-                attempt["http"] = http_observation(reply)
-                checkpoint()
-                status = reply["ResponseMetadata"]["HTTPStatusCode"]
-                code = reply.get("Error", {}).get("Code")
-                require(status == 503 and code == "ServiceUnavailable",
-                        f"two-node write did not receive a quorum rejection: {http_observation(reply)}")
+            try:
+                with closing(client("s3", node.endpoint, read_timeout=35)) as s3:
+                    try:
+                        reply = s3.put_object(Bucket=BUCKET, Key=rejected, Body=b"must not be stored", IfNoneMatch="*")
+                    except ClientError as exc:
+                        reply = exc.response
+                    attempt["http"] = http_observation(reply)
+                    checkpoint()
+                    status = reply["ResponseMetadata"]["HTTPStatusCode"]
+                    code = reply.get("Error", {}).get("Code")
+                    require(status == 503 and code == "ServiceUnavailable",
+                            f"two-node write did not receive a quorum rejection: {http_observation(reply)}")
+            except Exception as exc:
+                attempt["error"] = type(exc).__name__
+                failures.append(f"S3 PUT on {node.index}: {type(exc).__name__}")
             rejected_keys.append(rejected)
 
-        for node in nodes[2:]:
-            start_node(node, binary, volumes)
-            record["nodes"][node.index]["restarted_pid"] = node.process.pid
-        wait_ready(nodes)
-        require(erasure_set(nodes) == record["erasure_set"], "erasure set identity changed after restart")
-        phase("restored-write", [0, 1, 2, 3])
+        try:
+            service_quorum.writers(catalog, vectors, probes, nodes[0].endpoint, checkpoint)
+            phase("two-node-finish", [0, 1])
+        except Exception as exc:
+            failures.append(f"service probes: {type(exc).__name__}")
+        recover()
         restored_key = f"quorum/{run_id}/restored"
         restored_body = f"accepted after both restarts: {run_id}".encode()
         restored = record["restored_write"] = put_quorum_object(nodes[3], restored_key, restored_body)
@@ -180,16 +225,22 @@ def trial(binary, root, record, checkpoint):
         read_http = verify_quorum_writes(nodes[0].endpoint, restored_key, restored_body, restored["version"], [])
         record["verified"].append({"node": 0, "phase": "restored-write", "key": restored_key,
                                    "version": restored["version"], "http": read_http, "checks": ["exact bytes and version"]})
-        phase("restored-read", [0, 1, 2, 3])
-        for node in (nodes[3], nodes[0]):
-            verify_quorum_writes(node.endpoint, key, body, version, rejected_keys)
-            check_fixtures(node.endpoint, record["acknowledged"], release_hold=False)
-            record["verified"].append({"node": node.index, "phase": "restored-read",
-                                       "checks": ["accepted write", "rejected writes absent", "S3", "Tables", "Vectors"]})
-            checkpoint()
+        record["failures"] = failures
+        service_quorum.validate(probes, [node.endpoint for node in nodes])
+        require(not failures, " / ".join(failures))
         phase("complete", [0, 1, 2, 3])
         record["status"] = "passed"
+    except (Exception, KeyboardInterrupt) as exc:
+        if record["acknowledged"].get("object_versions") and not recovery_attempted:
+            record["failed_phase"] = record["phase"]
+            record["initial_failure"] = type(exc).__name__
+            try:
+                recover()
+            except Exception as secondary:
+                record["recovery_failure"] = type(secondary).__name__
+        raise
     finally:
+        reservations.close()
         for node in nodes:
             if node.process is not None and node.process.poll() is None:
                 node.process.kill()

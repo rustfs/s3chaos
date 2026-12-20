@@ -9,13 +9,15 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
+from datetime import datetime, timezone
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from protocol.tables.smoke import SmokeFailure, check_table_target, make_catalog, step as sdk_step, verify_rows
+from protocol.tables.smoke import SmokeFailure, check_table_target, make_catalog, step as sdk_step, verify_rows, verify_snapshots
 from protocol.vectors.smoke import (
-    VectorMismatch, check_arn, check_query, check_status, check_vectors, vector,
+    VectorMismatch, check_arn, check_contents, check_query, check_status, check_vectors, vector,
 )
 
 OWNER = "s3chaos-owner"
@@ -37,8 +39,8 @@ def require(condition, reason):
         raise SmokeFailure(reason)
 
 
-def origins(endpoints):
-    require(len(endpoints) == 4, "four direct node endpoints are required")
+def origins(endpoints, count=4):
+    require(len(endpoints) == count and count > 0, f"{count} direct node endpoints are required")
     result = []
     for endpoint in endpoints:
         address = urlsplit(endpoint)
@@ -50,7 +52,7 @@ def origins(endpoints):
         host = f"[{host}]" if ":" in host else host
         require(port > 0, "invalid endpoint port")
         result.append(f"{address.scheme}://{host}:{port}")
-    require(len(set(result)) == 4, "four distinct node endpoints are required")
+    require(len(set(result)) == count, f"{count} distinct node endpoints are required")
     return result
 
 
@@ -156,6 +158,43 @@ def create(path, state, endpoint):
         resource_status(path, state, "vectors", "created")
 
 
+@contextmanager
+def mutation(path, state, stage, service, payload):
+    """Persist intent before sending and commit the receipt and outcome together."""
+    receipt = state["writes"][stage]
+    encoded = payload if isinstance(payload, bytes) else json.dumps(payload, sort_keys=True).encode()
+    record = {"id": uuid4().hex, "stage": stage, "service": service, "node": receipt["writer_node"],
+              "expected_sha256": hashlib.sha256(encoded).hexdigest(), "outcome": "unknown",
+              "started": datetime.now(timezone.utc).isoformat()}
+    state.setdefault("operations", []).append(record)
+    save(path, state)
+    start = time.monotonic_ns()
+    try:
+        yield record
+        record["outcome"] = "acknowledged"
+    except BaseException as exc:
+        record["error"] = type(exc).__name__
+        response = getattr(exc, "response", None)
+        if response is None:
+            response = getattr(exc.__cause__, "response", None)
+        if isinstance(response, dict):
+            observe(record, response)
+        elif response is not None:
+            record.update(status=response.status_code, request_id=response.headers.get("x-amz-request-id"))
+        if record.get("status") in (400, 403, 404, 409, 412, 422):
+            record["outcome"] = "rejected"
+        raise
+    finally:
+        record.update(elapsed_ns=time.monotonic_ns() - start, finished=datetime.now(timezone.utc).isoformat())
+        save(path, state)
+
+
+def observe(record, response):
+    metadata = response.get("ResponseMetadata", {})
+    record.update(status=metadata.get("HTTPStatusCode"), request_id=metadata.get("RequestId"),
+                  retries=metadata.get("RetryAttempts"), etag=response.get("ETag"))
+
+
 def write(path, state, node, stage):
     import pyarrow as arrow
 
@@ -163,29 +202,47 @@ def write(path, state, node, stage):
     receipt = {"writer_node": node}
     state["writes"].append(receipt)
     save(path, state)
-    with step(f"write S3 version on node {node}"), closing(client("s3", endpoint, state)) as s3:
-        response = s3.put_object(Bucket=state["bucket"], Key=KEY, Body=body(state, stage))
-        version = response.get("VersionId")
-        require(isinstance(version, str) and version not in ("", "null") and
-                all(v["version_id"] != version for v in state["writes"][:-1]), "missing distinct S3 VersionId")
-        receipt["version_id"] = version
-        save(path, state)
-    with step(f"append Iceberg row on node {node}"), closing(catalog_for(endpoint, state)) as catalog:
-        table = table_for(catalog, endpoint, state)
-        previous = state["writes"][stage - 1]["snapshot_id"] if stage else None
-        snapshot = table.current_snapshot()
-        require((snapshot.snapshot_id if snapshot else None) == previous, "writer observed a different base snapshot")
-        table.append(arrow.Table.from_pylist(ROWS[stage:stage + 1], schema=table.schema().as_arrow()))
-        current = table.current_snapshot()
-        require(current and current.snapshot_id != previous and current.parent_snapshot_id == previous,
-                "append produced an incorrect snapshot or parent")
-        receipt["snapshot_id"] = current.snapshot_id
-        save(path, state)
-    with step(f"write vectors on node {node}"), closing(client("s3vectors", endpoint, state)) as vectors:
+
+    def put_object():
+        data = body(state, stage)
+        with closing(client("s3", endpoint, state)) as s3, mutation(path, state, stage, "s3", data) as op:
+            response = s3.put_object(Bucket=state["bucket"], Key=KEY, Body=data)
+            observe(op, response)
+            version = response.get("VersionId")
+            require(isinstance(version, str) and version not in ("", "null") and
+                    all(v["version_id"] != version for v in state["writes"][:-1]), "missing distinct S3 VersionId")
+            receipt["version_id"] = version
+
+    def append():
+        with closing(catalog_for(endpoint, state)) as catalog:
+            table = table_for(catalog, endpoint, state)
+            previous = state["writes"][stage - 1]["snapshot_id"] if stage else None
+            snapshot = table.current_snapshot()
+            require((snapshot.snapshot_id if snapshot else None) == previous, "writer observed a different base snapshot")
+            batch = arrow.Table.from_pylist(ROWS[stage:stage + 1], schema=table.schema().as_arrow())
+            with mutation(path, state, stage, "iceberg", ROWS[stage]):
+                table.append(batch)
+                current = table.current_snapshot()
+                require(current and current.snapshot_id != previous and current.parent_snapshot_id == previous,
+                        "append produced an incorrect snapshot or parent")
+                receipt["snapshot_id"] = current.snapshot_id
+
+    def put_vectors():
         rows = expected_vectors(stage) if stage == 0 else expected_vectors(stage)[:1]
-        check_status(vectors.put_vectors(**vector_target(state), vectors=rows))
-        receipt["vector_keys_written"] = [row["key"] for row in rows]
-        save(path, state)
+        with closing(client("s3vectors", endpoint, state)) as vectors, mutation(path, state, stage, "vectors", rows) as op:
+            response = vectors.put_vectors(**vector_target(state), vectors=rows)
+            observe(op, response)
+            check_status(response)
+            receipt["vector_keys_written"] = [row["key"] for row in rows]
+
+    errors = []
+    for name, request in (("write S3 version", put_object), ("append Iceberg row", append), ("write vectors", put_vectors)):
+        try:
+            with step(f"{name} on node {node}"):
+                request()
+        except SmokeFailure as exc:
+            errors.append(str(exc))
+    require(not errors, " / ".join(errors))
 
 
 def validate_writes(state):
@@ -228,10 +285,7 @@ def verify_s3(s3, state):
 
 def verify_iceberg(table, state):
     snapshots = [r["snapshot_id"] for r in state["writes"]]
-    require(table.current_snapshot() and table.current_snapshot().snapshot_id == snapshots[-1],
-            "Iceberg returned an incorrect current snapshot")
-    require({s.snapshot_id: s.parent_snapshot_id for s in table.snapshots()}
-            == dict(zip(snapshots, [None, *snapshots[:-1]], strict=True)), "Iceberg snapshot ancestry changed")
+    verify_snapshots(table, state["table_uuid"], dict(zip(snapshots, [None, *snapshots[:-1]], strict=True)), snapshots[-1])
     for i, snapshot in enumerate(snapshots):
         verify_rows(table, ROWS[:i + 1], snapshot)
     verify_rows(table, ROWS[:len(snapshots)])
@@ -244,6 +298,7 @@ def verify_vectors(vectors, state):
     require(check_status(vectors.get_index(**target))["index"]["indexArn"] == state["index_arn"],
             "unexpected vector index identity")
     expected = {row["key"]: row for row in expected_vectors(stage)}
+    check_contents(vectors, target, expected)
     keys = list(expected)
     for fields in (("data",), ("metadata",), ("data", "metadata")):
         response = check_status(vectors.get_vectors(**target, keys=keys,
@@ -255,15 +310,66 @@ def verify_vectors(vectors, state):
     return {"index_arn": state["index_arn"], "keys": keys, "ranking": check_query(result, "cosine", ranked)}
 
 
-def verify(state, node):
+def inspect_service(state, node, service, *, partial=False):
     endpoint = state["endpoints"][node - 1]
-    result = {"node": node, "endpoint": endpoint}
-    with step(f"read S3 on node {node}"), closing(client("s3", endpoint, state)) as s3:
-        result["s3"] = verify_s3(s3, state)
-    with step(f"scan Iceberg on node {node}"), closing(catalog_for(endpoint, state)) as catalog:
-        result["iceberg"] = verify_iceberg(table_for(catalog, endpoint, state), state)
-    with step(f"query vectors on node {node}"), closing(client("s3vectors", endpoint, state)) as vectors:
-        result["vectors"] = verify_vectors(vectors, state)
+    field = {"s3": "version_id", "iceberg": "snapshot_id", "vectors": "vector_keys_written"}[service]
+    receipts = [entry for entry in state["writes"] if field in entry]
+    pending = next((op for op in state.get("operations", []) if op["service"] == service
+                    and op["stage"] == len(receipts) and op["outcome"] == "unknown"), None)
+    # Only an unacknowledged final mutation may extend this service's exact history.
+    recovered = {**state, "writes": receipts}
+    observation = None
+    if service == "s3":
+        with closing(client("s3", endpoint, state)) as s3:
+            if pending or not receipts:
+                listed = s3.list_object_versions(Bucket=state["bucket"], Prefix=KEY)
+                require(not listed.get("IsTruncated") and not listed.get("DeleteMarkers"), "incomplete S3 history")
+                entries = listed.get("Versions", [])
+                if pending and len(entries) > len(receipts):
+                    version = entries[0]["VersionId"]
+                    require(version and version != "null" and all(r[field] != version for r in receipts), "invalid recovered version")
+                    receipts.append({field: version})
+                require(len(entries) == len(receipts), "unexpected S3 version count")
+            observation = verify_s3(s3, recovered) if receipts else []
+    elif service == "iceberg":
+        with closing(catalog_for(endpoint, state)) as catalog:
+            table = table_for(catalog, endpoint, state)
+            if pending and table.current_snapshot() and len(table.snapshots()) > len(receipts):
+                receipts.append({field: table.current_snapshot().snapshot_id})
+            if receipts:
+                observation = verify_iceberg(table, recovered)
+            else:
+                require(not table.current_snapshot() and not table.snapshots(), "unexpected Iceberg snapshot")
+                observation = {"snapshot_ids": []}
+    else:
+        with closing(client("s3vectors", endpoint, state)) as vectors:
+            if pending or not receipts:
+                items = check_status(vectors.get_vectors(**vector_target(state), keys=["left"], returnData=True))["vectors"]
+                if pending and len(items) == 1 and items[0].get("data") == expected_vectors(len(receipts))[0]["data"]:
+                    receipts.append({field: ["left"]})
+            if receipts:
+                observation = verify_vectors(vectors, recovered)
+            else:
+                page = check_status(vectors.list_vectors(**vector_target(state), maxResults=10))
+                require(not items and page["vectors"] == [] and not page.get("nextToken"), "unexpected vector data")
+                observation = []
+    if not partial:
+        return observation
+    return {"verified_writes": len(receipts), "readback": observation,
+            "unknown_observed": len(receipts) > pending["stage"] if pending else None}
+
+
+def verify(state, node, *, partial=False):
+    result = {"node": node, "endpoint": state["endpoints"][node - 1]}
+    errors = {}
+    for service in ("s3", "iceberg", "vectors"):
+        try:
+            with step(f"read {service} on node {node}"):
+                result[service] = inspect_service(state, node, service, partial=partial)
+        except SmokeFailure as exc:
+            errors[service] = str(exc)
+    if errors:
+        result.update(status="failed", errors=errors)
     return result
 
 
@@ -401,16 +507,24 @@ def run(action, path, endpoints=(), nodes=()):
                 save(path, state)
                 write(path, state, nodes[0], 1)
                 state["phase"] = "advanced"
-            elif action == "verify":
-                require(state["phase"] in ("prepared", "advanced"), "verify requires a complete acknowledged write")
-                validate_writes(state)
+            elif action in ("verify", "reconcile"):
+                partial = action == "reconcile"
+                if partial:
+                    require(state["phase"] in ("preparing", "prepared", "advancing", "advanced") and state["writes"],
+                            "no writes available for recovery")
+                else:
+                    require(state["phase"] in ("prepared", "advanced"), "verify requires a complete acknowledged write")
+                    validate_writes(state)
                 reports = []
                 for n in (nodes or range(1, 5)):
                     try:
-                        reports.append({**verify(state, n), "status": "passed"})
+                        observation = verify(state, n, partial=True) if partial else verify(state, n)
+                        reports.append({"status": "passed", **observation})
                     except SmokeFailure as exc:
                         reports.append({"node": n, "endpoint": state["endpoints"][n - 1], "status": "failed", "message": str(exc)})
-                return {"action": action, "status": "passed" if all(r["status"] == "passed" for r in reports) else "failed",
+                consistent = all(all(r.get(k) == reports[0].get(k) for k in ("s3", "iceberg", "vectors")) for r in reports)
+                valid = consistent and all(r["status"] == "passed" for r in reports)
+                return {"action": action, "status": "passed" if valid else "failed", "consistent": consistent,
                         "run_id": state["run_id"], "phase": state["phase"], "nodes": reports}
             elif action == "cleanup":
                 require(len(nodes) <= 1, "cleanup uses one node")
@@ -435,7 +549,7 @@ def run(action, path, endpoints=(), nodes=()):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "advance", "verify", "cleanup"))
+    parser.add_argument("action", choices=("prepare", "advance", "verify", "reconcile", "cleanup"))
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--endpoint", action="append", default=[], help="direct node origin, in order, for prepare")
     parser.add_argument("--node", action="append", type=int, default=[], help="node number, from 1 to 4")

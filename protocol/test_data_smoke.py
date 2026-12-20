@@ -43,7 +43,31 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(report["checks"]["wrong-case"]["status"], "invalid-evidence")
         self.assertEqual(report["checks"]["contradiction"]["status"], "invalid-evidence")
         self.assertEqual(report["checks"]["empty"]["status"], "invalid-evidence")
-        self.assertEqual(report["checks"]["passed"]["evidence"]["rows"], 3)
+        self.assertEqual(report["checks"]["passed"]["status"], "invalid-evidence")
+
+    def test_missing_evidence_or_failed_cleanup_never_passes(self):
+        for case in data_smoke.CHECKS:
+            result = {"case": case, "status": "passed"}
+            worker = self.script("report.py", f"print({json.dumps(result)!r})")
+            self.assertEqual(data_smoke.run_check(self.root, case, worker, 5)["status"], "invalid-evidence")
+        from protocol.vectors.test_smoke import client_with_vectors
+        from protocol.vectors.smoke import run
+        vectors = run(client_with_vectors(), "dedicated")
+        self.assertFalse(data_smoke.valid_evidence(vectors["case"], vectors))
+        vectors["requests"] = [dict(request_id=str(n), outcome="acknowledged", method="POST", path="/" + op,
+                                    start_ns=1, end_ns=2, operation=op, http_status=200) for n, op in enumerate(
+            ("CreateIndex", "PutVectors", "GetVectors", "ListVectors", "QueryVectors", "DeleteVectors",
+             "DeleteIndex", "CreateVectorBucket", "DeleteVectorBucket", "ListTagsForResource"))]
+        vectors["requests"][-1].update(method="GET", path="/tags/arn%3Aaws%3As3vectors")
+        self.assertTrue(data_smoke.valid_evidence(vectors["case"], vectors))
+        self.assertFalse(data_smoke.valid_evidence(vectors["case"], vectors, vector_bucket="another"))
+        euclidean = vectors["indexes"]["euclidean"]
+        vectors["indexes"]["euclidean"] = vectors["indexes"]["cosine"]
+        self.assertFalse(data_smoke.valid_evidence(vectors["case"], vectors))
+        vectors["indexes"]["euclidean"] = euclidean
+        vectors["indexes"]["cosine"]["cleanup"] = "failed"
+        self.assertFalse(data_smoke.valid_evidence(vectors["case"], vectors))
+        self.assertFalse(data_smoke.validate_summary({"status": "passed", "checks": {}}))
 
     def test_timeout_is_recorded(self):
         script = self.script("wait.py", "import time\ntime.sleep(10)")
@@ -253,10 +277,36 @@ time.sleep(30)
                     os.kill(int(ready.read_text()), signal.SIGKILL)
 
     def test_positive_run_publishes_success(self):
-        cases = {"ok": self.script("ok.py", """print('{"case":"ok","status":"passed"}')""")}
+        case = "table-bucket-lifecycle"
+        arn = "arn:aws:s3tables:us-east-1:123456789012:bucket/test-a"
+        result = {"case": case, "status": "passed", "cleanup": "passed", "bucket": "test-a", "arn": arn,
+                  "list_pages": 2, "listed_arns_by_page": [[arn], [arn[:-1] + "b"]]}
+        self.assertFalse(data_smoke.valid_evidence(case, result, region="another"))
+        wrong = json.loads(json.dumps(result).replace("123456789012", "987654321012"))
+        self.assertFalse(data_smoke.valid_evidence(case, wrong))
+        cases = {case: self.script("ok.py", f"print({json.dumps(result)!r})")}
         versions = ["1.2.3", "2.0", data_smoke.metadata.PackageNotFoundError("pyiceberg"), "4.2"]
         with patch.object(data_smoke, "CHECKS", cases), patch.object(data_smoke.metadata, "version", side_effect=versions):
             self.assertEqual(data_smoke.run(self.root, "http://localhost", 10), 0)
         report = json.loads((self.root / "summary.json").read_text())
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk_versions"], {"boto3": "1.2.3", "botocore": "2.0", "pyiceberg": None, "pyarrow": "4.2"})
+
+
+class CommitEvidenceTests(unittest.TestCase):
+    def test_overlapping_commits_must_match_the_observed_outcomes_and_intervals(self):
+        winner = dict(row_id=4, start_ns=10, end_ns=35, outcome="acknowledged")
+        loser = dict(row_id=5, start_ns=20, end_ns=40, outcome="conflict", http_status=409)
+        case = "iceberg-two-snapshot-readback"
+        evidence = dict(case=case, status="passed", namespace="probe", table_uuid="uuid", cleanup="passed",
+                        snapshot_ids=[1, 2], historical_rows=2, current_rows=3, stale_commit_http_status=409,
+                        concurrent_appends=dict(base_snapshot_id=2, acknowledged_snapshot_id=3, retry_snapshot_id=4,
+                                                current_rows=5, overlap_ns=15, retried_row_id=5, commits=[winner, loser]),
+                        schema_evolution=dict(schema_ids=[1, 2, 3], before_rename_snapshot_id=5,
+                                              after_rename_snapshot_id=6, current_rows=7, tagged_snapshot_id=4))
+        self.assertTrue(data_smoke.valid_evidence(case, evidence))
+        winner["http_status"] = 503
+        self.assertFalse(data_smoke.valid_evidence(case, evidence))
+        winner["http_status"] = 200
+        loser["start_ns"] = 36
+        self.assertFalse(data_smoke.valid_evidence(case, evidence))

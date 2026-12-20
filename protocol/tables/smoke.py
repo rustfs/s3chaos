@@ -38,6 +38,28 @@ def http_observation(response):
     return ', '.join(fields)
 
 
+def io_observation(exc):
+    """Report recognized file operations and service codes without exposing SDK exception text."""
+    if not isinstance(exc, OSError):
+        return ''
+    message = str(exc)
+    fields = []
+    if isinstance(exc.errno, int):
+        fields.append(f'errno={exc.errno}')
+    for pattern in [r'\b(HeadObject|GetObject|PutObject|DeleteObject|ListObjectsV2|GetBucketLocation)\b',
+                    r'\b(ACCESS_DENIED|AccessDenied|RESOURCE_NOT_FOUND|NO_SUCH_KEY|NoSuchKey|NETWORK_CONNECTION|'
+                    r'SERVICE_UNAVAILABLE|SLOW_DOWN|INTERNAL_FAILURE|INTERNAL_ERROR|REQUEST_TIMEOUT|'
+                    r'INVALID_ACCESS_KEY_ID|SIGNATURE_DOES_NOT_MATCH|CONNECTION_CLOSED|UNKNOWN)\b',
+                    r'\b(?:HTTP(?: status)?|status code)[: =]+([1-5][0-9]{2})\b']:
+        if m := re.search(pattern, message):
+            fields.append(m.group(1))
+    if code := re.search(r'\bcurlCode:\s*(\d{1,3})\b', message):
+        fields.append(f'curlCode={code.group(1)}')
+    if elapsed := re.search(r'\btimed out after (\d{1,9}) milliseconds\b', message):
+        fields.append(f'timeout_ms={elapsed.group(1)}')
+    return ', '.join(fields)
+
+
 @contextmanager
 def step(name):
     try:
@@ -49,7 +71,7 @@ def step(name):
         response = getattr(exc, "response", None)
         if response is None:
             response = getattr(exc.__cause__, "response", None)
-        observed = http_observation(response)
+        observed = ', '.join(v for v in (http_observation(response), io_observation(exc)) if v)
         http = f", {observed}" if observed else ""
         raise SmokeFailure(f"{name} failed ({type(exc).__name__}{http})") from None
 
@@ -58,6 +80,21 @@ def verify_rows(table, expected, snapshot_id=None):
     rows = table.scan(snapshot_id=snapshot_id).to_arrow().to_pylist()
     if sorted(rows, key=lambda row: row['id']) != expected:
         raise SmokeFailure(f"row values differ for snapshot {snapshot_id or 'current'}")
+
+
+def verify_snapshots(table, table_uuid, parents, current):
+    """Compare the entire history, including duplicates hidden by a map keyed by ID."""
+    if str(table.metadata.table_uuid) != table_uuid:
+        raise SmokeFailure('Iceberg table UUID changed')
+    snapshots = list(table.snapshots())
+    ids = [s.snapshot_id for s in snapshots]
+    if any(type(i) is not int or i <= 0 for i in ids) or len(set(ids)) != len(ids):
+        raise SmokeFailure('invalid or duplicate Iceberg snapshot ID')
+    if {s.snapshot_id: s.parent_snapshot_id for s in snapshots} != parents:
+        raise SmokeFailure('unexpected Iceberg snapshot inventory or ancestry')
+    head = table.current_snapshot()
+    if head is None or head.snapshot_id != current or current not in parents or head.parent_snapshot_id != parents[current]:
+        raise SmokeFailure('unexpected Iceberg current snapshot')
 
 
 def check_table_target(table, endpoint, warehouse):
@@ -85,7 +122,7 @@ def make_catalog(endpoint, warehouse, region):
     endpoint = endpoint.rstrip('/')
     props = {
         'type': 'rest', 'uri': endpoint + '/iceberg', 'warehouse': warehouse, 'prefix': warehouse,
-        'rest.sigv4-enabled': 'true', 'rest.signing-name': 's3', 'rest.signing-region': region,
+        'rest.sigv4-enabled': 'true', 'rest.sigv4.max-retries': '0', 'rest.signing-name': 's3', 'rest.signing-region': region,
         's3.endpoint': endpoint, 's3.region': region, 's3.path-style-access': 'true',
         's3.access-key-id': os.environ['AWS_ACCESS_KEY_ID'], 's3.secret-access-key': os.environ['AWS_SECRET_ACCESS_KEY'],
         'py-io-impl': 'pyiceberg.io.pyarrow.PyArrowFileIO',
@@ -246,6 +283,7 @@ def run(catalog, arrow, endpoint, warehouse, region='us-east-1', *, cross_engine
             table = catalog.create_table(identifier, schema=schema, properties={'commit.retry.num-retries': '0'})
             created_table = True
             check_table_target(table, endpoint, warehouse)
+            evidence['table_uuid'] = str(table.metadata.table_uuid)
         with step('first append and reload'):
             table.append(arrow.Table.from_pylist(rows, schema=schema))
             table = reload_table()
@@ -291,6 +329,12 @@ def run(catalog, arrow, endpoint, warehouse, region='us-east-1', *, cross_engine
         with step('schema evolution and tagged snapshot'):
             evolution, scans = schema_evolution(reload_table, arrow, concurrent['retry_snapshot_id'], rows + additional + writer_rows)
             evidence['schema_evolution'] = evolution
+            history = [first.snapshot_id, second.snapshot_id, concurrent['acknowledged_snapshot_id'],
+                       concurrent['retry_snapshot_id'], evolution['before_rename_snapshot_id'], evolution['after_rename_snapshot_id']]
+            if len(set(history)) != len(history):
+                raise SmokeFailure('duplicate acknowledged Iceberg snapshot ID')
+            verify_snapshots(reload_table(), evidence['table_uuid'],
+                             dict(zip(history, [None, *history[:-1]], strict=True)), history[-1])
         if cross_engine is not None:
             with step('cross-engine Iceberg checks'):
                 evidence['cross_engine'] = cross_engine(reload_table, identifier, endpoint, warehouse, region, scans)
@@ -314,7 +358,7 @@ def run(catalog, arrow, endpoint, warehouse, region='us-east-1', *, cross_engine
             failures.append(str(exc))
     if failures:
         raise SmokeFailure(' / '.join(failures), evidence)
-    return {'case': 'iceberg-two-snapshot-readback', 'status': 'passed', **evidence}
+    return {'case': 'iceberg-two-snapshot-readback', 'status': 'passed', 'cleanup': 'passed', **evidence}
 
 
 def parse_args(description):

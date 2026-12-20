@@ -31,6 +31,31 @@
 
       <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
 
+      <details class="panel report-panel qualification" id="qualification">
+        <summary>Qualification · Test directory and SDK results</summary>
+        <div class="history-controls">
+          <label>Domain<select id="q-domain"><option value="">All domains</option></select></label>
+          <label>Profile<select id="q-profile"><option value="">All profiles</option></select></label>
+          <label>Case<select id="q-case"></select></label>
+          <span class="history-message" id="q-plan"></span>
+        </div>
+        <p class="history-message" id="q-goal"></p>
+        <dl id="q-fields" class="report-fields"></dl>
+        <pre id="q-commands"></pre>
+        <div class="history-controls">
+          <label>Open a local qualification-view.json<input type="file" accept=".json" id="q-file"></label>
+          <button class="button" type="button" id="q-live">Follow artifact root</button>
+        </div>
+        <p class="history-message" role="status" id="q-status">Choose an exported view or follow the current artifact root every five seconds.</p>
+        <div class="table-wrap" id="q-results" hidden>
+          <table class="attempt-table">
+            <thead><tr><th>Case</th><th>Result</th><th>Checks passed</th><th>Requests</th><th>Cleanup</th><th>Review</th></tr></thead>
+            <tbody id="q-rows"></tbody>
+          </table>
+        </div>
+        <pre id="q-evidence" hidden></pre>
+      </details>
+
       <section class="panel history-panel" aria-labelledby="history-title">
         <div class="panel-header compact">
           <h2 id="history-title">Run history</h2>

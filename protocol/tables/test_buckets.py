@@ -53,6 +53,15 @@ class TableBucketTest(unittest.TestCase):
             run(self.client)
         self.client.delete_table_bucket.assert_not_called()
 
+    def test_consistent_wrong_account_is_not_an_independent_identity(self):
+        for response in [*self.created, *self.summaries, *self.reads]:
+            response['arn'] = response['arn'].replace('123456789012', '999999999999')
+            if 'ownerAccountId' in response:
+                response['ownerAccountId'] = '999999999999'
+        with self.assertRaisesRegex(SmokeFailure, 'account'):
+            run(self.client)
+        self.client.delete_table_bucket.assert_not_called()
+
     def test_invalid_second_create_only_cleans_the_first_bucket(self):
         self.created[1]['arn'] += '-other'
         self.client.get_table_bucket.side_effect = [self.reads[0], NotFoundException()]

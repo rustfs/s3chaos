@@ -97,4 +97,7 @@ jobs:
           scripts/protocol-test.sh profile-validate external protocol/examples/oidc-keycloak.yaml
 
       - name: Shell lint test entrypoints
-        run: bash -n scripts/fault-test.sh scripts/protocol-test.sh scripts/protocol-compatibility.sh
+        run: |
+          for script in scripts/fault-test.sh scripts/protocol-test.sh scripts/protocol-compatibility.sh; do
+            bash -n "$script"
+          done

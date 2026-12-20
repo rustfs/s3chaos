@@ -2,10 +2,11 @@
 """Verify RustFS S3 Tables bucket management using the standard AWS SDK."""
 
 import argparse
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 import json
 import os
-import re
 import sys
 from uuid import uuid4
 
@@ -13,6 +14,36 @@ if __package__:
     from .smoke import SmokeFailure, http_observation, step
 else:
     from smoke import SmokeFailure, http_observation, step
+
+
+# RustFS publishes one deployment-wide account for all S3 Tables ARNs.
+# crates/s3tables-protocol/src/s3tables.rs, TABLE_BUCKET_ACCOUNT_ID.
+TABLE_BUCKET_ACCOUNT_ID = '123456789012'
+_mutating = ContextVar('tables_mutating', default=None)
+
+
+def defer_mutation_interrupt():
+    if _mutating.get() is None:
+        return False
+    _mutating.set(True)
+    return True
+
+
+@contextmanager
+def finish_mutation():
+    """Finish recording ownership or removing a fixture before delivering cancellation."""
+    token = _mutating.set(False)
+    try:
+        yield
+    finally:
+        pending = _mutating.get()
+        _mutating.reset(token)
+    if pending:
+        raise KeyboardInterrupt
+
+
+def bucket_arn(client, name):
+    return f'arn:aws:s3tables:{client.meta.region_name}:{TABLE_BUCKET_ACCOUNT_ID}:bucket/{name}'
 
 
 def check_status(response, expected, operation):
@@ -67,7 +98,7 @@ def delete_bucket(client, arn):
             raise SmokeFailure('GetTableBucket still found the deleted bucket')
 
 
-def run(client):
+def run(client, *, progress=None):
     prefix = f'sdk-tables-{uuid4().hex}'
     names = [f'{prefix}-a', f'{prefix}-b']
     owned = {}
@@ -76,20 +107,17 @@ def run(client):
     print(f'S3 Tables buckets: {", ".join(names)}', file=sys.stderr, flush=True)
     try:
         for name in names:
-            with step(f'CreateTableBucket {name}'):
+            with finish_mutation(), step(f'CreateTableBucket {name}'):
                 created = client.create_table_bucket(name=name)
                 arn = created.get('arn')
-                region = re.escape(client.meta.region_name)
-                pattern = rf'arn:aws[-a-z0-9]*:s3tables:{region}:([0-9]{{12}}):bucket/{name}'
-                match = re.fullmatch(pattern, arn) if isinstance(arn, str) else None
-                if not match:
-                    raise SmokeFailure('CreateTableBucket returned an ARN outside the generated bucket name or region')
+                if arn != bucket_arn(client, name):
+                    raise SmokeFailure('CreateTableBucket returned an ARN outside the generated bucket name, region or account')
                 owned[name] = arn
                 check_status(created, 200, 'CreateTableBucket')
             with step(f'GetTableBucket {name}'):
                 got = client.get_table_bucket(tableBucketARN=arn)
                 check_status(got, 200, 'GetTableBucket')
-                if (got.get('arn'), got.get('name'), got.get('ownerAccountId')) != (arn, name, match[1]):
+                if (got.get('arn'), got.get('name'), got.get('ownerAccountId')) != (arn, name, TABLE_BUCKET_ACCOUNT_ID):
                     raise SmokeFailure('GetTableBucket returned a different bucket identity')
                 if not isinstance(got.get('createdAt'), datetime):
                     raise SmokeFailure('GetTableBucket returned no valid creation time')
@@ -98,12 +126,24 @@ def run(client):
             pages = check_listing(client, prefix, expected)
     except SmokeFailure as exc:
         failures.append(str(exc))
+    except KeyboardInterrupt:
+        if progress is not None:
+            progress.update(status='interrupted', buckets=list(owned))
+        raise
     finally:
+        cleanup_failures = []
+        if progress is not None:
+            progress['cleanup'] = 'running'
         for arn in owned.values():
             try:
                 delete_bucket(client, arn)
             except SmokeFailure as exc:
-                failures.append(f'{arn}: {exc}')
+                cleanup_failures.append(f'{arn}: {exc}')
+        if progress is not None:
+            progress['cleanup'] = 'passed' if owned else 'not_run'
+            if cleanup_failures:
+                progress.update(cleanup='failed', cleanup_failure=' / '.join(cleanup_failures))
+        failures.extend(cleanup_failures)
     if failures:
         raise SmokeFailure(' / '.join(failures))
     return {'case': 'table-bucket-lifecycle', 'status': 'passed', 'bucket': names[0], 'arn': owned[names[0]],

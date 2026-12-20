@@ -38,6 +38,17 @@ def recall_client(skip_nearest=False):
         nearest = sorted(matches)[start:start + topK]
         return ok(distanceMetric=metric, vectors=[{"key": key, "distance": distance} for distance, key in nearest])
 
+    def get(indexName, keys, **params):
+        return ok(vectors=[row for row in stored[indexName] if row["key"] in keys])
+
+    def listing(indexName, maxResults, nextToken="0", **params):
+        start = int(nextToken)
+        end = start + maxResults
+        more = {"nextToken": str(end)} if end < len(stored[indexName]) else {}
+        return ok(vectors=stored[indexName][start:end], **more)
+
+    client.get_vectors.side_effect = get
+    client.list_vectors.side_effect = listing
     client.put_vectors.side_effect = put
     client.query_vectors.side_effect = query
     return client
@@ -45,6 +56,7 @@ def recall_client(skip_nearest=False):
 
 def interrupt_cli(signame, operation):
     client = recall_client()
+    client.meta.endpoint_url = "http://localhost"
     method = getattr(client, "create_index" if operation == "lost_create_reply" else operation)
     original = method.side_effect
 
@@ -84,6 +96,44 @@ class VectorRecallTests(unittest.TestCase):
                 self.assertAlmostEqual(times["p95"], high)
                 self.assertAlmostEqual(times["p99"], high)
             self.assertEqual([s["group"] for s in index["queries"]["filtered"]["samples"]], ["even", "odd"])
+
+    def test_lost_final_batch_or_missing_last_key_fails_even_at_zero_minimum(self):
+        for dropped in (1, 24):
+            with self.subTest(dropped=dropped):
+                client = recall_client()
+                put = client.put_vectors.side_effect
+
+                def lossy(vectors, **params):
+                    return put(vectors=vectors[:-dropped] if len(vectors) == 24 else vectors, **params)
+
+                client.put_vectors.side_effect = lossy
+                report = run(client, "dedicated", min_recall=0)
+                self.assertEqual(report["status"], "failed")
+                for index in report["indexes"].values():
+                    self.assertEqual(index["failure"]["phase"], "Verify full vector dataset")
+                client.query_vectors.assert_not_called()
+
+    def test_list_must_match_all_get_results_across_pages(self):
+        for defect in ("missing", "duplicate", "metadata", "coordinates"):
+            with self.subTest(defect=defect):
+                client = recall_client()
+                listing = client.list_vectors.side_effect
+
+                def inconsistent(**params):
+                    page = listing(**params)
+                    if "nextToken" in params:
+                        row = page["vectors"].pop()
+                        if defect != "missing":
+                            bad = {"duplicate": {"key": "row-00000"}, "metadata": {"metadata": {}},
+                                   "coordinates": {"data": {"float32": [1.0]}}}[defect]
+                            page["vectors"].append(row | bad)
+                    return page
+
+                client.list_vectors.side_effect = inconsistent
+                report = run(client, "dedicated", rows=512)
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["indexes"]["cosine"]["failure"]["phase"], "Verify full vector dataset")
+                client.query_vectors.assert_not_called()
 
     def test_lower_recall_is_measured_per_scope_and_threshold_is_inclusive(self):
         for minimum, expected_status in [(0.75, "passed"), (0.76, "failed")]:
