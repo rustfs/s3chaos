@@ -213,6 +213,24 @@ time.sleep(5)
             self.assertIn("result.json", manifest["sha256"][first["id"]])
             self.assertEqual(manifest["sha256"][first["id"]], q.evidence_digest(evidence, first))
 
+    def test_background_launcher_forwards_sigterm_when_sigint_is_ignored(self):
+        worker = """import os, signal, time
+try:
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(3)
+except KeyboardInterrupt:
+    raise SystemExit(130)
+"""
+        first = self.cases["s3-vectors-recall"] | {"command": "python -c " + shlex.quote(worker), "env": []}
+        sentinel = self.cases["s3-bucket"] | {"command": "python -c pass", "env": []}
+        for sig, handler in ((signal.SIGINT, signal.SIG_IGN), (signal.SIGTERM, q.interrupt)):
+            self.addCleanup(signal.signal, sig, signal.signal(sig, handler))
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            root = Path(folder) / ("a" * 32)
+            self.assertEqual(q.run([first, sentinel], root.parent, root.name), 130)
+            self.assertEqual(q.read(root / "manifest.json")["exits"], {first["id"]: 130})
+            self.assertEqual(q.read(root / q.VIEW)["counts"], {"interrupted": 1, "pending": 1})
+
     def test_final_checkpoint_error_cannot_resume_an_interrupted_plan(self):
         save = q.save
         for name in ("manifest.json", q.VIEW):

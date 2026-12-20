@@ -460,6 +460,7 @@ def main():
     args.output.mkdir(exist_ok=True, parents=True)
     directory = Path(tempfile.mkdtemp(prefix=args.mode + '-', dir=args.output)).resolve()
     print(directory, flush=True)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     return run(args, directory)
 

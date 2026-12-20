@@ -667,6 +667,7 @@ def main():
     for key in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'S3CHAOS_TABLE_WAREHOUSE', 'S3CHAOS_VECTOR_BUCKET'):
         if not os.environ.get(key):
             parser.error(f'{key} required')
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     root = args.output.resolve() / uuid4().hex
     root.mkdir(parents=True)

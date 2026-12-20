@@ -523,12 +523,19 @@ class WorkerInterrupted(KeyboardInterrupt):
         self.returncode = returncode
 
 
+def reset_worker_sigint():
+    # Background shells can ignore SIGINT, which survives exec even in a new session.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 def launch(case, directory, progress):
     native = case["runner"] == "native"
     output = directory / ("result.json" if case["runner"] == "stdout" else "stdout.log")
     with output.open("xb") as stdout, (directory / "stderr.log").open("xb") as stderr:
         # Forward a terminal interrupt once. A second SIGINT could abort cleanup.
-        with subprocess.Popen(command(case, directory), stdout=stdout, stderr=stderr, start_new_session=True) as child:
+        reset = reset_worker_sigint if signal.getsignal(signal.SIGINT) == signal.SIG_IGN else None
+        with subprocess.Popen(command(case, directory), stdout=stdout, stderr=stderr,
+                              start_new_session=True, preexec_fn=reset) as child:
             try:
                 while True:
                     try:
