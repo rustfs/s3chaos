@@ -205,6 +205,7 @@ time.sleep(5)
             self.assertEqual(q.run([first, sentinel], root.parent, root.name), 130)
             manifest = q.read(root / "manifest.json")
             self.assertEqual(manifest["exits"], {first["id"]: 0})
+            self.assertNotIn("manual_cleanup", manifest)
             self.assertEqual(manifest["status"], "interrupted")
             self.assertEqual(q.read(root / q.VIEW)["counts"], {"interrupted": 1, "pending": 1})
             evidence = root / first["id"]
@@ -230,6 +231,33 @@ except KeyboardInterrupt:
             self.assertEqual(q.run([first, sentinel], root.parent, root.name), 130)
             self.assertEqual(q.read(root / "manifest.json")["exits"], {first["id"]: 130})
             self.assertEqual(q.read(root / q.VIEW)["counts"], {"interrupted": 1, "pending": 1})
+
+    def test_stalled_cleanup_cannot_certify_or_resume_the_plan(self):
+        worker = """import os, signal, time
+def cleanup(*_):
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(5)
+signal.signal(signal.SIGINT, cleanup)
+os.kill(os.getppid(), signal.SIGTERM)
+time.sleep(5)
+"""
+        first = self.cases["s3-vectors-recall"] | {"command": "python -c " + shlex.quote(worker), "env": []}
+        sentinel = self.cases["s3-bucket"] | {"command": "python -c pass", "env": []}
+        previous = signal.signal(signal.SIGTERM, q.interrupt)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        with tempfile.TemporaryDirectory() as folder, patch.object(q, "CLEANUP_GRACE_SECONDS", 0.5), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            root = Path(folder) / ("a" * 32)
+            self.assertEqual(q.run([first, sentinel], root.parent, root.name), 130)
+            manifest = q.read(root / "manifest.json")
+            self.assertEqual(manifest["status"], "interrupted")
+            self.assertEqual(manifest["exits"], {first["id"]: -signal.SIGKILL})
+            self.assertEqual(manifest["manual_cleanup"]["case"], first["id"])
+            self.assertIn("Manual cleanup", manifest["manual_cleanup"]["reason"])
+            self.assertIn("Manual cleanup", errors.getvalue())
+            self.assertEqual(q.read(root / q.VIEW)["counts"], {"interrupted": 1, "pending": 1})
+            with self.assertRaises(ValueError):
+                q.inspect(root, self.cases)
 
     def test_final_checkpoint_error_cannot_resume_an_interrupted_plan(self):
         save = q.save

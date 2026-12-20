@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 from importlib import metadata
 import hashlib
 import json
@@ -13,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -31,6 +33,7 @@ from protocol.tables.smoke import SmokeFailure
 CATALOG = Path(__file__).resolve().parents[1] / "console/qualification.json"
 PROFILES = ("smoke", "regression", "extended", "fault", "performance", "release")
 VIEW = "qualification-view.json"
+CLEANUP_GRACE_SECONDS = 180
 S3_ORIGINS = {"s3-sse-c": "S3CHAOS_SSE_C_ENDPOINT", "s3-virtual": "S3CHAOS_VIRTUAL_ENDPOINT"}
 
 
@@ -518,44 +521,61 @@ def command(case, directory):
 
 
 class WorkerInterrupted(KeyboardInterrupt):
-    def __init__(self, returncode):
+    def __init__(self, returncode, cleanup_timeout=False):
         super().__init__()
         self.returncode = returncode
+        self.cleanup_timeout = cleanup_timeout
 
 
-def reset_worker_sigint():
-    # Background shells can ignore SIGINT, which survives exec even in a new session.
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+def cancel_worker(child):
+    # Protect the entire cancellation sequence, including signal delivery and reaping.
+    with ExitStack() as handlers:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                previous = signal.signal(sig, signal.SIG_IGN)
+                handlers.callback(signal.signal, sig, previous)
+        child.send_signal(signal.SIGINT)
+        try:
+            child.wait(timeout=CLEANUP_GRACE_SECONDS)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except OSError as exc:
+            print(f"Cannot terminate worker group {child.pid}: {exc}", file=sys.stderr)
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        raise WorkerInterrupted(child.returncode, cleanup_timeout=True)
 
 
 def launch(case, directory, progress):
     native = case["runner"] == "native"
+    args = command(case, directory)
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        # Reset inherited SIG_IGN in a fresh interpreter, before exec of any worker.
+        wrapper = ("import os, signal, sys\n"
+                   "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+                   "os.execvp(sys.argv[1], sys.argv[1:])")
+        args = [sys.executable, "-I", "-S", "-c", wrapper, *args]
     output = directory / ("result.json" if case["runner"] == "stdout" else "stdout.log")
     with output.open("xb") as stdout, (directory / "stderr.log").open("xb") as stderr:
-        # Forward a terminal interrupt once. A second SIGINT could abort cleanup.
-        reset = reset_worker_sigint if signal.getsignal(signal.SIGINT) == signal.SIG_IGN else None
-        with subprocess.Popen(command(case, directory), stdout=stdout, stderr=stderr,
-                              start_new_session=True, preexec_fn=reset) as child:
-            try:
-                while True:
-                    try:
-                        code = child.wait(timeout=5)
-                        break
-                    except subprocess.TimeoutExpired:
-                        progress()
-            except BaseException as exc:
-                if child.poll() is None:
-                    child.send_signal(signal.SIGINT)
-                # Popen.__exit__ only waits briefly on KeyboardInterrupt. A worker
-                # may still be restoring the deployment and writing evidence.
-                while child.poll() is None:
-                    try:
-                        child.wait()
-                    except KeyboardInterrupt:
-                        exc = KeyboardInterrupt()
-                if isinstance(exc, KeyboardInterrupt):
-                    raise WorkerInterrupted(child.returncode) from exc
-                raise
+        # Popen.__exit__ can wait indefinitely even after the cleanup deadline.
+        child = subprocess.Popen(args, stdout=stdout, stderr=stderr, start_new_session=True)
+        try:
+            while True:
+                try:
+                    code = child.wait(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    progress()
+        except BaseException as exc:
+            cancel_worker(child)
+            if isinstance(exc, KeyboardInterrupt):
+                raise WorkerInterrupted(child.returncode) from exc
+            raise
         if native:
             # Only a run ID emitted by this invocation may select a native report.
             run_id = native_run_id(directory)
@@ -610,6 +630,13 @@ def run(plan, output, run_id=None):
                 code = launch(case, folder, progress)
             except WorkerInterrupted as exc:
                 code = exc.returncode
+                if exc.cleanup_timeout:
+                    reason = f"Worker cleanup exceeded {CLEANUP_GRACE_SECONDS}s. Manual cleanup may be needed."
+                    manifest["manual_cleanup"] = {"case": key, "reason": reason}
+                    manifest["exits"][key] = code
+                    row.update(status="interrupted", reason=reason, exit_code=code, finished=now())
+                    print(key, reason, file=sys.stderr)
+                    raise
                 cancelled = True
             except OSError:
                 code = 127
