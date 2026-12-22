@@ -122,14 +122,23 @@ A successful release inspection requires the complete ordered release plan, a fi
 
 ## Isolated storage checks
 
-Use a local RustFS executable with Tables and Vectors enabled for the default process suite. Four additional checks run only by explicit selection. They create private loopback servers and temporary data on the runner. They require no credentials for an existing deployment. Allow 4 minutes for replication and 6 minutes for repair, with at least 1 GiB of available scratch space.
+Use a local RustFS executable with Tables and Vectors enabled for the default process suite. Five additional checks run only by explicit selection. They create private loopback servers and temporary data on the runner. They require no credentials for an existing deployment. Allow 4 minutes for replication, 7 minutes for the scanner and 6 minutes for repair, with at least 1 GiB of available scratch space.
 
 ```bash
 export RUSTFS_BINARY=/absolute/path/to/rustfs
 python -m protocol.qualification run --case replication-outage
+python -m protocol.qualification run --case scanner-restart
 python -m protocol.qualification run --case shard-repair
 python -m protocol.qualification run --case shard-corruption
 python -m protocol.qualification run --case metadata-corruption
 ```
 
 Replication checks a prefix rule, an excluded control key, both delete markers, object versions and both histories after restarting a stopped destination. [Shard repair](LOCAL_REPAIR.md) checks two revisions and independent missing data or metadata files on four temporary drives. Success requires complete observations and removal of the temporary directory. Inspect the run directory printed by the launcher with `python -m protocol.qualification inspect <directory>`.
+
+### Scanner restart under continuous writes
+
+`scanner-restart` reproduces [RustFS #10810](https://github.com/rustfs/rustfs/issues/10810) with one temporary disk. It seeds 2,048 small objects with scanning disabled, then appends unique keys inside an existing prefix from the first sweep. A separate bucket holds a four-byte control object.
+
+The trial waits for a complete estimate and a subsequent partial count below it, sends `SIGKILL` to its own process and resumes writes on the same disk. It compares AccountInfo against stable DataUsageInfo snapshots on either side of the request. The estimate must survive the crash and epoch change, stay outside certified totals and advance to include post-restart writes. Once writes stop, both APIs must report certified usage matching the acknowledged PUTs and paginated S3 inventory. The count check relies on this append-only workload. An early certificate, missing progress reset or timeout fails the trial.
+
+The test expects the proposed `accountinfo?view=snapshot` bucket field `observed_usage` with `objects`, `size` and `completed_at` in Unix milliseconds. RustFS 1.1.0 lacks this field and should fail. Run the command separately with the old and candidate binaries. Inspect both results, including the saved `pre_crash`, `restarted` and `quiet` samples. Run `python -m unittest fault.test_local_scanner` to verify that corrupting an otherwise valid history also fails inspection. These checks cover API projections and totals. Browser rendering, quota enforcement and distributed membership changes need separate tests.

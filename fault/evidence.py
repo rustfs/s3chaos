@@ -11,7 +11,7 @@ from protocol.vectors.evidence import vector_counts
 
 
 REPAIR_MODES = ("shard-repair", "shard-corruption", "metadata-corruption")
-PROCESS_SCENARIOS = ("replication-outage", *REPAIR_MODES)
+PROCESS_SCENARIOS = ("replication-outage", "scanner-restart", *REPAIR_MODES)
 
 
 def native_smoke_complete(data):
@@ -153,6 +153,9 @@ def process_complete(data, selected=None):
             return False
         if selected == "replication-outage":
             return replication_complete(trial)
+        if selected == "scanner-restart":
+            from fault import local_scanner
+            return local_scanner.complete(trial)
         if selected in REPAIR_MODES:
             from fault import local_repair
             return local_repair.complete(trial, selected)

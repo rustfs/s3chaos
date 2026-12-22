@@ -203,6 +203,9 @@ def worker(binary, mode, root, path):
         elif mode == "replication-outage":
             from fault import local_replication
             local_replication.trial(binary, root, record, checkpoint)
+        elif mode == "scanner-restart":
+            from fault import local_scanner
+            local_scanner.trial(binary, root, record, checkpoint)
         elif mode == "cluster-quorum":
             from fault import local_cluster
             local_cluster.trial(binary, root, record, checkpoint)
@@ -230,7 +233,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("target/process-recovery"))
     parser.add_argument("--timeout", type=int, default=180, help="maximum seconds per trial")
     parser.add_argument("--scenario", choices=(*MODES, *PROCESS_SCENARIOS),
-                        help="run one trial (replication, repair and corruption require explicit selection)")
+                        help="run one trial (replication, scanner, repair and corruption require explicit selection)")
     args = parser.parse_args()
     modes = (args.scenario,) if args.scenario else MODES
     if args.timeout <= 0:
