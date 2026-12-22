@@ -11,7 +11,9 @@ from protocol.s3.objects import BOUNDARY_KEY, OBJECT_CASES
 
 CHECKS = {
     'bucket': 'identity cors website accelerate payment notification logging access lifecycle replication-absent tag-removal',
+    'delete-preconditions': 'mismatch-preserved mixed-and-matching',
     'multipart': 'complete active-inventory active-read completed-read boundaries',
+    'multipart-sparse': 'upload-and-part-reads',
     'objects': 'empty escaped boundary stream key-too-long conditions copy tags-and-acl restore-and-torrent',
     'versioning': 'markers suspended concurrent-read-delete',
     'listing': 'ordered mutation',
@@ -147,10 +149,12 @@ def cleanup_receipts(report, requests, remove=None):
     else:
         keys = {
             's3-bucket': ['logging-sentinel'], 's3-bucket-race': ['sentinel'],
+            's3-delete-preconditions': [],
             's3-expiry': ['keep/object'] + (['archive/object'] if report.get('observe_noncurrent') else []),
             's3-presign': ['signed/空间 +?#%', 'form/upload.txt'], 's3-select': ['input.csv'],
             's3-virtual': ['style/data'], 's3-retention': ['held'],
             's3-multipart': ['multipart/content', 'multipart/source'],
+            's3-multipart-sparse': ['multipart-sparse/zero-tail'],
             's3-versioning': ['versions', 'copy'] + ['suspended', 'concurrent'] * 3,
         }.get(case, ['encrypted'])
     return sorted(k for k, _ in entries) == sorted(keys)
@@ -295,6 +299,22 @@ def check_nodes(data, row, calls):
                 and set(endpoints('get_object')) == set(nodes))
     if name == 'multipart/boundaries':
         return endpoints('abort_multipart_upload') == [first, last] and endpoints('list_parts') == [last]
+    if name == 'multipart-sparse/upload-and-part-reads':
+        part_reads = [r for r in calls if r['operation'] in ('head_object', 'get_object') and 'PartNumber' in r['params']]
+        return (endpoints('create_multipart_upload') == [first]
+                and endpoints('complete_multipart_upload') == [last]
+                and {r['params']['PartNumber'] for r in calls if r['operation'] == 'upload_part'} == {2, 5}
+                and {r['params']['PartNumber'] for r in part_reads if r['http_status'] in (200, 206)} == {1, 2}
+                and {r['params']['PartNumber'] for r in part_reads if r['http_status'] in (400, 416)} == {3, 5}
+                and set(endpoints('get_object')) == set(nodes))
+    if name == 'delete-preconditions/mismatch-preserved':
+        return (endpoints('put_object') == [first, first]
+                and endpoints('head_object') == [last, last]
+                and endpoints('delete_objects') == [last]
+                and set(endpoints('get_object')) == set(nodes))
+    if name == 'delete-preconditions/mixed-and-matching':
+        return (endpoints('delete_objects') == [last, first]
+                and set(endpoints('get_object')) == set(nodes))
     if name == 'versioning/suspended':
         return endpoints('get_bucket_versioning') == nodes * 2
     if name.startswith('versioning/'):

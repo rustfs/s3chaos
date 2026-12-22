@@ -23,7 +23,7 @@ use aws_sdk_s3::{
         timeout::TimeoutConfig,
     },
     error::{BoxError, ProvideErrorMetadata, SdkError},
-    primitives::ByteStream,
+    primitives::{ByteStream, DateTime},
     types::{
         BucketLoggingStatus, BucketVersioningStatus, ChecksumAlgorithm as AwsChecksumAlgorithm,
         CompletedMultipartUpload, CompletedPart as AwsCompletedPart, Delete,
@@ -49,10 +49,12 @@ use crate::protocol::{
         ActorS3ClientFactory, BucketSubresource, ExclusiveBucketOwnership, MISSING_S3_ERROR_CODE,
         ProtocolAuthorizationPort, ProtocolBucketConfigPort, ProtocolBucketNotifications,
         ProtocolBucketPort, ProtocolChecksumAlgorithm, ProtocolCompatibilityRegressionPort,
-        ProtocolCompletedPart, ProtocolListObjectsPage, ProtocolListObjectsResult,
-        ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort, ProtocolObjectVersion,
-        ProtocolPublicAccessBlock, ProtocolRequestShape, ProtocolS3CleanupPort, ProtocolS3Error,
-        ProtocolS3Response, ProtocolVersioningPort, ProtocolWritePrecondition,
+        ProtocolCompletedPart, ProtocolDeleteObjectEntry, ProtocolDeleteObjectError,
+        ProtocolDeleteObjectsResult, ProtocolListObjectsPage, ProtocolListObjectsResult,
+        ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectMetadata, ProtocolObjectPort,
+        ProtocolObjectVersion, ProtocolPartReadResult, ProtocolPublicAccessBlock,
+        ProtocolRequestShape, ProtocolS3CleanupPort, ProtocolS3Error, ProtocolS3Response,
+        ProtocolVersioningPort, ProtocolWritePrecondition,
     },
 };
 
@@ -658,6 +660,167 @@ impl ProtocolS3Client {
             .iter()
             .filter_map(|deleted| deleted.key().map(str::to_string))
             .collect())
+    }
+
+    pub async fn head_object_metadata(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<ProtocolObjectMetadata, ProtocolS3Error> {
+        let output = self
+            .client
+            .head_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?;
+        let etag = output
+            .e_tag()
+            .map(str::to_string)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| local_s3_error("MissingHeadObjectEtag"))?;
+        let last_modified_epoch_secs = output
+            .last_modified()
+            .map(DateTime::secs)
+            .ok_or_else(|| local_s3_error("MissingHeadObjectLastModified"))?;
+        let size = output
+            .content_length()
+            .ok_or_else(|| local_s3_error("MissingHeadObjectContentLength"))?;
+        Ok(ProtocolObjectMetadata {
+            etag,
+            last_modified_epoch_secs,
+            size,
+        })
+    }
+
+    pub async fn delete_objects_conditional(
+        &self,
+        bucket: &str,
+        entries: &[ProtocolDeleteObjectEntry],
+    ) -> Result<ProtocolDeleteObjectsResult, ProtocolS3Error> {
+        let objects = entries
+            .iter()
+            .map(|entry| {
+                ObjectIdentifier::builder()
+                    .key(&entry.key)
+                    .set_e_tag(entry.etag.clone())
+                    .set_last_modified_time(entry.last_modified_epoch_secs.map(DateTime::from_secs))
+                    .set_size(entry.size)
+                    .build()
+                    .map_err(|_| local_s3_error("BuildConditionalDeleteObjectIdentifier"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let delete = Delete::builder()
+            .set_objects(Some(objects))
+            .build()
+            .map_err(|_| local_s3_error("BuildConditionalDeleteObjectsRequest"))?;
+        let output = self
+            .client
+            .delete_objects()
+            .bucket(bucket)
+            .delete(delete)
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?;
+        let deleted = output
+            .deleted()
+            .iter()
+            .filter_map(|item| item.key().map(str::to_string))
+            .collect();
+        let errors = output
+            .errors()
+            .iter()
+            .map(|error| ProtocolDeleteObjectError {
+                key: error.key().unwrap_or_default().to_string(),
+                code: error
+                    .code()
+                    .map(str::trim)
+                    .filter(|code| !code.is_empty())
+                    .unwrap_or(MISSING_S3_ERROR_CODE)
+                    .to_string(),
+            })
+            .collect();
+        Ok(ProtocolDeleteObjectsResult { deleted, errors })
+    }
+
+    pub async fn head_object_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        part_number: i32,
+    ) -> Result<ProtocolPartReadResult, ProtocolS3Error> {
+        let capture = SdkResponseCapture::default();
+        let output = self
+            .client
+            .head_object()
+            .bucket(bucket)
+            .key(key)
+            .part_number(part_number)
+            .customize()
+            .interceptor(capture.clone())
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?;
+        let status = capture
+            .0
+            .get()
+            .map(|headers| headers.status)
+            .ok_or_else(|| local_s3_error("MissingSdkHttpResponse"))?;
+        let content_length = output
+            .content_length()
+            .ok_or_else(|| local_s3_error("MissingHeadObjectPartContentLength"))?;
+        Ok(ProtocolPartReadResult {
+            status,
+            content_length,
+            parts_count: output.parts_count(),
+            body: Vec::new(),
+        })
+    }
+
+    pub async fn get_object_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        part_number: i32,
+    ) -> Result<ProtocolPartReadResult, ProtocolS3Error> {
+        let capture = SdkResponseCapture::default();
+        let output = self
+            .client
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .part_number(part_number)
+            .customize()
+            .interceptor(capture.clone())
+            .send()
+            .await
+            .map_err(|error| protocol_s3_error(&error))?;
+        let status = capture
+            .0
+            .get()
+            .map(|headers| headers.status)
+            .ok_or_else(|| local_s3_error("MissingSdkHttpResponse"))?;
+        let content_length = output
+            .content_length()
+            .ok_or_else(|| local_s3_error("MissingGetObjectPartContentLength"))?;
+        let parts_count = output.parts_count();
+        let body = output
+            .body
+            .collect()
+            .await
+            .map(|collected| collected.into_bytes().to_vec())
+            .map_err(|_| ProtocolS3Error {
+                code: "ResponseBodyError".to_string(),
+                status: Some(status),
+                request_id: None,
+            })?;
+        Ok(ProtocolPartReadResult {
+            status,
+            content_length,
+            parts_count,
+            body,
+        })
     }
 
     pub async fn create_multipart_upload(
@@ -1601,6 +1764,40 @@ impl ProtocolCompatibilityRegressionPort for ProtocolS3Client {
         subresource: BucketSubresource,
     ) -> Result<ProtocolS3Response<()>, ProtocolS3Error> {
         ProtocolS3Client::delete_bucket_subresource(self, bucket, subresource).await
+    }
+
+    async fn head_object_metadata(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<ProtocolObjectMetadata, ProtocolS3Error> {
+        ProtocolS3Client::head_object_metadata(self, bucket, key).await
+    }
+
+    async fn delete_objects_conditional(
+        &self,
+        bucket: &str,
+        entries: &[ProtocolDeleteObjectEntry],
+    ) -> Result<ProtocolDeleteObjectsResult, ProtocolS3Error> {
+        ProtocolS3Client::delete_objects_conditional(self, bucket, entries).await
+    }
+
+    async fn head_object_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        part_number: i32,
+    ) -> Result<ProtocolPartReadResult, ProtocolS3Error> {
+        ProtocolS3Client::head_object_part(self, bucket, key, part_number).await
+    }
+
+    async fn get_object_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        part_number: i32,
+    ) -> Result<ProtocolPartReadResult, ProtocolS3Error> {
+        ProtocolS3Client::get_object_part(self, bucket, key, part_number).await
     }
 }
 
@@ -2591,5 +2788,113 @@ mod tests {
         assert_eq!(error_blank_501.code, super::MISSING_S3_ERROR_CODE);
         assert_ne!(error_blank_501.code, "NotImplemented");
         let _ = capture_blank_501.await.expect("capture blank 501");
+    }
+
+    #[tokio::test]
+    async fn delete_objects_conditional_parses_deleted_and_precondition_failed_entries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let xml = "<DeleteResult>\
+            <Deleted><Key>keep-match</Key></Deleted>\
+            <Error><Key>mismatch</Key><Code>PreconditionFailed</Code><Message>mismatch</Message></Error>\
+            </DeleteResult>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/xml\r\ncontent-length: {}\r\n\r\n{xml}",
+            xml.len()
+        )
+        .into_bytes();
+        let capture = tokio::spawn(capture_one_request_with_response(listener, response));
+        let credential =
+            ActorCredential::generated("actor", "del-cond-user", "resource-1").expect("cred");
+        let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+            .await
+            .expect("client");
+
+        let result = client
+            .delete_objects_conditional(
+                "bucket",
+                &[
+                    crate::protocol::ports::ProtocolDeleteObjectEntry {
+                        key: "keep-match".to_string(),
+                        etag: None,
+                        last_modified_epoch_secs: Some(1_700_000_000),
+                        size: Some(21),
+                    },
+                    crate::protocol::ports::ProtocolDeleteObjectEntry {
+                        key: "mismatch".to_string(),
+                        etag: None,
+                        last_modified_epoch_secs: Some(1_700_000_001),
+                        size: Some(99),
+                    },
+                ],
+            )
+            .await
+            .expect("200 DeleteResult expected");
+        assert_eq!(result.deleted, vec!["keep-match".to_string()]);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.errors[0].key, "mismatch");
+        assert_eq!(result.errors[0].code, "PreconditionFailed");
+        let head = capture.await.expect("capture");
+        let line = head.lines().next().expect("request line");
+        assert!(
+            line.starts_with("POST /bucket") && line.contains("delete"),
+            "unexpected DeleteObjects request line: {line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn head_and_get_object_part_send_part_number_and_read_parts_count() {
+        let credential =
+            ActorCredential::generated("actor", "part-user", "resource-1").expect("cred");
+
+        let head_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let head_endpoint = format!("http://{}", head_listener.local_addr().expect("addr"));
+        let head_response = b"HTTP/1.1 206 Partial Content\r\nconnection: close\r\ncontent-length: 0\r\nx-amz-mp-parts-count: 2\r\n\r\n".to_vec();
+        let head_capture = tokio::spawn(capture_one_request_with_response(
+            head_listener,
+            head_response,
+        ));
+        let head_client = ProtocolS3Client::for_actor(&head_endpoint, "us-east-1", &credential)
+            .await
+            .expect("client");
+        let head_res = head_client
+            .head_object_part("bucket", "sparse-key", 2)
+            .await
+            .expect("HEAD partNumber=2");
+        assert_eq!(head_res.status, 206);
+        assert_eq!(head_res.content_length, 0);
+        assert_eq!(head_res.parts_count, Some(2));
+        assert!(head_res.body.is_empty());
+        let head_req = head_capture.await.expect("capture");
+        let head_line = head_req.lines().next().expect("head request line");
+        assert!(
+            head_line.starts_with("HEAD /bucket/sparse-key?") && head_line.contains("partNumber=2"),
+            "unexpected HeadObject part request line: {head_line}"
+        );
+
+        let get_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let get_endpoint = format!("http://{}", get_listener.local_addr().expect("addr"));
+        let get_response = b"HTTP/1.1 206 Partial Content\r\nconnection: close\r\ncontent-length: 5\r\nx-amz-mp-parts-count: 2\r\n\r\nhello".to_vec();
+        let get_capture = tokio::spawn(capture_one_request_with_response(
+            get_listener,
+            get_response,
+        ));
+        let get_client = ProtocolS3Client::for_actor(&get_endpoint, "us-east-1", &credential)
+            .await
+            .expect("client");
+        let get_res = get_client
+            .get_object_part("bucket", "sparse-key", 1)
+            .await
+            .expect("GET partNumber=1");
+        assert_eq!(get_res.status, 206);
+        assert_eq!(get_res.content_length, 5);
+        assert_eq!(get_res.parts_count, Some(2));
+        assert_eq!(get_res.body, b"hello");
+        let get_req = get_capture.await.expect("capture");
+        let get_line = get_req.lines().next().expect("get request line");
+        assert!(
+            get_line.starts_with("GET /bucket/sparse-key?") && get_line.contains("partNumber=1"),
+            "unexpected GetObject part request line: {get_line}"
+        );
     }
 }

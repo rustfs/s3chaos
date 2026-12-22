@@ -30,8 +30,9 @@ use crate::protocol::{
     cases::{CaseContext, ProtocolCaseExecution},
     catalog::{
         COMPAT_BUCKET_HEAD, COMPAT_BUCKET_LIST_CREATE_DELETE,
-        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE, COMPAT_LIST_OBJECTS_BASIC,
-        COMPAT_MULTI_OBJECT_DELETE, COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT,
+        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE, COMPAT_DELETE_OBJECTS_PRECONDITIONS,
+        COMPAT_LIST_OBJECTS_BASIC, COMPAT_MULTI_OBJECT_DELETE,
+        COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT, COMPAT_MULTIPART_SPARSE_TAIL_PART_READ,
         COMPAT_MULTIPART_UPLOAD_SMALL, COMPAT_OBJECT_CONDITIONAL_WRITES,
         COMPAT_OBJECT_COPY_SAME_BUCKET, COMPAT_OBJECT_PUT_GET_DELETE,
         COMPAT_VERSIONING_HEAD_REMOVAL, PUBLIC_ACCESS_BLOCK_ROUND_TRIP,
@@ -63,6 +64,10 @@ pub(crate) async fn run_compatibility_case(
             bucket::run_unsupported_subresource_delete(case_id, namer, registry, s3, &mut context)
                 .await
         }
+        COMPAT_DELETE_OBJECTS_PRECONDITIONS => {
+            object::run_delete_objects_preconditions(case_id, namer, registry, s3, &mut context)
+                .await
+        }
         COMPAT_LIST_OBJECTS_BASIC => {
             listing::run_objects_v2(case_id, namer, registry, s3, &mut context).await
         }
@@ -71,6 +76,9 @@ pub(crate) async fn run_compatibility_case(
         }
         COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT => {
             multipart::run_checksum_enforcement(case_id, namer, registry, s3, &mut context).await
+        }
+        COMPAT_MULTIPART_SPARSE_TAIL_PART_READ => {
+            multipart::run_sparse_tail_part_read(case_id, namer, registry, s3, &mut context).await
         }
         COMPAT_MULTIPART_UPLOAD_SMALL => {
             multipart::run_upload(case_id, namer, registry, s3, &mut context).await

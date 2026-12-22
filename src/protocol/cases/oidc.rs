@@ -26,8 +26,8 @@ use crate::protocol::{
         authz::{expect_access_denied, expect_eventual_value, expect_ok},
     },
     catalog::{
-        OIDC_CONSOLE_DISTRIBUTED, OIDC_CONSOLE_ISOLATION, OIDC_CONSOLE_LOGIN,
-        OIDC_WEB_IDENTITY_BASIC,
+        OIDC_CONFIG_UPDATE_PRESERVATION, OIDC_CONSOLE_DISTRIBUTED, OIDC_CONSOLE_ISOLATION,
+        OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC,
     },
     clients::{console_login, web_identity::oidc_parent},
     credentials::{ActorCredential, ExternalIdentityCredential, WebIdentityToken},
@@ -38,9 +38,11 @@ use crate::protocol::{
     },
     ports::{
         ActorS3ClientFactory, ProtocolBucketPort, ProtocolExternalIdentityPort,
-        ProtocolListingPort, ProtocolObjectPort, ProtocolPolicyAdminPort,
-        ProtocolWebIdentityRequest, ProtocolWebIdentityStsPort,
+        ProtocolListingPort, ProtocolObjectPort, ProtocolOidcConfigAdminPort,
+        ProtocolOidcProviderConfigUpdate, ProtocolPolicyAdminPort, ProtocolWebIdentityRequest,
+        ProtocolWebIdentityStsPort,
     },
+    reporting::{ProtocolAssertion, ProtocolAssertionClass, ProtocolExchangeSummary},
 };
 
 pub(crate) struct OidcCaseServices<'a, A, S, F> {
@@ -58,12 +60,14 @@ pub(crate) async fn run_oidc_case<A, S, F>(
     services: OidcCaseServices<'_, A, S, F>,
 ) -> ProtocolCaseExecution
 where
-    A: ProtocolPolicyAdminPort,
+    A: ProtocolPolicyAdminPort + ProtocolOidcConfigAdminPort,
     S: ProtocolBucketPort + ProtocolObjectPort,
     F: ActorS3ClientFactory,
 {
     let mut context = oidc_context(case_id);
-    let result = if matches!(
+    let result = if case_id == OIDC_CONFIG_UPDATE_PRESERVATION {
+        run_config_update_preservation(case_id, &services, &mut context).await
+    } else if matches!(
         case_id,
         OIDC_WEB_IDENTITY_BASIC
             | OIDC_CONSOLE_LOGIN
@@ -75,6 +79,198 @@ where
         Err(anyhow!("unsupported OIDC case {case_id}"))
     };
     context.finish(result)
+}
+
+fn record_oidc_admin_ok(
+    context: &mut CaseContext,
+    method: &str,
+    operation: &str,
+    provider_id: &str,
+) {
+    context.assertions.push(ProtocolAssertion {
+        actor_id: "admin".to_string(),
+        actor_source: ProtocolActorSource::Admin,
+        grant_source: ProtocolGrantSource::AdminCredential,
+        policy_effect: ProtocolPolicyEffect::Allow,
+        operation: operation.to_string(),
+        bucket: provider_id.to_string(),
+        object_key: None,
+        expected: ProtocolAssertionClass::Ok,
+        actual: ProtocolAssertionClass::Ok,
+        raw_error_code: None,
+        expected_http_status: Some(200),
+        http_status: Some(200),
+        request_id: None,
+        retry_count: 0,
+        elapsed_millis: 0,
+        phase: context.current_phase.clone(),
+        eventual_consistency: None,
+        exchange: ProtocolExchangeSummary {
+            method: method.to_string(),
+            resource: format!("/rustfs/admin/v3/oidc/config/{provider_id}"),
+            allowed_response_headers: BTreeMap::new(),
+            status: Some(200),
+            s3_error_code: None,
+            request_id: None,
+            duration_millis: 0,
+        },
+    });
+}
+
+/// Verifies that updating an OIDC provider config without specifying `allowed_groups`,
+/// `allowed_groups_claim`, `issuer`, or `hide_from_ui` preserves all four fields intact.
+async fn run_config_update_preservation<A, S, F>(
+    case_id: &str,
+    services: &OidcCaseServices<'_, A, S, F>,
+    context: &mut CaseContext,
+) -> Result<()>
+where
+    A: ProtocolOidcConfigAdminPort,
+{
+    let provider_id = services.namer.iam_user(case_id, 0)?;
+    let base_issuer = services
+        .external_identity
+        .coordinates()
+        .issuer
+        .trim_end_matches('/')
+        .to_string();
+    let config_url = format!("{base_issuer}/.well-known/openid-configuration");
+    let expected_groups = vec!["platform-admins".to_string(), "storage-ops".to_string()];
+    let expected_groups_claim = Some("groups".to_string());
+    let expected_issuer = Some(format!("{base_issuer}/preservation-check"));
+    let expected_hide_from_ui = Some(true);
+
+    let initial = ProtocolOidcProviderConfigUpdate {
+        enabled: true,
+        display_name: "S3Chaos OIDC Preservation Initial".to_string(),
+        config_url: config_url.clone(),
+        client_id: "s3chaos-oidc-preservation-client".to_string(),
+        scopes: vec!["openid".to_string(), "profile".to_string()],
+        allowed_groups: Some(expected_groups.clone()),
+        allowed_groups_claim: expected_groups_claim.clone(),
+        issuer: expected_issuer.clone(),
+        hide_from_ui: expected_hide_from_ui,
+    };
+
+    context.current_phase = "assertion".to_string();
+    services
+        .admin
+        .put_oidc_provider_config(&provider_id, &initial)
+        .await
+        .map_err(|err| anyhow!("create disposable OIDC provider {provider_id} failed: {err}"))?;
+    record_oidc_admin_ok(context, "PUT", "put-oidc-config-create", &provider_id);
+
+    let check_result: Result<()> = async {
+        let before = services
+            .admin
+            .get_oidc_config()
+            .await
+            .map_err(|err| anyhow!("get OIDC config before update failed: {err}"))?;
+        let created = before
+            .iter()
+            .find(|entry| entry.provider_id == provider_id)
+            .ok_or_else(|| {
+                anyhow!("created OIDC provider {provider_id} missing from GET /oidc/config")
+            })?;
+        ensure!(
+            created.allowed_groups == expected_groups
+                && created.allowed_groups_claim == expected_groups_claim
+                && created.issuer == expected_issuer
+                && created.hide_from_ui == expected_hide_from_ui,
+            "initial OIDC provider {provider_id} did not store expected fields: {created:?}"
+        );
+        record_oidc_admin_ok(
+            context,
+            "GET",
+            "get-oidc-config-before-update",
+            &provider_id,
+        );
+
+        let partial_update = ProtocolOidcProviderConfigUpdate {
+            enabled: true,
+            display_name: "S3Chaos OIDC Preservation Updated".to_string(),
+            config_url,
+            client_id: "s3chaos-oidc-preservation-client".to_string(),
+            scopes: vec!["openid".to_string(), "profile".to_string()],
+            allowed_groups: None,
+            allowed_groups_claim: None,
+            issuer: None,
+            hide_from_ui: None,
+        };
+        services
+            .admin
+            .put_oidc_provider_config(&provider_id, &partial_update)
+            .await
+            .map_err(|err| {
+                anyhow!("partial update of OIDC provider {provider_id} failed: {err}")
+            })?;
+        record_oidc_admin_ok(
+            context,
+            "PUT",
+            "put-oidc-config-partial-update",
+            &provider_id,
+        );
+
+        let after = services
+            .admin
+            .get_oidc_config()
+            .await
+            .map_err(|err| anyhow!("get OIDC config after update failed: {err}"))?;
+        let updated = after
+            .iter()
+            .find(|entry| entry.provider_id == provider_id)
+            .ok_or_else(|| {
+                anyhow!("updated OIDC provider {provider_id} missing from GET /oidc/config")
+            })?;
+        ensure!(
+            updated.display_name == "S3Chaos OIDC Preservation Updated",
+            "OIDC partial update did not persist display_name: {:?}",
+            updated.display_name
+        );
+        ensure!(
+            updated.allowed_groups == expected_groups,
+            "OIDC partial update dropped or altered allowed_groups: expected {:?}, got {:?}",
+            expected_groups,
+            updated.allowed_groups
+        );
+        ensure!(
+            updated.allowed_groups_claim == expected_groups_claim,
+            "OIDC partial update dropped or altered allowed_groups_claim: expected {:?}, got {:?}",
+            expected_groups_claim,
+            updated.allowed_groups_claim
+        );
+        ensure!(
+            updated.issuer == expected_issuer,
+            "OIDC partial update dropped or altered issuer: expected {:?}, got {:?}",
+            expected_issuer,
+            updated.issuer
+        );
+        ensure!(
+            updated.hide_from_ui == expected_hide_from_ui,
+            "OIDC partial update dropped or altered hide_from_ui: expected {:?}, got {:?}",
+            expected_hide_from_ui,
+            updated.hide_from_ui
+        );
+        record_oidc_admin_ok(context, "GET", "get-oidc-config-after-update", &provider_id);
+        Ok(())
+    }
+    .await;
+
+    let cleanup_result = services
+        .admin
+        .delete_oidc_provider_config(&provider_id)
+        .await
+        .map_err(|err| anyhow!("cleanup disposable OIDC provider {provider_id} failed: {err}"));
+    if cleanup_result.is_ok() {
+        record_oidc_admin_ok(
+            context,
+            "DELETE",
+            "delete-oidc-config-cleanup",
+            &provider_id,
+        );
+    }
+    check_result?;
+    cleanup_result
 }
 
 fn oidc_context(case_id: &str) -> CaseContext {
@@ -664,7 +860,7 @@ fn readonly_policy(bucket: &str) -> Result<String> {
 mod tests {
     use super::{OidcCaseServices, run_oidc_case};
     use crate::protocol::{
-        catalog::{OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC},
+        catalog::{OIDC_CONFIG_UPDATE_PRESERVATION, OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC},
         credentials::{ActorCredential, ExternalIdentityCredential, WebIdentityToken},
         fixture::{
             naming::ProtocolResourceNamer,
@@ -675,8 +871,9 @@ mod tests {
             ProtocolExternalIdentityCoordinates, ProtocolExternalIdentityError,
             ProtocolExternalIdentityPort, ProtocolExternalIdentityProviderInfo,
             ProtocolListObjectsResult, ProtocolListingPort, ProtocolObjectPort,
-            ProtocolPolicyAdminPort, ProtocolS3Error, ProtocolStsError, ProtocolWebIdentityRequest,
-            ProtocolWebIdentityStsPort,
+            ProtocolOidcConfigAdminPort, ProtocolOidcProviderConfig,
+            ProtocolOidcProviderConfigUpdate, ProtocolPolicyAdminPort, ProtocolS3Error,
+            ProtocolStsError, ProtocolWebIdentityRequest, ProtocolWebIdentityStsPort,
         },
         reporting::ProtocolCaseStatus,
         suite_plan::TargetFingerprint,
@@ -694,6 +891,8 @@ mod tests {
         allow_peer_read: bool,
         policies: BTreeSet<String>,
         subjects: BTreeSet<String>,
+        oidc_providers: BTreeMap<String, ProtocolOidcProviderConfig>,
+        drop_oidc_preserved_field: Option<&'static str>,
     }
 
     #[derive(Clone, Default)]
@@ -778,6 +977,83 @@ mod tests {
             _is_group: bool,
         ) -> Result<bool, ProtocolAdminError> {
             Ok(false)
+        }
+    }
+
+    #[async_trait]
+    impl ProtocolOidcConfigAdminPort for FakeAdmin {
+        async fn get_oidc_config(
+            &self,
+        ) -> std::result::Result<Vec<ProtocolOidcProviderConfig>, ProtocolAdminError> {
+            Ok(self
+                .state
+                .lock()
+                .expect("state")
+                .oidc_providers
+                .values()
+                .cloned()
+                .collect())
+        }
+
+        async fn put_oidc_provider_config(
+            &self,
+            provider_id: &str,
+            update: &ProtocolOidcProviderConfigUpdate,
+        ) -> std::result::Result<(), ProtocolAdminError> {
+            let mut state = self.state.lock().expect("state");
+            let existing = state.oidc_providers.get(provider_id).cloned();
+            let drop_field = state.drop_oidc_preserved_field;
+            let allowed_groups = match (&update.allowed_groups, existing.as_ref()) {
+                (Some(groups), _) => groups.clone(),
+                (None, Some(prev)) if drop_field != Some("allowed_groups") => {
+                    prev.allowed_groups.clone()
+                }
+                _ => Vec::new(),
+            };
+            let allowed_groups_claim = match (&update.allowed_groups_claim, existing.as_ref()) {
+                (Some(claim), _) => Some(claim.clone()),
+                (None, Some(prev)) if drop_field != Some("allowed_groups_claim") => {
+                    prev.allowed_groups_claim.clone()
+                }
+                _ => None,
+            };
+            let issuer = match (&update.issuer, existing.as_ref()) {
+                (Some(issuer), _) => Some(issuer.clone()),
+                (None, Some(prev)) if drop_field != Some("issuer") => prev.issuer.clone(),
+                _ => None,
+            };
+            let hide_from_ui = match (update.hide_from_ui, existing.as_ref()) {
+                (Some(hide), _) => Some(hide),
+                (None, Some(prev)) if drop_field != Some("hide_from_ui") => prev.hide_from_ui,
+                _ => None,
+            };
+            state.oidc_providers.insert(
+                provider_id.to_string(),
+                ProtocolOidcProviderConfig {
+                    provider_id: provider_id.to_string(),
+                    enabled: update.enabled,
+                    display_name: update.display_name.clone(),
+                    config_url: update.config_url.clone(),
+                    client_id: update.client_id.clone(),
+                    allowed_groups,
+                    allowed_groups_claim,
+                    issuer,
+                    hide_from_ui,
+                },
+            );
+            Ok(())
+        }
+
+        async fn delete_oidc_provider_config(
+            &self,
+            provider_id: &str,
+        ) -> std::result::Result<(), ProtocolAdminError> {
+            self.state
+                .lock()
+                .expect("state")
+                .oidc_providers
+                .remove(provider_id);
+            Ok(())
         }
     }
 
@@ -1511,6 +1787,94 @@ mod tests {
                     context.assertions[2].exchange.allowed_response_headers["x-s3chaos-backend"],
                     "b"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_config_update_preservation_passes_and_detects_each_dropped_field() {
+        for drop_field in [
+            None,
+            Some("allowed_groups"),
+            Some("allowed_groups_claim"),
+            Some("issuer"),
+            Some("hide_from_ui"),
+        ] {
+            let state = Arc::new(Mutex::new(State {
+                drop_oidc_preserved_field: drop_field,
+                ..State::default()
+            }));
+            let admin = FakeAdmin {
+                state: state.clone(),
+            };
+            let admin_s3 = FakeS3 {
+                state: state.clone(),
+                actor: None,
+            };
+            let external_identity = FakeExternalIdentity {
+                issuer: "https://idp.example/realms/ci".to_string(),
+                state: state.clone(),
+            };
+            let actor_clients = FakeActorClients {
+                state: state.clone(),
+            };
+            let namer = ProtocolResourceNamer::new("s3c", "s3chaos", "run").expect("namer");
+            let fingerprint = TargetFingerprint::new(
+                "http://127.0.0.1:9000",
+                "us-east-1",
+                "deployment",
+                None,
+                None,
+            )
+            .expect("fingerprint");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut registry =
+                ResourceRegistry::create(dir.path(), "run", fingerprint).expect("registry");
+
+            let execution = run_oidc_case(
+                OIDC_CONFIG_UPDATE_PRESERVATION,
+                &mut registry,
+                OidcCaseServices {
+                    namer: &namer,
+                    admin: &admin,
+                    admin_s3: &admin_s3,
+                    external_identity: &external_identity,
+                    web_identity_sts: &FakeWebIdentitySts,
+                    actor_clients: &actor_clients,
+                },
+            )
+            .await;
+
+            assert!(
+                state.lock().expect("state").oidc_providers.is_empty(),
+                "disposable OIDC provider must always be deleted even after failure ({drop_field:?})"
+            );
+            match drop_field {
+                None => {
+                    assert_eq!(
+                        execution.report.status,
+                        ProtocolCaseStatus::Passed,
+                        "{:?}",
+                        execution.report.failure
+                    );
+                    assert_eq!(execution.report.assertions.len(), 5);
+                }
+                Some(field) => {
+                    assert_eq!(
+                        execution.report.status,
+                        ProtocolCaseStatus::Failed,
+                        "dropping {field} must fail OIDC preservation case"
+                    );
+                    assert!(
+                        execution
+                            .report
+                            .failure
+                            .as_deref()
+                            .is_some_and(|message| message.contains(field)),
+                        "failure for dropped {field} should name field: {:?}",
+                        execution.report.failure
+                    );
+                }
             }
         }
     }

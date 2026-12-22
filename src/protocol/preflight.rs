@@ -708,7 +708,8 @@ mod tests {
             ProtocolAdminServerPort, ProtocolAssumeRoleRequest, ProtocolAuthorizationPort,
             ProtocolBucketConfigPort, ProtocolBucketPort, ProtocolGroupAdminPort,
             ProtocolIdentityAdminPort, ProtocolListObjectsResult, ProtocolListingPort,
-            ProtocolObjectPort, ProtocolObjectVersion, ProtocolPolicyAdminPort,
+            ProtocolObjectPort, ProtocolObjectVersion, ProtocolOidcConfigAdminPort,
+            ProtocolOidcProviderConfig, ProtocolOidcProviderConfigUpdate, ProtocolPolicyAdminPort,
             ProtocolPublicAccessBlock, ProtocolS3CleanupPort, ProtocolS3Error, ProtocolServerInfo,
             ProtocolSessionAdminPort, ProtocolStsError, ProtocolStsPort, ProtocolVersioningPort,
         },
@@ -1126,6 +1127,28 @@ mod tests {
             _provider: &str,
         ) -> Result<Vec<String>, ProtocolAdminError> {
             FakeAdmin::sts_sessions_with_parent(self, parent_access_key).await
+        }
+    }
+
+    #[async_trait]
+    impl ProtocolOidcConfigAdminPort for FakeAdmin {
+        async fn get_oidc_config(
+            &self,
+        ) -> Result<Vec<ProtocolOidcProviderConfig>, ProtocolAdminError> {
+            Ok(Vec::new())
+        }
+        async fn put_oidc_provider_config(
+            &self,
+            _provider_id: &str,
+            _update: &ProtocolOidcProviderConfigUpdate,
+        ) -> Result<(), ProtocolAdminError> {
+            Ok(())
+        }
+        async fn delete_oidc_provider_config(
+            &self,
+            _provider_id: &str,
+        ) -> Result<(), ProtocolAdminError> {
+            Ok(())
         }
     }
 

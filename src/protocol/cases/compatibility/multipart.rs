@@ -341,3 +341,198 @@ pub(super) async fn run_checksum_enforcement(
     mark_multipart_upload_completed(registry, &upload_fixture)?;
     Ok(())
 }
+
+const SPARSE_PART2_SIZE: usize = 5 * 1024 * 1024;
+
+fn deterministic_sparse_part_body(size: usize) -> Vec<u8> {
+    const PATTERN: &[u8] = b"rustfs-sparse-multipart-part2-pattern-";
+    let mut body = Vec::with_capacity(size);
+    while body.len() < size {
+        let remaining = size - body.len();
+        body.extend_from_slice(&PATTERN[..remaining.min(PATTERN.len())]);
+    }
+    body
+}
+
+/// Verifies sparse multipart uploads (`[Part 2, Part 5]`) with a 0-byte tail part and
+/// ordinal `GET`/`HEAD ?partNumber=N` read integrity.
+pub(super) async fn run_sparse_tail_part_read(
+    case_id: &str,
+    namer: &ProtocolResourceNamer,
+    registry: &mut ResourceRegistry,
+    s3: &(
+         impl ProtocolBucketPort
+         + ProtocolMultipartPort
+         + ProtocolObjectPort
+         + ProtocolCompatibilityRegressionPort
+     ),
+    context: &mut CaseContext,
+) -> Result<()> {
+    let bucket = namer.bucket(case_id, 0)?;
+    let bucket_fixture = create_s3_bucket(case_id, &bucket, registry, s3).await?;
+    let key = format!("cases/{case_id}/sparse-tail-multipart");
+    let object_fixture = plan_object_prefix(case_id, &bucket, &bucket_fixture, registry)?;
+    let upload_fixture =
+        create_multipart_upload(case_id, &bucket, &key, &bucket_fixture, registry, s3).await?;
+    let part2_body = deterministic_sparse_part_body(SPARSE_PART2_SIZE);
+
+    context.current_phase = "assertion".to_string();
+
+    let etag_part2 = expect_eventual_value(
+        context,
+        "admin",
+        "upload-sparse-part-2",
+        &bucket,
+        Some(&key),
+        || s3.upload_part(&bucket, &key, &upload_fixture.upload_id, 2, &part2_body),
+    )
+    .await?;
+    let etag_part5 = expect_eventual_value(
+        context,
+        "admin",
+        "upload-sparse-part-5-zero-byte-tail",
+        &bucket,
+        Some(&key),
+        || s3.upload_part(&bucket, &key, &upload_fixture.upload_id, 5, &[]),
+    )
+    .await?;
+
+    let parts = [
+        ProtocolCompletedPart {
+            part_number: 2,
+            etag: etag_part2,
+        },
+        ProtocolCompletedPart {
+            part_number: 5,
+            etag: etag_part5,
+        },
+    ];
+    expect_eventual_ok(
+        context,
+        "admin",
+        "complete-sparse-multipart-upload",
+        &bucket,
+        Some(&key),
+        || s3.complete_multipart_upload(&bucket, &key, &upload_fixture.upload_id, &parts),
+    )
+    .await?;
+    mark_multipart_upload_completed(registry, &upload_fixture)?;
+    mark_object_prefix_created(registry, &object_fixture)?;
+
+    let full_body = expect_eventual_value(
+        context,
+        "admin",
+        "get-sparse-multipart-full-object",
+        &bucket,
+        Some(&key),
+        || s3.get_object(&bucket, &key),
+    )
+    .await?;
+    ensure!(
+        full_body == part2_body,
+        "full GET on sparse [Part 2, Part 5(0B)] object returned {} bytes instead of exact Part 2 payload",
+        full_body.len()
+    );
+
+    // Ordinal partNumber=1 maps to uploaded Part 2 (5 MiB), PartsCount=2.
+    let head_part1 = expect_eventual_value(
+        context,
+        "admin",
+        "head-sparse-multipart-part-1",
+        &bucket,
+        Some(&key),
+        || s3.head_object_part(&bucket, &key, 1),
+    )
+    .await?;
+    ensure!(
+        matches!(head_part1.status, 200 | 206)
+            && head_part1.content_length == part2_body.len() as i64
+            && head_part1.parts_count == Some(2),
+        "HEAD ?partNumber=1 mismatch: status={} len={} parts_count={:?}",
+        head_part1.status,
+        head_part1.content_length,
+        head_part1.parts_count
+    );
+    let get_part1 = expect_eventual_value(
+        context,
+        "admin",
+        "get-sparse-multipart-part-1",
+        &bucket,
+        Some(&key),
+        || s3.get_object_part(&bucket, &key, 1),
+    )
+    .await?;
+    ensure!(
+        matches!(get_part1.status, 200 | 206)
+            && get_part1.content_length == part2_body.len() as i64
+            && get_part1.parts_count == Some(2)
+            && get_part1.body == part2_body,
+        "GET ?partNumber=1 mismatch: status={} content_length={} body_len={} parts_count={:?}",
+        get_part1.status,
+        get_part1.content_length,
+        get_part1.body.len(),
+        get_part1.parts_count
+    );
+
+    // Ordinal partNumber=2 maps to uploaded 0-byte tail Part 5, PartsCount=2.
+    let head_part2 = expect_eventual_value(
+        context,
+        "admin",
+        "head-sparse-multipart-part-2-zero-tail",
+        &bucket,
+        Some(&key),
+        || s3.head_object_part(&bucket, &key, 2),
+    )
+    .await?;
+    ensure!(
+        matches!(head_part2.status, 200 | 206)
+            && head_part2.content_length == 0
+            && head_part2.parts_count == Some(2),
+        "HEAD ?partNumber=2 (0-byte tail) mismatch: status={} len={} parts_count={:?}",
+        head_part2.status,
+        head_part2.content_length,
+        head_part2.parts_count
+    );
+    let get_part2 = expect_eventual_value(
+        context,
+        "admin",
+        "get-sparse-multipart-part-2-zero-tail",
+        &bucket,
+        Some(&key),
+        || s3.get_object_part(&bucket, &key, 2),
+    )
+    .await?;
+    ensure!(
+        matches!(get_part2.status, 200 | 206)
+            && get_part2.content_length == 0
+            && get_part2.parts_count == Some(2)
+            && get_part2.body.is_empty(),
+        "GET ?partNumber=2 (0-byte tail) mismatch: status={} content_length={} body_len={} parts_count={:?}",
+        get_part2.status,
+        get_part2.content_length,
+        get_part2.body.len(),
+        get_part2.parts_count
+    );
+
+    // Out-of-range part numbers (ordinal 3 and raw uploaded PartNumber 5) must fail cleanly.
+    for invalid_part in [3, 5] {
+        let err = match s3.get_object_part(&bucket, &key, invalid_part).await {
+            Ok(unexpected) => anyhow::bail!(
+                "GET ?partNumber={invalid_part} unexpectedly succeeded (status={} len={}) for 2-part sparse upload",
+                unexpected.status,
+                unexpected.body.len()
+            ),
+            Err(error) => error,
+        };
+        ensure!(
+            matches!(err.status, Some(400 | 416))
+                && matches!(
+                    err.code.as_str(),
+                    "InvalidPartNumber" | "InvalidRange" | "InvalidArgument" | "InvalidRequest"
+                ),
+            "GET ?partNumber={invalid_part} returned unexpected error: {err}"
+        );
+    }
+
+    Ok(())
+}

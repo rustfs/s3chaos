@@ -476,3 +476,32 @@ class EvidenceTests(unittest.TestCase):
                 self.assertTrue(check_nodes(data, dict(name=label), history))
                 with patch.dict(history[1], endpoint=nodes[0]):
                     self.assertFalse(check_nodes(data, dict(name=label), history))
+
+    def test_delete_preconditions_and_sparse_multipart_evidence_checks(self):
+        nodes = NODES[:2]
+        data = dict(endpoints=nodes)
+        mismatch_calls = [
+            call(nodes[0], 'put_object'), call(nodes[0], 'put_object'),
+            call(nodes[-1], 'head_object'), call(nodes[-1], 'head_object'),
+            call(nodes[-1], 'delete_objects'),
+            call(nodes[0], 'get_object'), call(nodes[-1], 'get_object'),
+        ]
+        self.assertTrue(check_nodes(data, dict(name='delete-preconditions/mismatch-preserved'), mismatch_calls))
+        self.assertFalse(check_nodes(data, dict(name='delete-preconditions/mismatch-preserved'), mismatch_calls[:-1]))
+
+        sparse_calls = [
+            call(nodes[0], 'create_multipart_upload'),
+            call(nodes[0], 'upload_part', params=dict(PartNumber=2)),
+            call(nodes[-1], 'upload_part', params=dict(PartNumber=5)),
+            call(nodes[-1], 'complete_multipart_upload'),
+            call(nodes[0], 'get_object', params={}),
+            call(nodes[-1], 'get_object', params={}),
+            call(nodes[0], 'head_object', http_status=206, params=dict(PartNumber=1)),
+            call(nodes[0], 'get_object', http_status=206, params=dict(PartNumber=1)),
+            call(nodes[-1], 'head_object', http_status=206, params=dict(PartNumber=2)),
+            call(nodes[-1], 'get_object', http_status=206, params=dict(PartNumber=2)),
+            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPartNumber', params=dict(PartNumber=3)),
+            call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPartNumber', params=dict(PartNumber=5)),
+        ]
+        self.assertTrue(check_nodes(data, dict(name='multipart-sparse/upload-and-part-reads'), sparse_calls))
+        self.assertFalse(check_nodes(data, dict(name='multipart-sparse/upload-and-part-reads'), sparse_calls[:-1]))

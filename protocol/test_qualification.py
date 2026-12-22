@@ -301,7 +301,7 @@ time.sleep(5)
         self.assertEqual({s["id"] for s in release if s["domain"] == "s3"}, {"s3-" + k for k in S3})
         self.assertTrue({"vectors-" + k for k in VECTORS} <= ids)
         self.assertTrue({"tables-race", "distributed-outage", "distributed-control", "mixed", "data-smoke"} <= ids)
-        self.assertEqual(len(q.selected(self.cases, "oidc")), 13)
+        self.assertEqual(len(q.selected(self.cases, "oidc")), 14)
         for c in self.cases.values():
             self.assertIn(c["profile"], q.PROFILES)
             self.assertTrue(c["goal"] and c["resources"] and c["cleanup"])

@@ -303,3 +303,129 @@ class LoggingTests(unittest.TestCase):
                 self.assertEqual(len(evidence['disabled']), 2)
                 self.assertEqual(evidence['destination']['cleanup'], 'failed' if fault == 'cleanup' else 'passed')
                 target.client.close.assert_called_once()
+
+
+class DeletePreconditionsAndSparsePartTests(unittest.TestCase):
+    def test_delete_objects_batch_preconditions_preserve_mismatch_and_delete_match(self):
+        from datetime import datetime, timezone
+
+        for fault in ('none', 'ignore-preconditions', 'delete-on-rejected', 'wrong-error-code'):
+            with self.subTest(fault=fault):
+                mtime_a = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+                mtime_b = datetime(2026, 1, 1, 12, 5, 0, tzinfo=timezone.utc)
+                store = {}
+
+                def handle(op, **params):
+                    if op == 'put_object':
+                        key = params['Key']
+                        store[key] = (params['Body'], mtime_a if key.endswith('alpha') else mtime_b)
+                        return reply(ETag=f'"{key}"')
+                    if op == 'head_object':
+                        body, mtime = store[params['Key']]
+                        return reply(ContentLength=len(body), LastModified=mtime, ETag=f'"{params["Key"]}"')
+                    if op == 'get_object':
+                        key = params['Key']
+                        if key not in store:
+                            if 404 not in params.get('allow', ()):
+                                raise SmokeFailure('get_object unexpected HTTP 404 (NoSuchKey)')
+                            return reply(404, 'NoSuchKey')
+                        body, _ = store[key]
+                        return reply(Body=BytesIO(body), ContentLength=len(body), ETag=f'"{key}"')
+                    if op == 'delete_objects':
+                        deleted, errors = [], []
+                        for item in params['Delete']['Objects']:
+                            key = item['Key']
+                            if key not in store:
+                                deleted.append({'Key': key})
+                                continue
+                            body, mtime = store[key]
+                            matches = (item.get('LastModifiedTime') == mtime
+                                       and item.get('Size') == len(body))
+                            if matches or fault == 'ignore-preconditions':
+                                del store[key]
+                                deleted.append({'Key': key})
+                            else:
+                                if fault == 'delete-on-rejected':
+                                    del store[key]
+                                code = 'AccessDenied' if fault == 'wrong-error-code' else 'PreconditionFailed'
+                                errors.append({'Key': key, 'Code': code})
+                        return reply(Deleted=deleted, Errors=errors)
+                    raise AssertionError(f'unexpected op {op}')
+
+                nodes = [SimpleNamespace(endpoint=f'http://n{i}', call=Mock(side_effect=handle)) for i in range(2)]
+                checks = []
+
+                @contextmanager
+                def check(name):
+                    row = {'name': name}
+                    checks.append(row)
+                    yield row
+
+                if fault == 'none':
+                    conditional.delete_objects_preconditions(nodes, SimpleNamespace(seed=7), check)
+                    self.assertEqual([c['name'] for c in checks], [
+                        'delete-preconditions/mismatch-preserved',
+                        'delete-preconditions/mixed-and-matching',
+                    ])
+                    self.assertEqual(store, {})
+                else:
+                    with self.assertRaises(SmokeFailure):
+                        conditional.delete_objects_preconditions(nodes, SimpleNamespace(seed=7), check)
+
+    def test_sparse_multipart_zero_byte_tail_ordinal_part_reads(self):
+        for fault in ('none', 'raw-part-number-lookup', 'reject-zero-tail', 'wrong-parts-count'):
+            with self.subTest(fault=fault):
+                uploads = {}
+                completed = {}
+
+                def handle(op, **params):
+                    if op == 'create_multipart_upload':
+                        uploads['u1'] = {}
+                        return reply(UploadId='u1')
+                    if op == 'upload_part':
+                        uploads[params['UploadId']][params['PartNumber']] = params['Body']
+                        return reply(ETag=f'"p{params["PartNumber"]}"')
+                    if op == 'complete_multipart_upload':
+                        parts = [(p['PartNumber'], uploads[params['UploadId']][p['PartNumber']])
+                                 for p in params['MultipartUpload']['Parts']]
+                        completed[params['Key']] = parts
+                        return reply(ETag='"complete"')
+                    if op in ('head_object', 'get_object'):
+                        parts = completed[params['Key']]
+                        part_num = params.get('PartNumber')
+                        if part_num is None:
+                            whole = b''.join(body for _, body in parts)
+                            return reply(Body=BytesIO(whole), ContentLength=len(whole), ETag='"complete"')
+                        if fault == 'raw-part-number-lookup':
+                            match = next((body for num, body in parts if num == part_num), None)
+                        else:
+                            match = parts[part_num - 1][1] if 1 <= part_num <= len(parts) else None
+                        if match is None:
+                            return reply(400, 'InvalidPartNumber')
+                        if fault == 'reject-zero-tail' and len(match) == 0:
+                            return reply(416, 'InvalidRange')
+                        parts_count = len(parts) + 1 if fault == 'wrong-parts-count' else len(parts)
+                        res = reply(206, ContentLength=len(match), PartsCount=parts_count, ETag='"complete"')
+                        if op == 'get_object':
+                            res['Body'] = BytesIO(match)
+                        return res
+                    raise AssertionError(f'unexpected op {op}')
+
+                nodes = [SimpleNamespace(endpoint=f'http://n{i}', call=Mock(side_effect=handle)) for i in range(2)]
+                checks = []
+
+                @contextmanager
+                def check(name):
+                    row = {'name': name}
+                    checks.append(row)
+                    yield row
+
+                with patch.object(multipart, 'MIB', 64):
+                    if fault == 'none':
+                        multipart.sparse_tail_part_read(nodes, SimpleNamespace(seed=11), check)
+                        self.assertEqual(checks[0]['uploaded_parts'], [2, 5])
+                        self.assertEqual(checks[0]['parts_count'], 2)
+                        self.assertEqual(checks[0]['part2_size'], 0)
+                    else:
+                        with self.assertRaises(SmokeFailure):
+                            multipart.sparse_tail_part_read(nodes, SimpleNamespace(seed=11), check)

@@ -94,10 +94,11 @@ class Node:
         fields = ('Bucket', 'Key', 'VersionId', 'IfMatch', 'IfNoneMatch', 'Range', 'UploadId',
                   'PartNumber', 'Prefix', 'Delimiter', 'MaxKeys', 'ChecksumSHA256', 'CopySource', 'Delete',
                   'MultipartUpload', 'VersioningConfiguration', 'ServerSideEncryption', 'BucketLoggingStatus')
+        expected_codes = expected if isinstance(expected, tuple) else (expected,)
         record = self.local.record = {
             'operation_id': uuid4().hex, 'operation': operation, 'endpoint': self.endpoint,
             'params': {k: args[k] for k in fields if k in args},
-            'expected_status': [expected, *allow], 'started_at': now(), 'outcome': 'unknown',
+            'expected_status': [*expected_codes, *allow], 'started_at': now(), 'outcome': 'unknown',
         }
         if isinstance(args.get('Body'), bytes):
             record['body_sha256'] = checksum(args['Body'])
@@ -115,12 +116,13 @@ class Node:
             record.update(http_status=http, code=code, request_id=meta.get('RequestId'),
                           retries=meta.get('RetryAttempts'),
                           response={k: reply[k] for k in ('VersionId', 'ETag', 'DeleteMarker', 'UploadId',
-                                                          'ChecksumSHA256', 'ContentLength', 'LoggingEnabled') if k in reply})
-            if (http == expected and 'Error' not in reply) or (http == 304 and http in allow):
+                                                          'ChecksumSHA256', 'ContentLength', 'PartsCount',
+                                                          'LoggingEnabled') if k in reply})
+            if (http in expected_codes and 'Error' not in reply) or (http == 304 and http in allow):
                 record['outcome'] = 'acknowledged'
             elif isinstance(http, int) and 400 <= http < 500 and http != 408:
                 record['outcome'] = 'rejected'
-            require((http == expected and 'Error' not in reply) or (http in allow and 'Error' in reply),
+            require((http in expected_codes and 'Error' not in reply) or (http in allow and 'Error' in reply),
                     f'{operation} unexpected HTTP {http} ({code})')
             require(record['retries'] == 0 and record['request_id'] and 'sent_ns' in record,
                     f'{operation} missing request evidence or retried')

@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 use crate::protocol::credentials::{ActorCredential, AdminCredentials};
 use crate::protocol::ports::{
     ProtocolAdminCleanupPort, ProtocolAdminError, ProtocolAdminServerPort, ProtocolGroupAdminPort,
-    ProtocolIdentityAdminPort, ProtocolPolicyAdminPort, ProtocolServerInfo,
+    ProtocolIdentityAdminPort, ProtocolOidcConfigAdminPort, ProtocolOidcProviderConfig,
+    ProtocolOidcProviderConfigUpdate, ProtocolPolicyAdminPort, ProtocolServerInfo,
     ProtocolSessionAdminPort,
 };
 
@@ -49,6 +50,12 @@ struct ServerInfoPayload {
     deployment_id: Option<String>,
     mode: Option<String>,
     region: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcConfigEnvelope {
+    #[serde(default)]
+    providers: Vec<ProtocolOidcProviderConfig>,
 }
 
 impl RustfsAdminClient {
@@ -299,6 +306,56 @@ impl RustfsAdminClient {
         }
     }
 
+    fn oidc_provider_path(&self, provider_id: &str) -> AdminResult<String> {
+        let mut url = reqwest::Url::parse(&format!(
+            "{}{}{}",
+            self.endpoint, ADMIN_PREFIX, "/oidc/config/"
+        ))
+        .map_err(|_| ProtocolAdminError::protocol("InvalidOidcProviderUrl"))?;
+        url.path_segments_mut()
+            .map_err(|_| ProtocolAdminError::protocol("InvalidOidcProviderUrl"))?
+            .pop_if_empty()
+            .push(provider_id);
+        url.path()
+            .strip_prefix(ADMIN_PREFIX)
+            .map(str::to_string)
+            .ok_or_else(|| ProtocolAdminError::protocol("InvalidOidcProviderUrl"))
+    }
+
+    pub async fn get_oidc_config(&self) -> AdminResult<Vec<ProtocolOidcProviderConfig>> {
+        let response = self
+            .request(Method::GET, "/oidc/config", &[], Vec::new(), None)
+            .await?;
+        let envelope: OidcConfigEnvelope = serde_json::from_slice(&response)
+            .map_err(|_| ProtocolAdminError::protocol("InvalidOidcConfigResponse"))?;
+        Ok(envelope.providers)
+    }
+
+    pub async fn put_oidc_provider_config(
+        &self,
+        provider_id: &str,
+        update: &ProtocolOidcProviderConfigUpdate,
+    ) -> AdminResult<()> {
+        let path = self.oidc_provider_path(provider_id)?;
+        let body = serde_json::to_vec(update)
+            .map_err(|_| ProtocolAdminError::protocol("EncodeOidcProviderConfigUpdate"))?;
+        self.request(Method::PUT, &path, &[], body, Some("application/json"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_oidc_provider_config(&self, provider_id: &str) -> AdminResult<()> {
+        let path = self.oidc_provider_path(provider_id)?;
+        match self
+            .request(Method::DELETE, &path, &[], Vec::new(), None)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_not_found() || error.status == Some(404) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn request(
         &self,
         method: Method,
@@ -435,6 +492,25 @@ impl ProtocolGroupAdminPort for RustfsAdminClient {
 }
 
 #[async_trait::async_trait]
+impl ProtocolOidcConfigAdminPort for RustfsAdminClient {
+    async fn get_oidc_config(&self) -> AdminResult<Vec<ProtocolOidcProviderConfig>> {
+        RustfsAdminClient::get_oidc_config(self).await
+    }
+
+    async fn put_oidc_provider_config(
+        &self,
+        provider_id: &str,
+        update: &ProtocolOidcProviderConfigUpdate,
+    ) -> AdminResult<()> {
+        RustfsAdminClient::put_oidc_provider_config(self, provider_id, update).await
+    }
+
+    async fn delete_oidc_provider_config(&self, provider_id: &str) -> AdminResult<()> {
+        RustfsAdminClient::delete_oidc_provider_config(self, provider_id).await
+    }
+}
+
+#[async_trait::async_trait]
 impl ProtocolAdminCleanupPort for RustfsAdminClient {
     async fn users_with_prefix(&self, prefix: &str) -> AdminResult<Vec<String>> {
         ProtocolIdentityAdminPort::users_with_prefix(self, prefix).await
@@ -552,5 +628,34 @@ mod tests {
         .expect("group json");
         assert_eq!(group["group"], "ops");
         assert!(group.get("user").is_none());
+    }
+
+    #[test]
+    fn oidc_partial_update_omits_optional_preserved_fields_from_json() {
+        let update = crate::protocol::ports::ProtocolOidcProviderConfigUpdate {
+            enabled: true,
+            display_name: "Updated Name".to_string(),
+            config_url: "https://idp.example/.well-known/openid-configuration".to_string(),
+            client_id: "rustfs-console".to_string(),
+            scopes: vec!["openid".to_string(), "profile".to_string()],
+            allowed_groups: None,
+            allowed_groups_claim: None,
+            issuer: None,
+            hide_from_ui: None,
+        };
+        let encoded: serde_json::Value =
+            serde_json::to_value(&update).expect("serialize partial oidc update");
+        assert_eq!(encoded["display_name"], "Updated Name");
+        for omitted in [
+            "allowed_groups",
+            "allowed_groups_claim",
+            "issuer",
+            "hide_from_ui",
+        ] {
+            assert!(
+                encoded.get(omitted).is_none(),
+                "partial update must omit {omitted} so server preservation is exercised"
+            );
+        }
     }
 }

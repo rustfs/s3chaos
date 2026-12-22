@@ -5,8 +5,9 @@ use super::{
 use crate::protocol::{
     catalog::{
         COMPAT_BUCKET_HEAD, COMPAT_BUCKET_LIST_CREATE_DELETE,
-        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE, COMPAT_LIST_OBJECTS_BASIC,
-        COMPAT_MULTI_OBJECT_DELETE, COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT,
+        COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE, COMPAT_DELETE_OBJECTS_PRECONDITIONS,
+        COMPAT_LIST_OBJECTS_BASIC, COMPAT_MULTI_OBJECT_DELETE,
+        COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT, COMPAT_MULTIPART_SPARSE_TAIL_PART_READ,
         COMPAT_MULTIPART_UPLOAD_SMALL, COMPAT_OBJECT_CONDITIONAL_WRITES,
         COMPAT_OBJECT_COPY_SAME_BUCKET, COMPAT_OBJECT_PUT_GET_DELETE,
         COMPAT_VERSIONING_HEAD_REMOVAL, PUBLIC_ACCESS_BLOCK_ROUND_TRIP,
@@ -19,10 +20,11 @@ use crate::protocol::{
         BucketSubresource, ExclusiveBucketOwnership, ProtocolAdminCleanupPort, ProtocolAdminError,
         ProtocolBucketConfigPort, ProtocolBucketNotifications, ProtocolBucketPort,
         ProtocolChecksumAlgorithm, ProtocolCompatibilityRegressionPort, ProtocolCompletedPart,
+        ProtocolDeleteObjectEntry, ProtocolDeleteObjectError, ProtocolDeleteObjectsResult,
         ProtocolListObjectsPage, ProtocolListObjectsResult, ProtocolListingPort,
-        ProtocolMultipartPort, ProtocolObjectPort, ProtocolObjectVersion,
-        ProtocolPublicAccessBlock, ProtocolS3CleanupPort, ProtocolS3Error, ProtocolS3Response,
-        ProtocolVersioningPort, ProtocolWritePrecondition,
+        ProtocolMultipartPort, ProtocolObjectMetadata, ProtocolObjectPort, ProtocolObjectVersion,
+        ProtocolPartReadResult, ProtocolPublicAccessBlock, ProtocolS3CleanupPort, ProtocolS3Error,
+        ProtocolS3Response, ProtocolVersioningPort, ProtocolWritePrecondition,
     },
     reporting::ProtocolCaseStatus,
     suite_plan::TargetFingerprint,
@@ -39,6 +41,8 @@ struct State {
     buckets: BTreeSet<String>,
     objects: BTreeMap<(String, String), Vec<u8>>,
     object_etags: BTreeMap<(String, String), String>,
+    object_last_modified: BTreeMap<(String, String), i64>,
+    completed_object_parts: BTreeMap<(String, String), Vec<(i32, Vec<u8>)>>,
     versioned_buckets: BTreeSet<String>,
     versions: BTreeMap<(String, String), Vec<StoredVersion>>,
     hide_versions_under_marker: bool,
@@ -51,6 +55,10 @@ struct State {
     fail_bucket_creation: bool,
     ignore_put_preconditions: bool,
     ignore_multipart_preconditions: bool,
+    ignore_delete_preconditions: bool,
+    delete_on_rejected_precondition: bool,
+    lookup_part_by_raw_number: bool,
+    fail_zero_byte_tail_part_read: bool,
     keep_original_part: bool,
     ignore_abort: bool,
     publish_aborted_object: bool,
@@ -201,6 +209,12 @@ impl FakeS3 {
             .object_etags
             .retain(|(object_bucket, _), _| object_bucket != bucket);
         state
+            .object_last_modified
+            .retain(|(object_bucket, _), _| object_bucket != bucket);
+        state
+            .completed_object_parts
+            .retain(|(object_bucket, _), _| object_bucket != bucket);
+        state
             .completed_uploads
             .retain(|(upload_bucket, _, _)| upload_bucket != bucket);
         state
@@ -256,12 +270,20 @@ impl FakeS3 {
                     delete_marker: false,
                 });
         }
+        state.next_id += 1;
+        let last_modified = 1_700_000_000 + state.next_id as i64;
         state
             .objects
             .insert((bucket.to_string(), key.to_string()), body.to_vec());
         state
             .object_etags
             .insert((bucket.to_string(), key.to_string()), quoted_etag(body));
+        state
+            .object_last_modified
+            .insert((bucket.to_string(), key.to_string()), last_modified);
+        state
+            .completed_object_parts
+            .remove(&(bucket.to_string(), key.to_string()));
         Ok(())
     }
 
@@ -301,6 +323,12 @@ impl FakeS3 {
         state.objects.remove(&(bucket.to_string(), key.to_string()));
         state
             .object_etags
+            .remove(&(bucket.to_string(), key.to_string()));
+        state
+            .object_last_modified
+            .remove(&(bucket.to_string(), key.to_string()));
+        state
+            .completed_object_parts
             .remove(&(bucket.to_string(), key.to_string()));
         Ok(())
     }
@@ -382,15 +410,26 @@ impl FakeS3 {
                 error
             })?;
         let mut body = Vec::new();
+        let mut stored_parts = Vec::with_capacity(parts.len());
         for part in parts {
-            body.extend(uploaded.get(&part.part_number).ok_or_else(no_such_upload)?);
+            let chunk = uploaded.get(&part.part_number).ok_or_else(no_such_upload)?;
+            body.extend_from_slice(chunk);
+            stored_parts.push((part.part_number, chunk.clone()));
         }
+        state.next_id += 1;
+        let last_modified = 1_700_000_000 + state.next_id as i64;
         state
             .objects
             .insert((bucket.to_string(), key.to_string()), body.clone());
         state
             .object_etags
             .insert((bucket.to_string(), key.to_string()), quoted_etag(&body));
+        state
+            .object_last_modified
+            .insert((bucket.to_string(), key.to_string()), last_modified);
+        state
+            .completed_object_parts
+            .insert((bucket.to_string(), key.to_string()), stored_parts);
         state.completed_uploads.insert(coordinates);
         Ok(())
     }
@@ -1080,6 +1119,157 @@ impl ProtocolCompatibilityRegressionPort for FakeS3 {
             }),
         }
     }
+
+    async fn head_object_metadata(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<ProtocolObjectMetadata, ProtocolS3Error> {
+        let state = self.0.lock().expect("state");
+        let coords = (bucket.to_string(), key.to_string());
+        let body = state.objects.get(&coords).ok_or_else(no_such_key)?;
+        let etag = state
+            .object_etags
+            .get(&coords)
+            .cloned()
+            .unwrap_or_else(|| quoted_etag(body));
+        let last_modified_epoch_secs = state
+            .object_last_modified
+            .get(&coords)
+            .copied()
+            .unwrap_or(1_700_000_000);
+        Ok(ProtocolObjectMetadata {
+            etag,
+            last_modified_epoch_secs,
+            size: body.len() as i64,
+        })
+    }
+
+    async fn delete_objects_conditional(
+        &self,
+        bucket: &str,
+        entries: &[ProtocolDeleteObjectEntry],
+    ) -> Result<ProtocolDeleteObjectsResult, ProtocolS3Error> {
+        let mut state = self.0.lock().expect("state");
+        let mut deleted = Vec::new();
+        let mut errors = Vec::new();
+        for entry in entries {
+            let coords = (bucket.to_string(), entry.key.clone());
+            let Some(body) = state.objects.get(&coords) else {
+                deleted.push(entry.key.clone());
+                continue;
+            };
+            let current_etag = state
+                .object_etags
+                .get(&coords)
+                .cloned()
+                .unwrap_or_else(|| quoted_etag(body));
+            let current_mtime = state
+                .object_last_modified
+                .get(&coords)
+                .copied()
+                .unwrap_or(1_700_000_000);
+            let current_size = body.len() as i64;
+            let etag_ok = entry
+                .etag
+                .as_ref()
+                .is_none_or(|expected| expected == &current_etag);
+            let mtime_ok = entry
+                .last_modified_epoch_secs
+                .is_none_or(|expected| expected == current_mtime);
+            let size_ok = entry.size.is_none_or(|expected| expected == current_size);
+            let precondition_failed =
+                !state.ignore_delete_preconditions && (!etag_ok || !mtime_ok || !size_ok);
+            if precondition_failed {
+                if state.delete_on_rejected_precondition {
+                    state.objects.remove(&coords);
+                    state.object_etags.remove(&coords);
+                    state.object_last_modified.remove(&coords);
+                    state.completed_object_parts.remove(&coords);
+                }
+                errors.push(ProtocolDeleteObjectError {
+                    key: entry.key.clone(),
+                    code: "PreconditionFailed".to_string(),
+                });
+            } else {
+                state.objects.remove(&coords);
+                state.object_etags.remove(&coords);
+                state.object_last_modified.remove(&coords);
+                state.completed_object_parts.remove(&coords);
+                deleted.push(entry.key.clone());
+            }
+        }
+        Ok(ProtocolDeleteObjectsResult { deleted, errors })
+    }
+
+    async fn head_object_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        part_number: i32,
+    ) -> Result<ProtocolPartReadResult, ProtocolS3Error> {
+        let mut result = self.get_object_part(bucket, key, part_number).await?;
+        result.body.clear();
+        Ok(result)
+    }
+
+    async fn get_object_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        part_number: i32,
+    ) -> Result<ProtocolPartReadResult, ProtocolS3Error> {
+        let state = self.0.lock().expect("state");
+        let coords = (bucket.to_string(), key.to_string());
+        if !state.objects.contains_key(&coords) {
+            return Err(no_such_key());
+        }
+        let parts = state
+            .completed_object_parts
+            .get(&coords)
+            .ok_or_else(|| ProtocolS3Error {
+                code: "InvalidPartNumber".to_string(),
+                status: Some(400),
+                request_id: Some("fake".to_string()),
+            })?;
+        if part_number <= 0 {
+            return Err(ProtocolS3Error {
+                code: "InvalidArgument".to_string(),
+                status: Some(400),
+                request_id: Some("fake".to_string()),
+            });
+        }
+        let selected = if state.lookup_part_by_raw_number {
+            parts
+                .iter()
+                .find(|(raw_num, _)| *raw_num == part_number)
+                .map(|(_, bytes)| bytes)
+        } else {
+            parts
+                .get((part_number - 1) as usize)
+                .map(|(_, bytes)| bytes)
+        };
+        let Some(part_bytes) = selected else {
+            return Err(ProtocolS3Error {
+                code: "InvalidPartNumber".to_string(),
+                status: Some(400),
+                request_id: Some("fake".to_string()),
+            });
+        };
+        if state.fail_zero_byte_tail_part_read && part_bytes.is_empty() {
+            return Err(ProtocolS3Error {
+                code: "InvalidRange".to_string(),
+                status: Some(416),
+                request_id: Some("fake".to_string()),
+            });
+        }
+        Ok(ProtocolPartReadResult {
+            status: 206,
+            content_length: part_bytes.len() as i64,
+            parts_count: Some(parts.len() as i32),
+            body: part_bytes.clone(),
+        })
+    }
 }
 
 fn quoted_etag(body: &[u8]) -> String {
@@ -1223,9 +1413,11 @@ async fn every_native_compatibility_case_passes_and_cleans() {
         COMPAT_BUCKET_HEAD,
         COMPAT_BUCKET_LIST_CREATE_DELETE,
         COMPAT_BUCKET_UNSUPPORTED_SUBRESOURCE_DELETE,
+        COMPAT_DELETE_OBJECTS_PRECONDITIONS,
         COMPAT_LIST_OBJECTS_BASIC,
         COMPAT_MULTI_OBJECT_DELETE,
         COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT,
+        COMPAT_MULTIPART_SPARSE_TAIL_PART_READ,
         COMPAT_MULTIPART_UPLOAD_SMALL,
         COMPAT_OBJECT_CONDITIONAL_WRITES,
         COMPAT_OBJECT_COPY_SAME_BUCKET,
@@ -1670,4 +1862,52 @@ async fn setup_failure_is_reported_and_registered_resource_is_cleaned() {
     let cleanup = cleanup_registered_resources(&mut registry, &UnusedAdmin, &s3).await;
     assert!(cleanup.succeeded);
     assert!(state.lock().expect("state").buckets.is_empty());
+}
+
+#[tokio::test]
+async fn delete_objects_preconditions_detects_ignored_preconditions_and_mutated_objects() {
+    for (label, state) in [
+        (
+            "ignored DeleteObjects preconditions",
+            State {
+                ignore_delete_preconditions: true,
+                ..State::default()
+            },
+        ),
+        (
+            "object deleted despite PreconditionFailed error",
+            State {
+                delete_on_rejected_precondition: true,
+                ..State::default()
+            },
+        ),
+    ] {
+        let (status, failure) =
+            run_case_with_state(COMPAT_DELETE_OBJECTS_PRECONDITIONS, state).await;
+        assert_eq!(status, ProtocolCaseStatus::Failed, "{label}: {failure:?}");
+    }
+}
+
+#[tokio::test]
+async fn sparse_multipart_tail_part_read_detects_raw_part_lookup_and_zero_tail_bug() {
+    for (label, state) in [
+        (
+            "partNumber lookup by raw uploaded number instead of ordinal",
+            State {
+                lookup_part_by_raw_number: true,
+                ..State::default()
+            },
+        ),
+        (
+            "0-byte tail part fails partNumber read",
+            State {
+                fail_zero_byte_tail_part_read: true,
+                ..State::default()
+            },
+        ),
+    ] {
+        let (status, failure) =
+            run_case_with_state(COMPAT_MULTIPART_SPARSE_TAIL_PART_READ, state).await;
+        assert_eq!(status, ProtocolCaseStatus::Failed, "{label}: {failure:?}");
+    }
 }
