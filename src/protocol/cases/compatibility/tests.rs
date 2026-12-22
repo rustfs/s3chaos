@@ -24,7 +24,7 @@ use crate::protocol::{
         ProtocolListObjectsPage, ProtocolListObjectsResult, ProtocolListingPort,
         ProtocolMultipartPort, ProtocolObjectMetadata, ProtocolObjectPort, ProtocolObjectVersion,
         ProtocolPartReadResult, ProtocolPublicAccessBlock, ProtocolS3CleanupPort, ProtocolS3Error,
-        ProtocolS3Response, ProtocolVersioningPort, ProtocolWritePrecondition,
+        ProtocolS3Response, ProtocolTimestamp, ProtocolVersioningPort, ProtocolWritePrecondition,
     },
     reporting::ProtocolCaseStatus,
     suite_plan::TargetFingerprint,
@@ -43,7 +43,7 @@ struct State {
     buckets: BTreeSet<String>,
     objects: BTreeMap<(String, String), Vec<u8>>,
     object_etags: BTreeMap<(String, String), String>,
-    object_last_modified: BTreeMap<(String, String), i64>,
+    object_last_modified: BTreeMap<(String, String), ProtocolTimestamp>,
     completed_object_parts: CompletedObjectPartsMap,
     versioned_buckets: BTreeSet<String>,
     versions: BTreeMap<(String, String), Vec<StoredVersion>>,
@@ -283,7 +283,10 @@ impl FakeS3 {
                 });
         }
         state.next_id += 1;
-        let last_modified = 1_700_000_000 + state.next_id as i64;
+        let last_modified = ProtocolTimestamp::from_secs_and_nanos(
+            1_700_000_000 + state.next_id as i64,
+            456_000_000,
+        );
         state
             .objects
             .insert((bucket.to_string(), key.to_string()), body.to_vec());
@@ -429,7 +432,10 @@ impl FakeS3 {
             stored_parts.push((part.part_number, chunk.clone()));
         }
         state.next_id += 1;
-        let last_modified = 1_700_000_000 + state.next_id as i64;
+        let last_modified = ProtocolTimestamp::from_secs_and_nanos(
+            1_700_000_000 + state.next_id as i64,
+            456_000_000,
+        );
         state
             .objects
             .insert((bucket.to_string(), key.to_string()), body.clone());
@@ -1145,14 +1151,14 @@ impl ProtocolCompatibilityRegressionPort for FakeS3 {
             .get(&coords)
             .cloned()
             .unwrap_or_else(|| quoted_etag(body));
-        let last_modified_epoch_secs = state
+        let last_modified = state
             .object_last_modified
             .get(&coords)
             .copied()
-            .unwrap_or(1_700_000_000);
+            .unwrap_or_else(|| ProtocolTimestamp::from_secs_and_nanos(1_700_000_000, 0));
         Ok(ProtocolObjectMetadata {
             etag,
-            last_modified_epoch_secs,
+            last_modified,
             size: body.len() as i64,
         })
     }
@@ -1180,14 +1186,14 @@ impl ProtocolCompatibilityRegressionPort for FakeS3 {
                 .object_last_modified
                 .get(&coords)
                 .copied()
-                .unwrap_or(1_700_000_000);
+                .unwrap_or_else(|| ProtocolTimestamp::from_secs_and_nanos(1_700_000_000, 0));
             let current_size = body.len() as i64;
             let etag_ok = entry
                 .etag
                 .as_ref()
                 .is_none_or(|expected| expected == &current_etag);
             let mtime_ok = entry
-                .last_modified_epoch_secs
+                .last_modified
                 .is_none_or(|expected| expected == current_mtime);
             let size_ok = entry.size.is_none_or(|expected| expected == current_size);
             let precondition_failed =

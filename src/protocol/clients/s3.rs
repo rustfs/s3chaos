@@ -54,7 +54,7 @@ use crate::protocol::{
         ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectMetadata, ProtocolObjectPort,
         ProtocolObjectVersion, ProtocolPartReadResult, ProtocolPublicAccessBlock,
         ProtocolRequestShape, ProtocolS3CleanupPort, ProtocolS3Error, ProtocolS3Response,
-        ProtocolVersioningPort, ProtocolWritePrecondition,
+        ProtocolTimestamp, ProtocolVersioningPort, ProtocolWritePrecondition,
     },
 };
 
@@ -682,16 +682,16 @@ impl ProtocolS3Client {
             .map(str::to_string)
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| local_s3_error("MissingHeadObjectEtag"))?;
-        let last_modified_epoch_secs = output
+        let last_modified = output
             .last_modified()
-            .map(DateTime::secs)
+            .map(|dt| ProtocolTimestamp::from_secs_and_nanos(dt.secs(), dt.subsec_nanos()))
             .ok_or_else(|| local_s3_error("MissingHeadObjectLastModified"))?;
         let size = output
             .content_length()
             .ok_or_else(|| local_s3_error("MissingHeadObjectContentLength"))?;
         Ok(ProtocolObjectMetadata {
             etag,
-            last_modified_epoch_secs,
+            last_modified,
             size,
         })
     }
@@ -701,18 +701,21 @@ impl ProtocolS3Client {
         bucket: &str,
         entries: &[ProtocolDeleteObjectEntry],
     ) -> Result<ProtocolDeleteObjectsResult, ProtocolS3Error> {
-        let objects = entries
-            .iter()
-            .map(|entry| {
-                ObjectIdentifier::builder()
-                    .key(&entry.key)
-                    .set_e_tag(entry.etag.clone())
-                    .set_last_modified_time(entry.last_modified_epoch_secs.map(DateTime::from_secs))
-                    .set_size(entry.size)
-                    .build()
-                    .map_err(|_| local_s3_error("BuildConditionalDeleteObjectIdentifier"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let objects =
+            entries
+                .iter()
+                .map(|entry| {
+                    ObjectIdentifier::builder()
+                        .key(&entry.key)
+                        .set_e_tag(entry.etag.clone())
+                        .set_last_modified_time(entry.last_modified.map(|ts| {
+                            DateTime::from_secs_and_nanos(ts.epoch_secs, ts.subsec_nanos)
+                        }))
+                        .set_size(entry.size)
+                        .build()
+                        .map_err(|_| local_s3_error("BuildConditionalDeleteObjectIdentifier"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
         let delete = Delete::builder()
             .set_objects(Some(objects))
             .build()
@@ -2065,6 +2068,43 @@ mod tests {
     };
 
     /// Accepts one HTTP/1.1 request, returns its head, and answers with `response`.
+    async fn capture_one_request_head_and_body(
+        listener: TcpListener,
+        response: Vec<u8>,
+    ) -> (String, String) {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            let read = socket.read(&mut chunk).await.expect("read request");
+            assert!(read > 0, "client closed before sending a request head");
+            raw.extend_from_slice(&chunk[..read]);
+            if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8(raw[..head_end].to_vec()).expect("ascii request head");
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().expect("content-length"))
+            })
+            .unwrap_or(0);
+        let body_start = head_end + 4;
+        while raw.len() < body_start + content_length {
+            let read = socket.read(&mut chunk).await.expect("read request body");
+            assert!(read > 0, "client closed before finishing request body");
+            raw.extend_from_slice(&chunk[..read]);
+        }
+        socket.write_all(&response).await.expect("write response");
+        socket.shutdown().await.expect("shutdown");
+        let body = String::from_utf8(raw[body_start..body_start + content_length].to_vec())
+            .expect("utf8 request body");
+        (head, body)
+    }
+
     async fn capture_one_request_with_response(listener: TcpListener, response: Vec<u8>) -> String {
         let (mut socket, _) = listener.accept().await.expect("accept");
         let mut raw = Vec::new();
@@ -2812,7 +2852,7 @@ mod tests {
             xml.len()
         )
         .into_bytes();
-        let capture = tokio::spawn(capture_one_request_with_response(listener, response));
+        let capture = tokio::spawn(capture_one_request_head_and_body(listener, response));
         let credential =
             ActorCredential::generated("actor", "del-cond-user", "resource-1").expect("cred");
         let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
@@ -2826,13 +2866,23 @@ mod tests {
                     crate::protocol::ports::ProtocolDeleteObjectEntry {
                         key: "keep-match".to_string(),
                         etag: None,
-                        last_modified_epoch_secs: Some(1_700_000_000),
+                        last_modified: Some(
+                            crate::protocol::ports::ProtocolTimestamp::from_secs_and_nanos(
+                                1_700_000_000,
+                                456_000_000,
+                            ),
+                        ),
                         size: Some(21),
                     },
                     crate::protocol::ports::ProtocolDeleteObjectEntry {
                         key: "mismatch".to_string(),
                         etag: None,
-                        last_modified_epoch_secs: Some(1_700_000_001),
+                        last_modified: Some(
+                            crate::protocol::ports::ProtocolTimestamp::from_secs_and_nanos(
+                                1_700_000_001,
+                                0,
+                            ),
+                        ),
                         size: Some(99),
                     },
                 ],
@@ -2843,11 +2893,47 @@ mod tests {
         assert_eq!(result.errors.len(), 1);
         assert_eq!(result.errors[0].key, "mismatch");
         assert_eq!(result.errors[0].code, "PreconditionFailed");
-        let head = capture.await.expect("capture");
+        let (head, body) = capture.await.expect("capture");
         let line = head.lines().next().expect("request line");
         assert!(
             line.starts_with("POST /bucket") && line.contains("delete"),
             "unexpected DeleteObjects request line: {line}"
+        );
+        assert!(
+            body.contains("<LastModifiedTime>Tue, 14 Nov 2023 22:13:20 GMT</LastModifiedTime>")
+                && body.contains("<Size>21</Size>")
+                && body
+                    .contains("<LastModifiedTime>Tue, 14 Nov 2023 22:13:21 GMT</LastModifiedTime>")
+                && body.contains("<Size>99</Size>"),
+            "DeleteObjects XML missing expected LastModifiedTime/Size preconditions: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn head_object_metadata_preserves_subsecond_last_modified() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let response = b"HTTP/1.1 200 OK\r\nconnection: close\r\netag: \"abc123\"\r\ncontent-length: 42\r\nlast-modified: Tue, 14 Nov 2023 22:13:20.456 GMT\r\n\r\n".to_vec();
+        let capture = tokio::spawn(capture_one_request_with_response(listener, response));
+        let credential =
+            ActorCredential::generated("actor", "head-meta-user", "resource-1").expect("cred");
+        let client = ProtocolS3Client::for_actor(&endpoint, "us-east-1", &credential)
+            .await
+            .expect("client");
+
+        let meta = client
+            .head_object_metadata("bucket", "subsec-key")
+            .await
+            .expect("HeadObject metadata");
+        let _ = capture.await.expect("capture");
+        assert_eq!(meta.etag, "\"abc123\"");
+        assert_eq!(meta.size, 42);
+        assert_eq!(
+            meta.last_modified,
+            crate::protocol::ports::ProtocolTimestamp::from_secs_and_nanos(
+                1_700_000_000,
+                456_000_000,
+            )
         );
     }
 

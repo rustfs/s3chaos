@@ -574,13 +574,13 @@ pub(super) async fn run_delete_objects_preconditions(
         ProtocolDeleteObjectEntry {
             key: key_a.clone(),
             etag: None,
-            last_modified_epoch_secs: Some(meta_a.last_modified_epoch_secs.saturating_sub(3600)),
+            last_modified: Some(meta_a.last_modified.saturating_sub_secs(3600)),
             size: Some(meta_a.size),
         },
         ProtocolDeleteObjectEntry {
             key: key_b.clone(),
             etag: None,
-            last_modified_epoch_secs: Some(meta_b.last_modified_epoch_secs),
+            last_modified: Some(meta_b.last_modified),
             size: Some(meta_b.size + 1),
         },
     ];
@@ -639,13 +639,13 @@ pub(super) async fn run_delete_objects_preconditions(
         ProtocolDeleteObjectEntry {
             key: key_a.clone(),
             etag: None,
-            last_modified_epoch_secs: Some(meta_a.last_modified_epoch_secs),
+            last_modified: Some(meta_a.last_modified),
             size: Some(meta_a.size),
         },
         ProtocolDeleteObjectEntry {
             key: key_b.clone(),
             etag: None,
-            last_modified_epoch_secs: Some(meta_b.last_modified_epoch_secs.saturating_add(3600)),
+            last_modified: Some(meta_b.last_modified.saturating_add_secs(3600)),
             size: Some(meta_b.size + 7),
         },
     ];
@@ -698,7 +698,7 @@ pub(super) async fn run_delete_objects_preconditions(
     let final_entries = vec![ProtocolDeleteObjectEntry {
         key: key_b.clone(),
         etag: None,
-        last_modified_epoch_secs: Some(meta_b.last_modified_epoch_secs),
+        last_modified: Some(meta_b.last_modified),
         size: Some(meta_b.size),
     }];
     let final_result = expect_eventual_value(

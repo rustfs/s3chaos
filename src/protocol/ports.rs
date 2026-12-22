@@ -184,10 +184,39 @@ pub enum ProtocolWritePrecondition {
     IfMatch(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolTimestamp {
+    pub epoch_secs: i64,
+    pub subsec_nanos: u32,
+}
+
+impl ProtocolTimestamp {
+    pub const fn from_secs_and_nanos(epoch_secs: i64, subsec_nanos: u32) -> Self {
+        Self {
+            epoch_secs,
+            subsec_nanos,
+        }
+    }
+
+    pub const fn saturating_add_secs(self, delta_secs: i64) -> Self {
+        Self {
+            epoch_secs: self.epoch_secs.saturating_add(delta_secs),
+            subsec_nanos: self.subsec_nanos,
+        }
+    }
+
+    pub const fn saturating_sub_secs(self, delta_secs: i64) -> Self {
+        Self {
+            epoch_secs: self.epoch_secs.saturating_sub(delta_secs),
+            subsec_nanos: self.subsec_nanos,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolObjectMetadata {
     pub etag: String,
-    pub last_modified_epoch_secs: i64,
+    pub last_modified: ProtocolTimestamp,
     pub size: i64,
 }
 
@@ -195,7 +224,7 @@ pub struct ProtocolObjectMetadata {
 pub struct ProtocolDeleteObjectEntry {
     pub key: String,
     pub etag: Option<String>,
-    pub last_modified_epoch_secs: Option<i64>,
+    pub last_modified: Option<ProtocolTimestamp>,
     pub size: Option<i64>,
 }
 

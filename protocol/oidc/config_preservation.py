@@ -127,8 +127,8 @@ def verify_oidc_config_preservation(admin, provider_id, issuer_base):
     for field in PRESERVED_FIELDS:
         require(field not in partial, f'partial update payload must omit {field}')
 
-    admin.put_provider(provider_id, initial)
     try:
+        admin.put_provider(provider_id, initial)
         before = find_provider(admin.get_config(), provider_id)
         require(before is not None, f'created OIDC provider {provider_id} missing from GET /oidc/config')
         assert_preserved_fields(

@@ -87,6 +87,11 @@ fn record_oidc_admin_ok(
     operation: &str,
     provider_id: &str,
 ) {
+    let resource = if method == "GET" {
+        "/rustfs/admin/v3/oidc/config".to_string()
+    } else {
+        format!("/rustfs/admin/v3/oidc/config/{provider_id}")
+    };
     context.assertions.push(ProtocolAssertion {
         actor_id: "admin".to_string(),
         actor_source: ProtocolActorSource::Admin,
@@ -98,8 +103,8 @@ fn record_oidc_admin_ok(
         expected: ProtocolAssertionClass::Ok,
         actual: ProtocolAssertionClass::Ok,
         raw_error_code: None,
-        expected_http_status: Some(200),
-        http_status: Some(200),
+        expected_http_status: None,
+        http_status: None,
         request_id: None,
         retry_count: 0,
         elapsed_millis: 0,
@@ -107,9 +112,9 @@ fn record_oidc_admin_ok(
         eventual_consistency: None,
         exchange: ProtocolExchangeSummary {
             method: method.to_string(),
-            resource: format!("/rustfs/admin/v3/oidc/config/{provider_id}"),
+            resource,
             allowed_response_headers: BTreeMap::new(),
-            status: Some(200),
+            status: None,
             s3_error_code: None,
             request_id: None,
             duration_millis: 0,
@@ -2075,6 +2080,31 @@ mod tests {
                         execution.report.failure
                     );
                     assert_eq!(execution.report.assertions.len(), 5);
+                    for assertion in &execution.report.assertions {
+                        assert_eq!(
+                            assertion.expected_http_status, None,
+                            "admin port does not observe wire status; must not invent expected_http_status for {}",
+                            assertion.operation
+                        );
+                        assert_eq!(
+                            assertion.http_status, None,
+                            "admin port does not observe wire status; must not invent http_status for {}",
+                            assertion.operation
+                        );
+                        assert_eq!(
+                            assertion.exchange.status, None,
+                            "admin port does not observe wire status; must not invent exchange.status for {}",
+                            assertion.operation
+                        );
+                        if assertion.exchange.method == "GET" {
+                            assert_eq!(assertion.exchange.resource, "/rustfs/admin/v3/oidc/config");
+                        } else {
+                            assert_eq!(
+                                assertion.exchange.resource,
+                                format!("/rustfs/admin/v3/oidc/config/{}", assertion.bucket)
+                            );
+                        }
+                    }
                 }
                 Some(field) => {
                     assert_eq!(

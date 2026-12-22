@@ -7,10 +7,12 @@ from protocol.tables.smoke import SmokeFailure
 
 
 class FakeOidcAdmin:
-    def __init__(self, *, drop_field=None):
+    def __init__(self, *, drop_field=None, fail_initial_put_after_persist=False):
         self.providers = {}
         self.drop_field = drop_field
+        self.fail_initial_put_after_persist = fail_initial_put_after_persist
         self.puts = []
+        self.deletes = []
 
     def get_config(self):
         return list(self.providers.values())
@@ -39,8 +41,11 @@ class FakeOidcAdmin:
             else:
                 merged[field] = prev.get(field, default)
         self.providers[provider_id] = merged
+        if self.fail_initial_put_after_persist and len(self.puts) == 1:
+            raise SmokeFailure('PUT /oidc/config timed out after persisting provider')
 
     def delete_provider(self, provider_id):
+        self.deletes.append(provider_id)
         self.providers.pop(provider_id, None)
 
 
@@ -74,6 +79,13 @@ class OidcConfigPreservationTests(unittest.TestCase):
                     {},
                     f'cleanup must remove disposable provider even when {field} is dropped',
                 )
+
+    def test_initial_put_failure_after_persist_still_cleans_up_provider(self):
+        admin = FakeOidcAdmin(fail_initial_put_after_persist=True)
+        with self.assertRaisesRegex(SmokeFailure, 'timed out'):
+            cp.verify_oidc_config_preservation(admin, 'temp-oidc-3', 'https://idp.example/realms/ci')
+        self.assertEqual(admin.deletes, ['temp-oidc-3'])
+        self.assertEqual(admin.providers, {})
 
 
 if __name__ == '__main__':
