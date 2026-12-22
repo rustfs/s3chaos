@@ -116,8 +116,8 @@ class Node:
             record.update(http_status=http, code=code, request_id=meta.get('RequestId'),
                           retries=meta.get('RetryAttempts'),
                           response={k: reply[k] for k in ('VersionId', 'ETag', 'DeleteMarker', 'UploadId',
-                                                          'ChecksumSHA256', 'ContentLength', 'PartsCount',
-                                                          'LoggingEnabled') if k in reply})
+                                                          'ChecksumSHA256', 'ContentLength', 'ContentRange',
+                                                          'PartsCount', 'LoggingEnabled') if k in reply})
             if (http in expected_codes and 'Error' not in reply) or (http == 304 and http in allow):
                 record['outcome'] = 'acknowledged'
             elif isinstance(http, int) and 400 <= http < 500 and http != 408:

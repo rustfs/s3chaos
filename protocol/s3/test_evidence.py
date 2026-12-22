@@ -496,12 +496,13 @@ class EvidenceTests(unittest.TestCase):
             call(nodes[-1], 'complete_multipart_upload'),
             call(nodes[0], 'get_object', params={}),
             call(nodes[-1], 'get_object', params={}),
-            call(nodes[0], 'head_object', http_status=206, params=dict(PartNumber=1)),
-            call(nodes[0], 'get_object', http_status=206, params=dict(PartNumber=1)),
-            call(nodes[-1], 'head_object', http_status=206, params=dict(PartNumber=2)),
-            call(nodes[-1], 'get_object', http_status=206, params=dict(PartNumber=2)),
-            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPartNumber', params=dict(PartNumber=3)),
-            call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPartNumber', params=dict(PartNumber=5)),
+            call(nodes[0], 'head_object', http_status=206, params=dict(PartNumber=2)),
+            call(nodes[0], 'get_object', http_status=206, params=dict(PartNumber=2)),
+            call(nodes[-1], 'head_object', http_status=200, params=dict(PartNumber=5)),
+            call(nodes[-1], 'get_object', http_status=200, params=dict(PartNumber=5)),
+            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart', params=dict(PartNumber=1)),
+            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart', params=dict(PartNumber=3)),
+            call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart', params=dict(PartNumber=999)),
         ]
         self.assertTrue(check_nodes(data, dict(name='multipart-sparse/upload-and-part-reads'), sparse_calls))
         self.assertFalse(check_nodes(data, dict(name='multipart-sparse/upload-and-part-reads'), sparse_calls[:-1]))

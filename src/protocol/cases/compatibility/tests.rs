@@ -57,8 +57,9 @@ struct State {
     ignore_multipart_preconditions: bool,
     ignore_delete_preconditions: bool,
     delete_on_rejected_precondition: bool,
-    lookup_part_by_raw_number: bool,
+    lookup_part_by_ordinal: bool,
     fail_zero_byte_tail_part_read: bool,
+    emit_content_range_on_zero_tail: bool,
     keep_original_part: bool,
     ignore_abort: bool,
     publish_aborted_object: bool,
@@ -1239,19 +1240,28 @@ impl ProtocolCompatibilityRegressionPort for FakeS3 {
                 request_id: Some("fake".to_string()),
             });
         }
-        let selected = if state.lookup_part_by_raw_number {
-            parts
-                .iter()
-                .find(|(raw_num, _)| *raw_num == part_number)
-                .map(|(_, bytes)| bytes)
+        let total_size: usize = parts.iter().map(|(_, bytes)| bytes.len()).sum();
+        let selected = if state.lookup_part_by_ordinal {
+            let idx = (part_number - 1) as usize;
+            parts.get(idx).map(|(_, bytes)| {
+                let offset: usize = parts[..idx].iter().map(|(_, b)| b.len()).sum();
+                (offset, bytes)
+            })
         } else {
-            parts
-                .get((part_number - 1) as usize)
-                .map(|(_, bytes)| bytes)
+            let mut offset = 0usize;
+            let mut found = None;
+            for (raw_num, bytes) in parts {
+                if *raw_num == part_number {
+                    found = Some((offset, bytes));
+                    break;
+                }
+                offset += bytes.len();
+            }
+            found
         };
-        let Some(part_bytes) = selected else {
+        let Some((offset, part_bytes)) = selected else {
             return Err(ProtocolS3Error {
-                code: "InvalidPartNumber".to_string(),
+                code: "InvalidPart".to_string(),
                 status: Some(400),
                 request_id: Some("fake".to_string()),
             });
@@ -1263,9 +1273,20 @@ impl ProtocolCompatibilityRegressionPort for FakeS3 {
                 request_id: Some("fake".to_string()),
             });
         }
+        let (status, content_range) = if part_bytes.is_empty() {
+            if state.emit_content_range_on_zero_tail {
+                (206, Some(format!("bytes {offset}-{offset}/{total_size}")))
+            } else {
+                (200, None)
+            }
+        } else {
+            let end = offset + part_bytes.len() - 1;
+            (206, Some(format!("bytes {offset}-{end}/{total_size}")))
+        };
         Ok(ProtocolPartReadResult {
-            status: 206,
+            status,
             content_length: part_bytes.len() as i64,
+            content_range,
             parts_count: Some(parts.len() as i32),
             body: part_bytes.clone(),
         })
@@ -1889,19 +1910,26 @@ async fn delete_objects_preconditions_detects_ignored_preconditions_and_mutated_
 }
 
 #[tokio::test]
-async fn sparse_multipart_tail_part_read_detects_raw_part_lookup_and_zero_tail_bug() {
+async fn sparse_multipart_tail_part_read_detects_ordinal_lookup_and_zero_tail_bugs() {
     for (label, state) in [
         (
-            "partNumber lookup by raw uploaded number instead of ordinal",
+            "partNumber lookup by ordinal instead of uploaded part number",
             State {
-                lookup_part_by_raw_number: true,
+                lookup_part_by_ordinal: true,
                 ..State::default()
             },
         ),
         (
-            "0-byte tail part fails partNumber read",
+            "0-byte tail part fails partNumber read with 416",
             State {
                 fail_zero_byte_tail_part_read: true,
+                ..State::default()
+            },
+        ),
+        (
+            "0-byte tail part returns 206 with Content-Range instead of 200 without Content-Range",
+            State {
+                emit_content_range_on_zero_tail: true,
                 ..State::default()
             },
         ),

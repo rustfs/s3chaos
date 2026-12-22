@@ -215,6 +215,7 @@ pub struct ProtocolDeleteObjectsResult {
 pub struct ProtocolPartReadResult {
     pub status: u16,
     pub content_length: i64,
+    pub content_range: Option<String>,
     pub parts_count: Option<i32>,
     pub body: Vec<u8>,
 }

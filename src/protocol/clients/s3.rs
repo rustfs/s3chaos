@@ -198,6 +198,7 @@ struct SdkResponseHeaders {
     status: u16,
     request_id: Option<String>,
     backend: Option<String>,
+    content_range: Option<String>,
 }
 
 impl Intercept for SdkResponseCapture {
@@ -223,6 +224,7 @@ impl Intercept for SdkResponseCapture {
                     (Some(value), None) => Some(value.to_owned()),
                     _ => None,
                 },
+                content_range: response.headers().get("content-range").map(str::to_owned),
             };
             self.0
                 .set(headers)
@@ -762,17 +764,19 @@ impl ProtocolS3Client {
             .send()
             .await
             .map_err(|error| protocol_s3_error(&error))?;
-        let status = capture
+        let headers = capture
             .0
             .get()
-            .map(|headers| headers.status)
             .ok_or_else(|| local_s3_error("MissingSdkHttpResponse"))?;
+        let status = headers.status;
+        let content_range = headers.content_range.clone();
         let content_length = output
             .content_length()
             .ok_or_else(|| local_s3_error("MissingHeadObjectPartContentLength"))?;
         Ok(ProtocolPartReadResult {
             status,
             content_length,
+            content_range,
             parts_count: output.parts_count(),
             body: Vec::new(),
         })
@@ -796,11 +800,15 @@ impl ProtocolS3Client {
             .send()
             .await
             .map_err(|error| protocol_s3_error(&error))?;
-        let status = capture
+        let headers = capture
             .0
             .get()
-            .map(|headers| headers.status)
             .ok_or_else(|| local_s3_error("MissingSdkHttpResponse"))?;
+        let status = headers.status;
+        let content_range = headers
+            .content_range
+            .clone()
+            .or_else(|| output.content_range().map(str::to_string));
         let content_length = output
             .content_length()
             .ok_or_else(|| local_s3_error("MissingGetObjectPartContentLength"))?;
@@ -818,6 +826,7 @@ impl ProtocolS3Client {
         Ok(ProtocolPartReadResult {
             status,
             content_length,
+            content_range,
             parts_count,
             body,
         })
@@ -2849,7 +2858,7 @@ mod tests {
 
         let head_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let head_endpoint = format!("http://{}", head_listener.local_addr().expect("addr"));
-        let head_response = b"HTTP/1.1 206 Partial Content\r\nconnection: close\r\ncontent-length: 0\r\nx-amz-mp-parts-count: 2\r\n\r\n".to_vec();
+        let head_response = b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\nx-amz-mp-parts-count: 2\r\n\r\n".to_vec();
         let head_capture = tokio::spawn(capture_one_request_with_response(
             head_listener,
             head_response,
@@ -2858,23 +2867,24 @@ mod tests {
             .await
             .expect("client");
         let head_res = head_client
-            .head_object_part("bucket", "sparse-key", 2)
+            .head_object_part("bucket", "sparse-key", 5)
             .await
-            .expect("HEAD partNumber=2");
-        assert_eq!(head_res.status, 206);
+            .expect("HEAD partNumber=5");
+        assert_eq!(head_res.status, 200);
         assert_eq!(head_res.content_length, 0);
+        assert_eq!(head_res.content_range, None);
         assert_eq!(head_res.parts_count, Some(2));
         assert!(head_res.body.is_empty());
         let head_req = head_capture.await.expect("capture");
         let head_line = head_req.lines().next().expect("head request line");
         assert!(
-            head_line.starts_with("HEAD /bucket/sparse-key?") && head_line.contains("partNumber=2"),
+            head_line.starts_with("HEAD /bucket/sparse-key?") && head_line.contains("partNumber=5"),
             "unexpected HeadObject part request line: {head_line}"
         );
 
         let get_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let get_endpoint = format!("http://{}", get_listener.local_addr().expect("addr"));
-        let get_response = b"HTTP/1.1 206 Partial Content\r\nconnection: close\r\ncontent-length: 5\r\nx-amz-mp-parts-count: 2\r\n\r\nhello".to_vec();
+        let get_response = b"HTTP/1.1 206 Partial Content\r\nconnection: close\r\ncontent-length: 5\r\ncontent-range: bytes 0-4/5\r\nx-amz-mp-parts-count: 2\r\n\r\nhello".to_vec();
         let get_capture = tokio::spawn(capture_one_request_with_response(
             get_listener,
             get_response,
@@ -2883,17 +2893,18 @@ mod tests {
             .await
             .expect("client");
         let get_res = get_client
-            .get_object_part("bucket", "sparse-key", 1)
+            .get_object_part("bucket", "sparse-key", 2)
             .await
-            .expect("GET partNumber=1");
+            .expect("GET partNumber=2");
         assert_eq!(get_res.status, 206);
         assert_eq!(get_res.content_length, 5);
+        assert_eq!(get_res.content_range.as_deref(), Some("bytes 0-4/5"));
         assert_eq!(get_res.parts_count, Some(2));
         assert_eq!(get_res.body, b"hello");
         let get_req = get_capture.await.expect("capture");
         let get_line = get_req.lines().next().expect("get request line");
         assert!(
-            get_line.starts_with("GET /bucket/sparse-key?") && get_line.contains("partNumber=1"),
+            get_line.starts_with("GET /bucket/sparse-key?") && get_line.contains("partNumber=2"),
             "unexpected GetObject part request line: {get_line}"
         );
     }

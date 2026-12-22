@@ -372,8 +372,9 @@ class DeletePreconditionsAndSparsePartTests(unittest.TestCase):
                     with self.assertRaises(SmokeFailure):
                         conditional.delete_objects_preconditions(nodes, SimpleNamespace(seed=7), check)
 
-    def test_sparse_multipart_zero_byte_tail_ordinal_part_reads(self):
-        for fault in ('none', 'raw-part-number-lookup', 'reject-zero-tail', 'wrong-parts-count'):
+    def test_sparse_multipart_zero_byte_tail_uploaded_part_reads(self):
+        for fault in ('none', 'ordinal-part-number-lookup', 'reject-zero-tail',
+                      'zero-tail-206-with-range', 'wrong-parts-count', 'wrong-content-range'):
             with self.subTest(fault=fault):
                 uploads = {}
                 completed = {}
@@ -392,22 +393,50 @@ class DeletePreconditionsAndSparsePartTests(unittest.TestCase):
                         return reply(ETag='"complete"')
                     if op in ('head_object', 'get_object'):
                         parts = completed[params['Key']]
+                        total_size = sum(len(body) for _, body in parts)
                         part_num = params.get('PartNumber')
                         if part_num is None:
                             whole = b''.join(body for _, body in parts)
                             return reply(Body=BytesIO(whole), ContentLength=len(whole), ETag='"complete"')
-                        if fault == 'raw-part-number-lookup':
-                            match = next((body for num, body in parts if num == part_num), None)
+                        if fault == 'ordinal-part-number-lookup':
+                            idx = part_num - 1
+                            if 0 <= idx < len(parts):
+                                offset = sum(len(body) for _, body in parts[:idx])
+                                match = (offset, parts[idx][1])
+                            else:
+                                match = None
                         else:
-                            match = parts[part_num - 1][1] if 1 <= part_num <= len(parts) else None
+                            offset = 0
+                            match = None
+                            for num, body in parts:
+                                if num == part_num:
+                                    match = (offset, body)
+                                    break
+                                offset += len(body)
                         if match is None:
-                            return reply(400, 'InvalidPartNumber')
-                        if fault == 'reject-zero-tail' and len(match) == 0:
+                            if 400 not in params.get('allow', ()):
+                                raise SmokeFailure(f'{op} unexpected HTTP 400 (InvalidPart)')
+                            return reply(400, 'InvalidPart')
+                        offset, body = match
+                        if fault == 'reject-zero-tail' and len(body) == 0:
+                            if 416 not in params.get('allow', ()):
+                                raise SmokeFailure(f'{op} unexpected HTTP 416 (InvalidRange)')
                             return reply(416, 'InvalidRange')
                         parts_count = len(parts) + 1 if fault == 'wrong-parts-count' else len(parts)
-                        res = reply(206, ContentLength=len(match), PartsCount=parts_count, ETag='"complete"')
+                        if len(body) == 0:
+                            if fault == 'zero-tail-206-with-range':
+                                res = reply(206, ContentLength=0, ContentRange=f'bytes {offset}-{offset}/{total_size}',
+                                            PartsCount=parts_count, ETag='"complete"')
+                            else:
+                                res = reply(200, ContentLength=0, PartsCount=parts_count, ETag='"complete"')
+                        else:
+                            rng = f'bytes {offset}-{offset + len(body) - 1}/{total_size}'
+                            if fault == 'wrong-content-range':
+                                rng = f'bytes 0-0/{total_size}'
+                            res = reply(206, ContentLength=len(body), ContentRange=rng,
+                                        PartsCount=parts_count, ETag='"complete"')
                         if op == 'get_object':
-                            res['Body'] = BytesIO(match)
+                            res['Body'] = BytesIO(body)
                         return res
                     raise AssertionError(f'unexpected op {op}')
 
@@ -425,7 +454,9 @@ class DeletePreconditionsAndSparsePartTests(unittest.TestCase):
                         multipart.sparse_tail_part_read(nodes, SimpleNamespace(seed=11), check)
                         self.assertEqual(checks[0]['uploaded_parts'], [2, 5])
                         self.assertEqual(checks[0]['parts_count'], 2)
-                        self.assertEqual(checks[0]['part2_size'], 0)
+                        self.assertEqual(checks[0]['part2_size'], 320)
+                        self.assertEqual(checks[0]['part5_size'], 0)
+                        self.assertEqual(checks[0]['part2_content_range'], 'bytes 0-319/320')
                     else:
                         with self.assertRaises(SmokeFailure):
                             multipart.sparse_tail_part_read(nodes, SimpleNamespace(seed=11), check)

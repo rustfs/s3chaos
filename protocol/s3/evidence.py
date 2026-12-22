@@ -304,8 +304,9 @@ def check_nodes(data, row, calls):
         return (endpoints('create_multipart_upload') == [first]
                 and endpoints('complete_multipart_upload') == [last]
                 and {r['params']['PartNumber'] for r in calls if r['operation'] == 'upload_part'} == {2, 5}
-                and {r['params']['PartNumber'] for r in part_reads if r['http_status'] in (200, 206)} == {1, 2}
-                and {r['params']['PartNumber'] for r in part_reads if r['http_status'] in (400, 416)} == {3, 5}
+                and {r['params']['PartNumber'] for r in part_reads if r['http_status'] == 206} == {2}
+                and {r['params']['PartNumber'] for r in part_reads if r['http_status'] == 200} == {5}
+                and {r['params']['PartNumber'] for r in part_reads if r['http_status'] in (400, 416)} == {1, 3, 999}
                 and set(endpoints('get_object')) == set(nodes))
     if name == 'delete-preconditions/mismatch-preserved':
         return (endpoints('put_object') == [first, first]
