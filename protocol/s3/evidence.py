@@ -300,14 +300,48 @@ def check_nodes(data, row, calls):
     if name == 'multipart/boundaries':
         return endpoints('abort_multipart_upload') == [first, last] and endpoints('list_parts') == [last]
     if name == 'multipart-sparse/upload-and-part-reads':
-        part_reads = [r for r in calls if r['operation'] in ('head_object', 'get_object') and 'PartNumber' in r['params']]
-        return (endpoints('create_multipart_upload') == [first]
-                and endpoints('complete_multipart_upload') == [last]
-                and {r['params']['PartNumber'] for r in calls if r['operation'] == 'upload_part'} == {2, 5}
-                and {r['params']['PartNumber'] for r in part_reads if r['http_status'] == 206} == {2}
-                and {r['params']['PartNumber'] for r in part_reads if r['http_status'] == 200} == {5}
-                and {r['params']['PartNumber'] for r in part_reads if r['http_status'] in (400, 416)} == {1, 3, 999}
-                and set(endpoints('get_object')) == set(nodes))
+        key = 'multipart-sparse/zero-tail'
+        part2_size = row.get('part2_size')
+        if (type(part2_size) is not int or part2_size <= 0 or row.get('part5_size') != 0
+                or row.get('parts_count') != 2 or row.get('uploaded_parts') != [2, 5]):
+            return False
+        expected_range = f'bytes 0-{part2_size - 1}/{part2_size}'
+        if row.get('part2_content_range') != expected_range:
+            return False
+        if (endpoints('create_multipart_upload') != [first]
+                or endpoints('complete_multipart_upload') != [last]
+                or {r.get('params', {}).get('PartNumber') for r in calls if r['operation'] == 'upload_part'} != {2, 5}):
+            return False
+        missing_part_errors = {
+            (400, 'InvalidPart'), (400, 'InvalidPartNumber'),
+            (400, 'InvalidArgument'), (400, 'InvalidRequest'), (416, 'InvalidRange'),
+        }
+        for node in nodes:
+            node_calls = [r for r in calls if r['endpoint'] == node and r.get('params', {}).get('Key') == key]
+            full_gets = [r for r in node_calls if r['operation'] == 'get_object' and 'PartNumber' not in r.get('params', {})]
+            if not any(r['http_status'] == 200 and r['outcome'] == 'acknowledged'
+                       and r.get('response', {}).get('ContentLength') == part2_size for r in full_gets):
+                return False
+            for op in ('head_object', 'get_object'):
+                part2_reads = [r for r in node_calls if r['operation'] == op and r.get('params', {}).get('PartNumber') == 2]
+                if not any(r['http_status'] == 206 and r['outcome'] == 'acknowledged'
+                           and r.get('response', {}).get('ContentLength') == part2_size
+                           and r.get('response', {}).get('ContentRange') == expected_range
+                           and r.get('response', {}).get('PartsCount') == 2 for r in part2_reads):
+                    return False
+                part5_reads = [r for r in node_calls if r['operation'] == op and r.get('params', {}).get('PartNumber') == 5]
+                if not any(r['http_status'] == 200 and r['outcome'] == 'acknowledged'
+                           and r.get('response', {}).get('ContentLength') == 0
+                           and r.get('response', {}).get('ContentRange') is None
+                           and r.get('response', {}).get('PartsCount') == 2 for r in part5_reads):
+                    return False
+            for missing in (1, 3, 999):
+                rejected = [r for r in node_calls if r['operation'] == 'get_object'
+                            and r.get('params', {}).get('PartNumber') == missing]
+                if not any(r['outcome'] == 'rejected'
+                           and (r['http_status'], r.get('code')) in missing_part_errors for r in rejected):
+                    return False
+        return True
     if name == 'delete-preconditions/mismatch-preserved':
         return (endpoints('put_object') == [first, first]
                 and endpoints('head_object') == [last, last]

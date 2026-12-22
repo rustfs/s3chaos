@@ -494,15 +494,67 @@ class EvidenceTests(unittest.TestCase):
             call(nodes[0], 'upload_part', params=dict(PartNumber=2)),
             call(nodes[-1], 'upload_part', params=dict(PartNumber=5)),
             call(nodes[-1], 'complete_multipart_upload'),
-            call(nodes[0], 'get_object', params={}),
-            call(nodes[-1], 'get_object', params={}),
-            call(nodes[0], 'head_object', http_status=206, params=dict(PartNumber=2)),
-            call(nodes[0], 'get_object', http_status=206, params=dict(PartNumber=2)),
-            call(nodes[-1], 'head_object', http_status=200, params=dict(PartNumber=5)),
-            call(nodes[-1], 'get_object', http_status=200, params=dict(PartNumber=5)),
-            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart', params=dict(PartNumber=1)),
-            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart', params=dict(PartNumber=3)),
-            call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart', params=dict(PartNumber=999)),
+            call(nodes[0], 'get_object', params=dict(Key='multipart-sparse/zero-tail'),
+                 response=dict(ContentLength=320)),
+            call(nodes[-1], 'get_object', params=dict(Key='multipart-sparse/zero-tail'),
+                 response=dict(ContentLength=320)),
+            call(nodes[0], 'head_object', http_status=206, params=dict(Key='multipart-sparse/zero-tail', PartNumber=2),
+                 response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
+            call(nodes[0], 'get_object', http_status=206, params=dict(Key='multipart-sparse/zero-tail', PartNumber=2),
+                 response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
+            call(nodes[-1], 'head_object', http_status=206, params=dict(Key='multipart-sparse/zero-tail', PartNumber=2),
+                 response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
+            call(nodes[-1], 'get_object', http_status=206, params=dict(Key='multipart-sparse/zero-tail', PartNumber=2),
+                 response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
+            call(nodes[0], 'head_object', http_status=200, params=dict(Key='multipart-sparse/zero-tail', PartNumber=5),
+                 response=dict(ContentLength=0, PartsCount=2)),
+            call(nodes[0], 'get_object', http_status=200, params=dict(Key='multipart-sparse/zero-tail', PartNumber=5),
+                 response=dict(ContentLength=0, PartsCount=2)),
+            call(nodes[-1], 'head_object', http_status=200, params=dict(Key='multipart-sparse/zero-tail', PartNumber=5),
+                 response=dict(ContentLength=0, PartsCount=2)),
+            call(nodes[-1], 'get_object', http_status=200, params=dict(Key='multipart-sparse/zero-tail', PartNumber=5),
+                 response=dict(ContentLength=0, PartsCount=2)),
+            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
+                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=1)),
+            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
+                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=3)),
+            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
+                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=999)),
+            call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
+                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=1)),
+            call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
+                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=3)),
+            call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
+                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=999)),
         ]
-        self.assertTrue(check_nodes(data, dict(name='multipart-sparse/upload-and-part-reads'), sparse_calls))
-        self.assertFalse(check_nodes(data, dict(name='multipart-sparse/upload-and-part-reads'), sparse_calls[:-1]))
+        sparse_row = dict(
+            name='multipart-sparse/upload-and-part-reads',
+            uploaded_parts=[2, 5],
+            parts_count=2,
+            part2_size=320,
+            part5_size=0,
+            part2_content_range='bytes 0-319/320',
+        )
+        self.assertTrue(check_nodes(data, sparse_row, sparse_calls))
+        # Missing HEAD receipt on one endpoint must fail closed.
+        self.assertFalse(check_nodes(data, sparse_row, [c for i, c in enumerate(sparse_calls) if i != 6]))
+        # Missing GET receipt for 0-byte tail on second endpoint must fail closed.
+        self.assertFalse(check_nodes(data, sparse_row, [c for i, c in enumerate(sparse_calls) if i != 13]))
+        # Wrong ContentRange / ContentLength / PartsCount or unexpected ContentRange on Part 5 must fail closed.
+        for idx, bad_resp in [
+            (6, dict(ContentLength=320, ContentRange='bytes 0-1/320', PartsCount=2)),
+            (7, dict(ContentLength=319, ContentRange='bytes 0-319/320', PartsCount=2)),
+            (8, dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=5)),
+            (10, dict(ContentLength=0, ContentRange='bytes 0-0/320', PartsCount=2)),
+            (11, dict(ContentLength=1, PartsCount=2)),
+        ]:
+            mutated = deepcopy(sparse_calls)
+            mutated[idx]['response'] = bad_resp
+            with self.subTest(bad_response_index=idx):
+                self.assertFalse(check_nodes(data, sparse_row, mutated))
+        # Missing-part rejection with AccessDenied (instead of InvalidPart/InvalidPartNumber/InvalidRange) must fail.
+        for bad_code in ('AccessDenied', 'NoSuchKey', ''):
+            mutated = deepcopy(sparse_calls)
+            mutated[14]['code'] = bad_code
+            with self.subTest(bad_missing_part_code=bad_code):
+                self.assertFalse(check_nodes(data, sparse_row, mutated))

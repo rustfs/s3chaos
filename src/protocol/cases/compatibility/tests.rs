@@ -36,13 +36,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+type CompletedObjectPartsMap = BTreeMap<(String, String), Vec<(i32, Vec<u8>)>>;
+
 #[derive(Default)]
 struct State {
     buckets: BTreeSet<String>,
     objects: BTreeMap<(String, String), Vec<u8>>,
     object_etags: BTreeMap<(String, String), String>,
     object_last_modified: BTreeMap<(String, String), i64>,
-    completed_object_parts: BTreeMap<(String, String), Vec<(i32, Vec<u8>)>>,
+    completed_object_parts: CompletedObjectPartsMap,
     versioned_buckets: BTreeSet<String>,
     versions: BTreeMap<(String, String), Vec<StoredVersion>>,
     hide_versions_under_marker: bool,
@@ -160,6 +162,15 @@ impl ProtocolAdminCleanupPort for UnusedAdmin {
         _parent_access_key: &str,
         _provider: &str,
     ) -> Result<Vec<String>, ProtocolAdminError> {
+        unreachable!()
+    }
+    async fn oidc_provider_exists(&self, _provider_id: &str) -> Result<bool, ProtocolAdminError> {
+        unreachable!()
+    }
+    async fn delete_oidc_provider_config(
+        &self,
+        _provider_id: &str,
+    ) -> Result<(), ProtocolAdminError> {
         unreachable!()
     }
 }

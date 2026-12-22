@@ -592,6 +592,17 @@ impl ProtocolAdminCleanupPort for RustfsAdminClient {
         )
         .await
     }
+
+    async fn oidc_provider_exists(&self, provider_id: &str) -> AdminResult<bool> {
+        Ok(ProtocolOidcConfigAdminPort::get_oidc_config(self)
+            .await?
+            .iter()
+            .any(|provider| provider.provider_id == provider_id))
+    }
+
+    async fn delete_oidc_provider_config(&self, provider_id: &str) -> AdminResult<()> {
+        ProtocolOidcConfigAdminPort::delete_oidc_provider_config(self, provider_id).await
+    }
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
@@ -14,6 +15,19 @@ from uuid import uuid4
 from protocol.cross_node import OWNER, require
 from protocol.data_smoke import now
 from protocol.tables.smoke import SmokeFailure
+
+
+def json_safe(value):
+    """Normalize datetime objects inside logged S3 params/responses into RFC3339 strings."""
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
 
 
 def checksum(data):
@@ -97,7 +111,7 @@ class Node:
         expected_codes = expected if isinstance(expected, tuple) else (expected,)
         record = self.local.record = {
             'operation_id': uuid4().hex, 'operation': operation, 'endpoint': self.endpoint,
-            'params': {k: args[k] for k in fields if k in args},
+            'params': {k: json_safe(args[k]) for k in fields if k in args},
             'expected_status': [*expected_codes, *allow], 'started_at': now(), 'outcome': 'unknown',
         }
         if isinstance(args.get('Body'), bytes):
@@ -115,7 +129,7 @@ class Node:
             code = reply.get('Error', {}).get('Code')
             record.update(http_status=http, code=code, request_id=meta.get('RequestId'),
                           retries=meta.get('RetryAttempts'),
-                          response={k: reply[k] for k in ('VersionId', 'ETag', 'DeleteMarker', 'UploadId',
+                          response={k: json_safe(reply[k]) for k in ('VersionId', 'ETag', 'DeleteMarker', 'UploadId',
                                                           'ChecksumSHA256', 'ContentLength', 'ContentRange',
                                                           'PartsCount', 'LoggingEnabled') if k in reply})
             if (http in expected_codes and 'Error' not in reply) or (http == 304 and http in allow):
@@ -216,7 +230,7 @@ def fixture(result, directory, endpoints, *, lock=False):
     def log(record):
         event = 'event' in record
         with guard, (directory / ('events.jsonl' if event else 'requests.jsonl')).open('a') as output:
-            output.write(json.dumps({**record, 'run_id': result['run_id'], 'case': result['case']}) + '\n')
+            output.write(json.dumps(json_safe({**record, 'run_id': result['run_id'], 'case': result['case']})) + '\n')
             output.flush()
             os.fsync(output.fileno())
             if not event:

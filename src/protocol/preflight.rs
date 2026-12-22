@@ -1223,6 +1223,18 @@ mod tests {
         ) -> Result<Vec<String>, ProtocolAdminError> {
             FakeAdmin::sts_sessions_with_parent(self, parent_access_key).await
         }
+        async fn oidc_provider_exists(
+            &self,
+            _provider_id: &str,
+        ) -> Result<bool, ProtocolAdminError> {
+            Ok(false)
+        }
+        async fn delete_oidc_provider_config(
+            &self,
+            _provider_id: &str,
+        ) -> Result<(), ProtocolAdminError> {
+            Ok(())
+        }
     }
 
     impl FakeS3 {

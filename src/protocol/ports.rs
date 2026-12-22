@@ -935,6 +935,14 @@ pub trait ProtocolAdminCleanupPort: Send + Sync {
         parent_access_key: &str,
         provider: &str,
     ) -> std::result::Result<Vec<String>, ProtocolAdminError>;
+    async fn oidc_provider_exists(
+        &self,
+        provider_id: &str,
+    ) -> std::result::Result<bool, ProtocolAdminError>;
+    async fn delete_oidc_provider_config(
+        &self,
+        provider_id: &str,
+    ) -> std::result::Result<(), ProtocolAdminError>;
 }
 
 /// Role bundle used only at the case dispatch boundary. Individual cases immediately narrow this
