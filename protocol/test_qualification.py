@@ -28,9 +28,9 @@ def request():
 
 
 def sdk_result():
-    return dict(case="s3-presign", status="passed", cleanup="passed", requests=2,
+    return dict(case="s3-presign", status="passed", cleanup="passed", requests=3,
                 checks=[dict(name="presign/" + k, status="passed", request_start=i, request_end=i+1)
-                        for i, k in enumerate(("url", "post"))])
+                        for i, k in enumerate(("url", "post", "post-aged"))])
 
 
 NODES = [f"http://node{i}:9000" for i in range(1, 5)]
@@ -548,9 +548,10 @@ time.sleep(5)
             report = sdk_result() | {"endpoints": NODES[:1]}
             report["checks"][0]["request_end"] = 3
             report["checks"][1].update(request_start=3, request_end=5)
+            report["checks"][2].update(request_start=5, request_end=7)
             signed = request() | {"endpoint": NODES[0], "operation": "presigned"}
             read = signed | {"method": "GET", "operation": "get_object", "host": "node1:9000"}
-            calls = [signed, signed | {"method": "GET"}, read, signed | {"method": "POST"}, read]
+            calls = [signed, signed | {"method": "GET"}, read, signed | {"method": "POST"}, read, signed | {"method": "POST"}, read]
             report, history = recording(report, calls)
             q.save(root / "summary.json", report)
             (root / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in history))

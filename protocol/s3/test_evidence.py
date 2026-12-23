@@ -68,7 +68,7 @@ def recording(data, calls, entries=None):
             entries = [dict(Key=f'list/{i:04d}') for i in range(size - 1)] + [dict(Key='list/later')]
         else:
             names = {'s3-bucket': ['logging-sentinel'], 's3-bucket-race': ['sentinel'],
-                     's3-presign': ['form/upload.txt', 'signed/空间 +?#%'], 's3-select': ['input.csv'],
+                     's3-presign': ['form/aged-upload.txt', 'form/upload.txt', 'signed/空间 +?#%'], 's3-select': ['input.csv'],
                      's3-virtual': ['style/data'], 's3-sse-c': ['encrypted']}
             entries = [dict(Key=k) for k in names[case]]
     for start in range(0, len(entries), 1000):
@@ -514,7 +514,7 @@ class EvidenceTests(unittest.TestCase):
     def test_presigned_requests_omit_host_but_sdk_reads_use_the_peer(self):
         for nodes in (NODES[:1], NODES[:2], NODES):
             history, checks = [], []
-            for name, methods in [('presign/url', ['PUT', 'GET']), ('presign/post', ['POST'])]:
+            for name, methods in [('presign/url', ['PUT', 'GET']), ('presign/post', ['POST']), ('presign/post-aged', ['POST'])]:
                 start = len(history)
                 history.extend(dict(endpoint=nodes[0], operation='presigned', method=method) for method in methods)
                 history.append(call(nodes[-1], 'get_object'))

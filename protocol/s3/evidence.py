@@ -22,7 +22,7 @@ CHECKS = {
     'listing': 'ordered mutation',
     'retention': 'batch governance',
     'expiry': 'current',
-    'presign': 'url post',
+    'presign': 'url post post-aged',
     'virtual': 'round-trip',
     'select': 'csv',
 }
@@ -224,7 +224,7 @@ def cleanup_receipts(report, requests, remove=None):
         keys = {
             's3-bucket': ['logging-sentinel'], 's3-bucket-race': ['sentinel'],
             's3-expiry': ['keep/object'] + (['archive/object'] if report.get('observe_noncurrent') else []),
-            's3-presign': ['signed/空间 +?#%', 'form/upload.txt'], 's3-select': ['input.csv'],
+            's3-presign': ['signed/空间 +?#%', 'form/upload.txt', 'form/aged-upload.txt'], 's3-select': ['input.csv'],
             's3-virtual': ['style/data'], 's3-retention': ['held'],
             's3-multipart': ['multipart/content', 'multipart/source'],
             's3-versioning': ['versions', 'copy'] + ['suspended', 'concurrent'] * 3,
