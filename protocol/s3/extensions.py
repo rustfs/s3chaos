@@ -1,4 +1,4 @@
-"""RustFS metadata listings and custom operations on an unbound bucket."""
+"""RustFS metadata listings and custom bucket operations."""
 
 import os
 from time import monotonic_ns
@@ -18,7 +18,7 @@ NS = '{http://s3.amazonaws.com/doc/2006-03-01/}'
 OBJECT_KEYS = [f'objects/{i}' for i in range(8)]
 
 
-def request(node, operation, query, *, anonymous=False):
+def request(node, operation, query, *, anonymous=False, body=b'', content_type=None, decode=None):
     """Issue a single extension request. The SDK listing parser discards UserMetadata."""
     from botocore.auth import S3SigV4Auth
     from botocore.awsrequest import AWSRequest
@@ -26,10 +26,10 @@ def request(node, operation, query, *, anonymous=False):
     from botocore.httpsession import URLLib3Session
 
     method = 'POST' if operation == ENGINE else 'GET'
-    expected, error = (501, 'NotImplemented') if operation == ENGINE else (
+    expected, error = (501, 'NotImplemented') if operation == ENGINE and decode is None else (
         (403, 'AccessDenied') if anonymous else (200, None))
     url = f'{node.endpoint}/{node.bucket}?' + urlencode(query, quote_via=quote)
-    req = AWSRequest(method=method, url=url, data=b'')
+    req = AWSRequest(method=method, url=url, data=body, headers={'Content-Type': content_type} if content_type else {})
     if not anonymous:
         creds = Credentials(os.environ['AWS_ACCESS_KEY_ID'], os.environ['AWS_SECRET_ACCESS_KEY'],
                             os.environ.get('AWS_SESSION_TOKEN'))
@@ -41,6 +41,8 @@ def request(node, operation, query, *, anonymous=False):
         'operation_id': uuid4().hex, 'operation': operation, 'endpoint': node.endpoint, 'params': params,
         'started_at': now(), 'expected_status': [expected], 'retries': 0, 'outcome': 'unknown',
     }
+    if decode is not None:
+        record['body_sha256'] = checksum(body)
     node.local.barrier = None
     start = monotonic_ns()
     session = URLLib3Session(timeout=(5, 30), verify=os.getenv('AWS_CA_BUNDLE') or True)
@@ -50,6 +52,10 @@ def request(node, operation, query, *, anonymous=False):
         record.update(finished_ns=monotonic_ns(), http_status=response.status_code,
                       request_id=response.headers.get('x-amz-request-id'))
         require(record['request_id'], f'{operation} missing request ID')
+        if decode is not None:
+            require(response.status_code == 200, f"{query['x-rustfs-engine-op']} unexpected HTTP {response.status_code}")
+            record.update(code=None, response=decode(response), outcome='acknowledged')
+            return record['response']
         root = ElementTree.fromstring(response.content)
         code = root.findtext('{*}Code')
         record.update(code=code, response={'body_sha256': checksum(response.content)})

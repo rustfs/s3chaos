@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from protocol.cross_node import OWNER, client, empty_prefix, require, save
 from protocol.data_smoke import now, sdk_versions
-from . import catalog, commits, extensions, operators
+from . import catalog, commits, extensions, heartbeat, operators
 from .buckets import bucket_arn, check_status, defer_mutation_interrupt, delete_bucket, finish_mutation, run as bucket_smoke
 from .smoke import SmokeFailure, make_catalog, step
 
@@ -218,7 +218,7 @@ def cleanup(c, state):
 
 
 def run(args, state):
-    if args.case == 'operators':
+    if args.case in ('operators', 'heartbeat'):
         nodes = catalog.operator_endpoints(args.endpoint or [])
     else:
         nodes = endpoints(args.endpoint or [os.environ.get('S3CHAOS_ENDPOINT', '')], args.case == 'race')
@@ -292,6 +292,8 @@ def run(args, state):
                 extensions.native_checks(first, state)
             elif args.case == 'operators':
                 operators.run(catalogs, state, args.directory)
+            elif args.case == 'heartbeat':
+                heartbeat.run(catalogs, state)
             elif args.case == 'maintenance':
                 catalog.seed(first, state)
                 catalog.maintenance(first, state)
@@ -346,7 +348,7 @@ def run(args, state):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=['catalog', 'operators', 'race', 'maintenance', 'engines'])
+    parser.add_argument('case', choices=['catalog', 'operators', 'heartbeat', 'race', 'maintenance', 'engines'])
     parser.add_argument('--endpoint', action='append')
     parser.add_argument('--region', default=os.environ.get('AWS_DEFAULT_REGION', 'us-east-1'))
     parser.add_argument('--warehouse')

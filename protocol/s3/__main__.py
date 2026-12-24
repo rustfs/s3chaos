@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from protocol.cross_node import origins, require, save
 from protocol.data_smoke import now, sdk_versions
-from protocol.s3 import buckets, clients, conditional, extensions, lifecycle, multipart, objects
+from protocol.s3 import buckets, clients, conditional, extensions, kv_cache, lifecycle, multipart, objects
 from protocol.s3.fixture import describe, fixture
 
 CASES = {
@@ -22,6 +22,7 @@ CASES = {
     'presign': clients.presign, 'virtual': clients.virtual, 'select': clients.select, 'clients': clients.external,
     'extensions': extensions.run, 'version-lifecycle': lifecycle.versions,
     'multipart-isolation': multipart.isolation, 'bucket-reuse': lifecycle.bucket_reuse,
+    'kv-cache': kv_cache.run,
 }
 DISTRIBUTED = {'conditional', 'multipart-race', 'bucket-race', 'versioning',
                'extensions', 'version-lifecycle', 'multipart-isolation', 'bucket-reuse'}
@@ -59,7 +60,11 @@ def run(args):
         save(summary, result)
         require(args.case not in DISTRIBUTED or len(result['endpoints']) >= 2, 'case requires multiple direct nodes')
         require(os.getenv('AWS_ACCESS_KEY_ID') and os.getenv('AWS_SECRET_ACCESS_KEY'), 'explicit test credentials required')
-        with fixture(result, directory, result['endpoints'], lock=args.case == 'retention') as nodes:
+        options = {'lock': args.case == 'retention'}
+        if args.case == 'kv-cache':
+            require(len(result['endpoints']) == 4, 'kv-cache requires four direct nodes')
+            options['bucket_factory'] = kv_cache.owned_bucket
+        with fixture(result, directory, result['endpoints'], **options) as nodes:
             CASES[args.case](nodes, args, check)
         require(result['checks'] and all(row['status'] == 'passed' for row in result['checks']), 'incomplete checks')
         require(result['cleanup'] == 'passed', 'cleanup unverified')
@@ -93,7 +98,9 @@ def main():
     args.endpoint = args.endpoint or [os.getenv('S3CHAOS_ENDPOINT', '')]
     args.region = os.getenv('AWS_DEFAULT_REGION') or 'us-east-1'
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    selected = CASES if 'all' in args.case else args.case
+    selected = args.case
+    if 'all' in selected:
+        selected = [case for case in CASES if case != 'kv-cache' or case in selected]
     passed = True
     for case in selected:
         args.case = case

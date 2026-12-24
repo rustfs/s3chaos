@@ -105,7 +105,7 @@ def prerequisites(case):
             try:
                 addr = urlsplit(os.environ[key])
                 origin = (addr.scheme, addr.hostname, addr.port or (443 if addr.scheme == "https" else 80))
-                if case["id"] == "tables-operators":
+                if case["id"] in ("tables-operators", "tables-heartbeat"):
                     origin = origin[1:]
                 if (origin in nodes or addr.scheme not in ("http", "https") or not addr.hostname
                         or case["id"] == "s3-sse-c" and addr.scheme != "https"
@@ -229,6 +229,9 @@ def complete(case, data, history, *, scheduled=True, root=None):
     if key == "vectors-lifecycle":
         from protocol.vectors.lifecycle import complete as lifecycle_complete
         return lifecycle_complete(data)
+    if key == "tables-heartbeat":
+        from protocol.tables.heartbeat import complete as heartbeat_complete
+        return heartbeat_complete(data, history)
     if key == "tables-operators":
         return operators_complete(data, history, scheduled=scheduled)
     if case["domain"] == "tables":
@@ -287,7 +290,7 @@ def observations(data, history):
     counts = Counter(r.get("http_status", r.get("status")) for r in history)
     result = {"requests": len(history), "http": {str(k): v for k, v in counts.items() if type(k) is int}}
     nodes = {node: i for i, node in enumerate(data.get("endpoints", []), 1)}
-    if data.get("case") == "operators":
+    if data.get("case") in ("operators", "heartbeat"):
         # Iceberg REST receipts identify nodes by authority.
         hosts = [urlsplit(origin).netloc for origin in data.get("endpoints", [])]
         nodes = {host: number for number, host in enumerate(hosts, 1) if hosts.count(host) == 1}
@@ -500,7 +503,7 @@ def inspect(path, cases, expected=None, *, require_oidc=False):
     if key == "race" and data.get("scenario") == "replay":
         replay = cases["tables-race"] | {"id": "tables-replay"}
         return snapshot(None, [{"id": replay["id"], **review(replay, path, document=data)}])
-    if key in ("catalog", "race", "maintenance", "engines", "operators"):
+    if key in ("catalog", "race", "maintenance", "engines", "operators", "heartbeat"):
         key = "tables-fresh-bucket" if key == "catalog" and "arn" in data else "tables-" + key
     elif key == "member-recovery":
         key = "member-" + data["fault"] + ("-control" if data["healthy"] else "")

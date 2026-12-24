@@ -118,6 +118,12 @@ class Node:
                                                           'ChecksumSHA256', 'ObjectSize', 'Checksum', 'ContentLength', 'LoggingEnabled') if k in reply})
             if operation == 'get_bucket_versioning':
                 record['response']['configured'] = 'Status' in reply
+            if operation == 'list_objects_v2' and args.get('MaxKeys') == 1:
+                record['response'].update(IsTruncated=reply.get('IsTruncated'), KeyCount=reply.get('KeyCount'),
+                                          entries=len(reply.get('Contents', [])))
+            if operation in ('put_bucket_tagging', 'get_bucket_tagging'):
+                tags = args.get('Tagging', reply).get('TagSet', [])
+                record['owner_sha256'] = [checksum(t['Value'].encode()) for t in tags if t['Key'] == OWNER]
             if operation in ('list_object_versions', 'list_multipart_uploads') and 'Prefix' not in args:
                 kinds = ('Versions', 'DeleteMarkers') if operation == 'list_object_versions' else ('Uploads',)
                 record['response'].update(IsTruncated=reply.get('IsTruncated'),
@@ -222,7 +228,7 @@ def owned_bucket(node, result, region, *, lock=False, reused=False):
 
 
 @contextmanager
-def fixture(result, directory, endpoints, *, lock=False):
+def fixture(result, directory, endpoints, *, lock=False, bucket_factory=None):
     bucket = result['bucket']
     region = result['region']
     guard = threading.Lock()
@@ -241,7 +247,8 @@ def fixture(result, directory, endpoints, *, lock=False):
         for url in endpoints:
             nodes.append(Node(url, bucket, region, log))
         node = nodes[0]
-        with owned_bucket(node, result, region, lock=lock):
+        factory = bucket_factory or owned_bucket
+        with factory(node, result, region, lock=lock):
             yield nodes
     finally:
         for n in nodes:

@@ -4,7 +4,7 @@ from random import Random
 from urllib.parse import quote, urlsplit
 
 from protocol.cross_node import SmokeFailure, origins
-from protocol.s3 import lifecycle_evidence
+from protocol.s3 import kv_cache, lifecycle_evidence
 from protocol.s3.clients import CLIENTS
 from protocol.s3.extensions import ENGINE
 from protocol.s3.conditional_evidence import MODES, conditional_receipts
@@ -13,6 +13,7 @@ from protocol.s3.objects import BOUNDARY_KEY, OBJECT_CASES
 
 CHECKS = {
     **lifecycle_evidence.CHECKS,
+    'kv-cache': ' '.join(kv_cache.PHASES),
     'bucket': 'identity cors website accelerate payment notification logging access lifecycle replication-absent tag-removal',
     'multipart': 'complete active-inventory active-read completed-read boundaries',
     'objects': 'empty escaped boundary stream key-too-long conditions copy tags-and-acl restore-and-torrent',
@@ -68,6 +69,8 @@ def cleanup_receipts(report, requests, remove=None):
     if not (bucket_call(requests[0], 'head_bucket', 'HEAD', 404)
             and bucket_call(requests[1], 'create_bucket', 'PUT')):
         return False
+    if report.get('case') == 's3-kv-cache':
+        return kv_cache.cleanup_receipts(report, requests, bucket_call)
     tag_index = 2
     if report.get('case') == 'secondary' and report['reused']:
         for request, operation in zip(requests[2:4], ('list_object_versions', 'list_multipart_uploads')):
@@ -240,6 +243,8 @@ def check_nodes(data, row, calls):
     def endpoints(op):
         return [r['endpoint'] for r in calls if r['operation'] == op]
 
+    if name.startswith('kv-cache/'):
+        return kv_cache.check_receipts(data, row, calls)
     if name.partition('/')[0] in lifecycle_evidence.CHECKS:
         if name in lifecycle_evidence.SECONDARY_KEYS:
             state = row['secondary']

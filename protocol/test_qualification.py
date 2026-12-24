@@ -298,7 +298,8 @@ time.sleep(5)
     def test_directory_tracks_worker_case_lists_and_profiles(self):
         release = q.selected(self.cases, profile="release")
         ids = {r["id"] for r in release}
-        self.assertEqual({s["id"] for s in release if s["domain"] == "s3"}, {"s3-" + k for k in S3})
+        self.assertEqual({s["id"] for s in release if s["domain"] == "s3"},
+                         {"s3-" + k for k in S3 if k != "kv-cache"})
         self.assertTrue({"vectors-" + k for k in VECTORS} <= ids)
         self.assertTrue({"tables-race", "distributed-outage", "distributed-control", "mixed", "data-smoke"} <= ids)
         self.assertEqual(len(q.selected(self.cases, "oidc")), 13)
@@ -332,22 +333,45 @@ time.sleep(5)
                 else:
                     self.assertIn(case, release)
 
+    def test_bound_engine_and_live_heartbeat_require_explicit_selection(self):
+        env = {"AWS_ACCESS_KEY_ID": "sample", "AWS_SECRET_ACCESS_KEY": "sample",
+               **{f"NODE_{i}": node for i, node in enumerate(NODES, 1)}}
+        with patch.dict(os.environ, env, clear=True), patch.object(q.metadata, "version", return_value="1"):
+            for key in ("s3-kv-cache", "tables-heartbeat"):
+                case = self.cases[key]
+                self.assertEqual(q.selected(self.cases, case=key), [case])
+                self.assertNotIn(case, q.selected(self.cases, case["domain"]))
+                self.assertNotIn(case, q.selected(self.cases, profile="extended"))
+                self.assertNotIn(case, q.selected(self.cases, profile="release"))
+                if key == "tables-heartbeat":
+                    self.assertEqual(q.prerequisites(case), ["S3CHAOS_TABLE_WAREHOUSE"])
+                    os.environ["S3CHAOS_TABLE_WAREHOUSE"] = "dedicated"
+                self.assertEqual(q.prerequisites(case), [])
+                args = q.command(case, Path("run"))
+                self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "--endpoint"], NODES)
+                if key == "tables-heartbeat":
+                    self.assertIn("heartbeat", args)
+                    self.assertEqual(args[args.index("--warehouse")+1], "dedicated")
+                else:
+                    self.assertEqual(args[args.index("--case")+1], "kv-cache")
+
     def test_operator_view_links_rest_receipts_to_nodes_without_showing_addresses(self):
-        data = dict(case="operators", endpoints=NODES)
         requests = [dict(node=f"node{i}:9000", method="HEAD", status=204) for i in (4, 1, 3, 2)]
-        view = q.observations(data, requests)
-        self.assertEqual([r["node"] for r in view["recent"]], [4, 1, 3, 2])
-        self.assertNotIn(":9000", json.dumps(view))
         aliases = [NODES[0], "https://node1:9000", *NODES[2:]]
         env = {f"NODE_{i}": origin for i, origin in enumerate(aliases, 1)}
-        with patch.dict(os.environ, env, clear=True), patch.object(q.metadata, "version", return_value="1"):
-            self.assertIn("NODE_2", q.prerequisites(self.cases["tables-operators"]))
-        view = q.observations(dict(case="operators", endpoints=aliases), requests)
-        self.assertIsNone(view["recent"][1]["node"])
+        for worker in ("operators", "heartbeat"):
+            view = q.observations(dict(case=worker, endpoints=NODES), requests)
+            self.assertEqual([r["node"] for r in view["recent"]], [4, 1, 3, 2])
+            self.assertNotIn(":9000", json.dumps(view))
+            with patch.dict(os.environ, env, clear=True), patch.object(q.metadata, "version", return_value="1"):
+                self.assertIn("NODE_2", q.prerequisites(self.cases["tables-" + worker]))
+            view = q.observations(dict(case=worker, endpoints=aliases), requests)
+            self.assertIsNone(view["recent"][1]["node"])
 
     def test_four_node_inspection_rejects_empty_checks_with_successful_http(self):
         with tempfile.TemporaryDirectory() as folder:
-            for worker, key in (("operators", "tables-operators"), ("vectors-lifecycle", "vectors-lifecycle")):
+            for worker, key in (("operators", "tables-operators"), ("heartbeat", "tables-heartbeat"),
+                                ("vectors-lifecycle", "vectors-lifecycle")):
                 path = Path(folder) / "result.json"
                 path.write_text(json.dumps(dict(case=worker, status="passed", cleanup="passed", phase="finished",
                                                 endpoints=NODES, requests=[request()], checks={})))

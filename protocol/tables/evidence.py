@@ -559,23 +559,41 @@ def _operator_exchanges(data, requests, hosts):
     return cursor == len(requests)
 
 
+def seeded_table_complete(data, requests, case, readback_count):
+    """Check a generated table with two immutable snapshots read through all four nodes."""
+    failures = ("primary_failure", "failure", "cleanup_failure", "operator_cleanup_failure", "failed_readbacks", "error")
+    if (data["case"] != case or data["status"] != "passed" or data["phase"] != "finished"
+            or data["cleanup"] != "passed" or any(data.get(k) for k in failures) or not http_receipts(requests)
+            or len({r["request_id"] for r in requests}) != len(requests)
+            or not all(isinstance(r["request_id"], str) and r["request_id"] for r in requests)):
+        return False
+    endpoints = operator_endpoints(data["endpoints"])
+    run, bucket, ns = data["run_id"], data["warehouse"], data["namespace"]
+    location = f"s3://{bucket}/test-{run}/events"
+    if (not re.fullmatch("[a-f0-9]{32}", run) or ns != "s3chaos_" + run
+            or not re.fullmatch("[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket)
+            or data["prefix"] != f"test-{run}/" or data["location"] != location
+            or str(UUID(data["table_uuid"])) != data["table_uuid"]):
+        return False
+    first, second = data["history"]
+    rows = [{"id": i, "value": f"event_{i}"} for i in (1, 2)]
+    for snapshot, count in ((first, 1), (second, 2)):
+        if (not positive_int(snapshot["id"]) or snapshot["rows"] != rows[:count]
+                or len(snapshot["files"]) != count or not all(
+                    re.fullmatch(re.escape(location) + r"/data/[\w.-]+\.parquet", uri) and n == 1 and positive_int(n)
+                    for uri, n in snapshot["files"].items())):
+            return False
+    read = {"nodes": [e + "/iceberg" for e in endpoints], "snapshot_count": 2, "current": second["id"]}
+    if (first["parent"] is not None or second["parent"] != first["id"] or first["id"] == second["id"]
+            or not first["files"].items() <= second["files"].items()
+            or data["readbacks"] != [read] * readback_count):
+        return False
+    return True
+
+
 def operators_complete(data, requests, *, scheduled):
     """Check the isolated warehouse, repaired file, snapshots and node-specific operation history."""
     try:
-        failures = ("primary_failure", "failure", "cleanup_failure", "operator_cleanup_failure", "failed_readbacks", "error")
-        if (data["case"] != "operators" or data["status"] != "passed" or data["phase"] != "finished"
-                or data["cleanup"] != "passed" or any(data.get(k) for k in failures) or not http_receipts(requests)
-                or len({r["request_id"] for r in requests}) != len(requests)
-                or not all(isinstance(r["request_id"], str) and r["request_id"] for r in requests)):
-            return False
-        endpoints = operator_endpoints(data["endpoints"])
-        run, bucket, ns = data["run_id"], data["warehouse"], data["namespace"]
-        location = f"s3://{bucket}/test-{run}/events"
-        if (not re.fullmatch("[a-f0-9]{32}", run) or ns != "s3chaos_" + run
-                or not re.fullmatch("[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket)
-                or data["prefix"] != f"test-{run}/" or data["location"] != location
-                or str(UUID(data["table_uuid"])) != data["table_uuid"]):
-            return False
         directory = "directory_scans" in data
         if data["operator_cleanup"] != {"directory": "passed" if directory else "not_run", "witness": "passed"}:
             return False
@@ -587,19 +605,10 @@ def operators_complete(data, requests, *, scheduled):
                     or not sum(scans)):
                 return False
 
-        first, second = data["history"]
-        rows = [{"id": i, "value": f"event_{i}"} for i in (1, 2)]
-        for snapshot, count in ((first, 1), (second, 2)):
-            if (not positive_int(snapshot["id"]) or snapshot["rows"] != rows[:count]
-                    or len(snapshot["files"]) != count or not all(
-                        re.fullmatch(re.escape(location) + r"/data/[\w.-]+\.parquet", uri) and n == 1 and positive_int(n)
-                        for uri, n in snapshot["files"].items())):
-                return False
-        read = {"nodes": [e + "/iceberg" for e in endpoints], "snapshot_count": 2, "current": second["id"]}
-        if (first["parent"] is not None or second["parent"] != first["id"] or first["id"] == second["id"]
-                or not first["files"].items() <= second["files"].items()
-                or data["readbacks"] != [read] * (5 if directory else 4)):
+        if not seeded_table_complete(data, requests, "operators", 5 if directory else 4):
             return False
+        first = data["history"][0]
+        endpoints, ns, bucket = operator_endpoints(data["endpoints"]), data["namespace"], data["warehouse"]
         backup, bridge, job = data["backup"], data["bridge"], data["maintenance_job"]
         revisions = data["metadata_revisions"]
         if (len(revisions) != 4 or bridge["before"] not in revisions or bridge["after"] in revisions

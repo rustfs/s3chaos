@@ -60,6 +60,18 @@ python -m protocol.qualification run --case s3-bucket-reuse
 python -m protocol.qualification run --case vectors-lifecycle
 ```
 
+Two checks require explicit selection on an isolated four-node deployment.
+For [S3](S3.md), enable the kv-cache engine on every node and use the
+deployment owner. For [Tables](TABLES.md), provide a dedicated
+`S3CHAOS_TABLE_WAREHOUSE` and permission to run metadata maintenance.
+The heartbeat check must observe a running lease, renew it and confirm
+completion. A run that misses every renewal window fails.
+
+```bash
+python -m protocol.qualification run --case s3-kv-cache
+python -m protocol.qualification run --case tables-heartbeat
+```
+
 For [Tables operator checks](TABLES.md), set `S3CHAOS_OPERATOR_WAREHOUSE`
 to an exclusive, empty table bucket on a disposable deployment. Configure
 directory indexing and fleet confirmation on every node. Stop other writers

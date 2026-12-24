@@ -11,7 +11,7 @@ outputs. All examples below run from the repository root.
 ```sh
 python -m unittest protocol.tables.test_buckets protocol.tables.test_smoke \
   protocol.tables.test_duckdb_readback protocol.tables.test_qualification \
-  protocol.tables.test_operators
+  protocol.tables.test_operators protocol.tables.test_heartbeat
 python -m protocol.tables.qualification catalog > catalog.json
 python -m protocol.tables.qualification maintenance > maintenance.json
 ```
@@ -62,8 +62,7 @@ snapshot ID remains unchanged. The report omits version tokens.
 
 The runner uses public requests scoped to its table. It does not modify
 warehouse directory settings, backup state or external catalog connections.
-The maintenance worker completes its dry run synchronously, so the case has
-no active lease for a successful heartbeat request.
+Use the four-node `heartbeat` case to renew a lease during a maintenance run.
 
 ### Catalog options and committed compaction
 
@@ -140,7 +139,7 @@ generated table. They register the same association twice, publish a property
 revision, reject a stale sync and read back the bridge and table. No external
 service credentials are needed. A synchronous dry run supplies a completed
 job for a late heartbeat. The request must return HTTP 409 and leave the
-job unchanged. Active lease renewal requires a running worker.
+job unchanged.
 
 Cleanup checks ownership before removing each generated namespace and the
 table. It removes object versions under the run-specific data prefix and
@@ -153,6 +152,59 @@ Use a disposable deployment for
 this workload. Reports contain request digests and receipts, snapshot and
 file observations, directory scan counts and backup identifiers. Backup
 bytes, version tokens and worker leases stay out of the report.
+
+## Renew a running maintenance lease
+
+Run `tables-heartbeat` explicitly on a dedicated test warehouse. Use four
+distinct direct host and port pairs on the same deployment, synchronized
+node clocks and a low-latency client. The principal needs permission to run
+maintenance and read job reports. Keep other maintenance clients off the
+generated table.
+
+```sh
+python -B -m protocol.tables.qualification heartbeat \
+  --warehouse "$S3CHAOS_TABLE_WAREHOUSE" \
+  --endpoint "$NODE_1" --endpoint "$NODE_2" \
+  --endpoint "$NODE_3" --endpoint "$NODE_4" > heartbeat.json
+```
+
+If jobs finish too quickly for the polling client, an isolated test
+deployment can add a small delay to requests from node 2 to its peers.
+For example, delay outbound TCP traffic from node 2 to the other three
+nodes on destination port 9000 by 4 ms. Remove the delay after testing.
+The runner leaves network settings unchanged.
+
+The case creates two snapshots and checks that an initial maintenance dry
+run completes without deletions. Node 2 then plans snapshot expiration
+with both snapshots retained.
+Node 1 polls `jobs/latest` during the maintenance request. On observing a
+new `RUNNING` job it posts the current worker and lease IDs to that job's
+`/heartbeat` endpoint. A successful renewal requires HTTP 200, the same
+running job, a new `WORKER_HEARTBEAT` audit event and a strictly increasing
+heartbeat time. The event must record the worker, the new timestamp and a
+`RUNNING` to `RUNNING` transition.
+
+A published job can briefly report `RUNNING` after the worker has recorded
+its finish time. The case compares server timestamps at nanosecond precision
+and requires `started_at < heartbeat_at < finished_at`. The client also
+checks that the maintenance request was still pending when it sent the
+heartbeat. Offline verification reconstructs the overlap from HTTP request
+durations and completion times. The case records attempts in `heartbeat_jobs`,
+including HTTP 200 replies outside that interval
+(`in_window=false`). After a missed window or a concurrent HTTP 409, the
+case starts a fresh job. It fails after 32 attempts without an in-flight
+renewal. The report contains request digests and omits lease values.
+
+For every attempt, both the named job and `jobs/current` must match the
+worker's `SUCCESSFUL` response, with zero deletions. The heartbeat response
+provides the audit event. The worker can publish its own completion report
+without that event. `heartbeat_retained` records whether the same action,
+actor, timestamp and status transition appear in `terminal_heartbeats`.
+Node 3 repeats every accepted heartbeat after completion and must receive
+HTTP 409. Node 4 compares the named job before and after the rejection.
+All four nodes verify the original snapshots, files and rows before cleanup
+removes the generated table and namespace. On cancellation, the runner
+waits for requests in progress and stops issuing polls and renewals.
 
 ## Concurrent and interrupted commits
 
