@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from protocol.cross_node import OWNER, origins, require
+from .buckets import finish_mutation
 from .smoke import SmokeFailure, check_table_target, http_observation, step, verify_rows, verify_snapshots
 
 
@@ -38,6 +39,10 @@ def response_receipt(response):
 
 
 def instrument(catalog, evidence):
+    instrument_session(catalog._session, evidence)
+
+
+def instrument_session(session, evidence):
     """Record signed REST exchanges without request bodies, tokens or response credentials."""
     def record(response, **kwargs):
         request = response.request
@@ -50,7 +55,7 @@ def instrument(catalog, evidence):
                              finished_ns=time_ns(), latency_us=int(response.elapsed.total_seconds() * 1e6),
                              request_sha256=sha256(body).hexdigest()))
 
-    catalog._session.hooks['response'].append(record)
+    session.hooks['response'].append(record)
 
 
 def rest(catalog, path, method='GET', payload=None, *, status=200, key=None, params=None, delegate=False,
@@ -81,6 +86,26 @@ def load(catalog, state, name='events'):
     require(table.properties.get(OWNER) == state['run_id'] and str(table.metadata.table_uuid) == state['table_uuid']
             and table.location().rstrip('/') == state['location'], 'table ownership or location changed')
     return table
+
+
+def verify_empty_child(catalog, child, original_uuid):
+    """Resolve an ambiguous create only for the generated, empty child at its exact location."""
+    from uuid import UUID
+
+    if child.get('table_uuid'):
+        table = load(catalog, child)
+    else:
+        namespace = child['namespace']
+        require(catalog.load_namespace_properties(namespace).get(OWNER) == child['run_id'],
+                'Cannot confirm the secondary namespace')
+        endpoint = catalog.uri.rstrip('/').removesuffix('/iceberg')
+        table = check_table_target(catalog.load_table((namespace, 'events')), endpoint, child['warehouse'])
+        require(table.properties.get(OWNER) == child['run_id'] and table.location().rstrip('/') == child['location'],
+                'Cannot confirm the secondary table')
+    uid = str(table.metadata.table_uuid)
+    require(str(UUID(uid)) == uid and uid != original_uuid and not table.snapshots(),
+            'Expected an independent empty table')
+    child['table_uuid'] = uid
 
 
 def owned_metadata(table, state):
@@ -143,10 +168,18 @@ def row_table(table, rows):
 def create(catalog, state):
     import pyarrow as arrow
 
-    table = catalog.create_table((state['namespace'], 'events'), location=state['location'],
-                                 schema=arrow.schema([('id', arrow.int64()), ('value', arrow.string())]),
-                                 properties={OWNER: state['run_id'], 'commit.retry.num-retries': '0'})
-    state['table_uuid'] = str(table.metadata.table_uuid)
+    target = (state['namespace'], 'events')
+    with finish_mutation():
+        try:
+            table = catalog.create_table(target, location=state['location'],
+                                         schema=arrow.schema([('id', arrow.int64()), ('value', arrow.string())]),
+                                         properties={OWNER: state['run_id'], 'commit.retry.num-retries': '0'})
+        except (OSError, KeyboardInterrupt):
+            # Recover ownership after a lost create response without converting the failure to success.
+            if not state.get('table_uuid') and catalog.table_exists(target):
+                verify_empty_child(catalog, state, original_uuid=None)
+            raise
+        state['table_uuid'] = str(table.metadata.table_uuid)
     return load(catalog, state)
 
 
@@ -353,12 +386,17 @@ def maintenance(catalog, state):
     state['compaction'] = {'files_before': len(current['files']), 'files_after': len(history[-1]['files'])}
 
 
+def seed_rows(state):
+    # File isolation checks need distinct Parquet contents even for same-name tables.
+    prefix = f"{state['warehouse']}_{state['namespace']}_event" if state.get('case') in ('scope', 'disaster-recovery') else 'event'
+    return [{'id': i, 'value': f'{prefix}_{i}'} for i in (1, 2)]
+
+
 def seed(catalog, state, *, capture_revision=None):
     table = create(catalog, state)
     if capture_revision:
         capture_revision(table, state)
-    for i in (1, 2):
-        row = {'id': i, 'value': f'event_{i}'}
+    for row in seed_rows(state):
         remember(state, append(table, row), (state['history'][-1]['rows'] if state['history'] else []) + [row])
         if capture_revision:
             capture_revision(table, state)

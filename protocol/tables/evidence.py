@@ -9,8 +9,12 @@ from uuid import UUID
 
 from protocol.cross_node import OWNER, origins
 from protocol.evidence import positive_int
-from .catalog import COMPACTION_REQUEST, EXPIRATION_REQUEST, operator_endpoints
+from .catalog import COMPACTION_REQUEST, EXPIRATION_REQUEST, operator_endpoints, seed_rows
 from .smoke import SmokeFailure
+
+
+def checksum(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def http_receipts(requests):
@@ -567,7 +571,10 @@ def seeded_table_complete(data, requests, case, readback_count):
             or len({r["request_id"] for r in requests}) != len(requests)
             or not all(isinstance(r["request_id"], str) and r["request_id"] for r in requests)):
         return False
-    endpoints = operator_endpoints(data["endpoints"])
+    return two_snapshot_history(data, operator_endpoints(data["endpoints"]), readback_count)
+
+
+def two_snapshot_history(data, endpoints, readback_count):
     run, bucket, ns = data["run_id"], data["warehouse"], data["namespace"]
     location = f"s3://{bucket}/test-{run}/events"
     if (not re.fullmatch("[a-f0-9]{32}", run) or ns != "s3chaos_" + run
@@ -576,7 +583,7 @@ def seeded_table_complete(data, requests, case, readback_count):
             or str(UUID(data["table_uuid"])) != data["table_uuid"]):
         return False
     first, second = data["history"]
-    rows = [{"id": i, "value": f"event_{i}"} for i in (1, 2)]
+    rows = seed_rows(data)
     for snapshot, count in ((first, 1), (second, 2)):
         if (not positive_int(snapshot["id"]) or snapshot["rows"] != rows[:count]
                 or len(snapshot["files"]) != count or not all(

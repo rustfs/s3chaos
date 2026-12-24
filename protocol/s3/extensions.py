@@ -14,6 +14,7 @@ from protocol.s3.fixture import checksum, etag, read, version
 OBJECTS = 'list_objects_v2_with_metadata'
 VERSIONS = 'list_object_versions_with_metadata'
 ENGINE = 'bucket_engine_operation'
+DELETE_CONFIG = {'delete_bucket_logging': 'logging', 'delete_bucket_notification_configuration': 'notification'}
 NS = '{http://s3.amazonaws.com/doc/2006-03-01/}'
 OBJECT_KEYS = [f'objects/{i}' for i in range(8)]
 
@@ -26,9 +27,16 @@ def request(node, operation, query, *, anonymous=False, body=b'', content_type=N
     from botocore.httpsession import URLLib3Session
 
     method = 'POST' if operation == ENGINE else 'GET'
-    expected, error = (501, 'NotImplemented') if operation == ENGINE and decode is None else (
-        (403, 'AccessDenied') if anonymous else (200, None))
-    url = f'{node.endpoint}/{node.bucket}?' + urlencode(query, quote_via=quote)
+    expected, error = (403, 'AccessDenied') if anonymous else (
+        (501, 'NotImplemented') if operation == ENGINE and decode is None else (200, None))
+    if operation in DELETE_CONFIG:
+        resource = DELETE_CONFIG[operation]
+        require(query == {resource: ''} and not anonymous and not body and decode is None,
+                'invalid configuration deletion')
+        method, expected = 'DELETE', 204
+    else:
+        resource = urlencode(query, quote_via=quote)
+    url = f'{node.endpoint}/{node.bucket}?' + resource
     req = AWSRequest(method=method, url=url, data=body, headers={'Content-Type': content_type} if content_type else {})
     if not anonymous:
         creds = Credentials(os.environ['AWS_ACCESS_KEY_ID'], os.environ['AWS_SECRET_ACCESS_KEY'],
@@ -40,8 +48,11 @@ def request(node, operation, query, *, anonymous=False, body=b'', content_type=N
     record = node.local.record = {
         'operation_id': uuid4().hex, 'operation': operation, 'endpoint': node.endpoint, 'params': params,
         'started_at': now(), 'expected_status': [expected], 'retries': 0, 'outcome': 'unknown',
+        'signed': 'Authorization' in prepared.headers,
     }
-    if decode is not None:
+    if decode is not None and 'continuation-token' in query:
+        record['input_cursor_sha256'] = checksum(query['continuation-token'].encode())
+    if decode is not None or body:
         record['body_sha256'] = checksum(body)
     node.local.barrier = None
     start = monotonic_ns()
@@ -52,8 +63,13 @@ def request(node, operation, query, *, anonymous=False, body=b'', content_type=N
         record.update(finished_ns=monotonic_ns(), http_status=response.status_code,
                       request_id=response.headers.get('x-amz-request-id'))
         require(record['request_id'], f'{operation} missing request ID')
+        if operation in DELETE_CONFIG:
+            require(response.status_code == 204 and not response.content,
+                    f'{operation} unexpected HTTP {response.status_code} or body')
+            record.update(code=None, response={'body_sha256': checksum(response.content)}, outcome='acknowledged')
+            return record['response']
         if decode is not None:
-            require(response.status_code == 200, f"{query['x-rustfs-engine-op']} unexpected HTTP {response.status_code}")
+            require(response.status_code == 200, f"{query.get('x-rustfs-engine-op', operation)} unexpected HTTP {response.status_code}")
             record.update(code=None, response=decode(response), outcome='acknowledged')
             return record['response']
         root = ElementTree.fromstring(response.content)
@@ -172,6 +188,7 @@ def run(nodes, args, check):
         for node in nodes:
             request(node, OBJECTS, {'list-type': '2', 'metadata': 'true'}, anonymous=True)
             request(node, VERSIONS, {'versions': '', 'metadata': 'true'}, anonymous=True)
+            request(node, ENGINE, {'x-rustfs-engine-op': 'inspect'}, anonymous=True)
     with check('extensions/unbound') as evidence:
         original = put(first, 'sentinel', b'unbound')
         for node in nodes:

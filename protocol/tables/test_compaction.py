@@ -1,0 +1,205 @@
+"""Use local Parquet and Avro files to exercise the exact rewrite input fixtures."""
+
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from pyiceberg.io.pyarrow import PyArrowFileIO
+from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC
+from pyiceberg.schema import Schema
+from pyiceberg.table import Table
+from pyiceberg.table.metadata import new_table_metadata
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER
+from pyiceberg.table.update import update_table_metadata
+from pyiceberg.types import LongType, NestedField, StringType
+
+from . import compaction
+from .smoke import SmokeFailure
+
+
+def local_table(root):
+    schema = Schema(NestedField(1, 'id', LongType()), NestedField(2, 'value', StringType()))
+    metadata = new_table_metadata(schema, UNPARTITIONED_PARTITION_SPEC, UNSORTED_SORT_ORDER, root.as_uri())
+    stub = Mock()
+    stub.supports_server_side_planning.return_value = False
+    def commit(table, requirements, updates):
+        return SimpleNamespace(metadata=update_table_metadata(table.metadata, updates),
+                               metadata_location=table.metadata_location)
+
+    stub.commit_table.side_effect = commit
+    return Table(('test', 'events'), metadata, root.as_uri() + '/metadata/base.json', PyArrowFileIO(), stub)
+
+
+class CompactionTests(TestCase):
+    def test_real_snapshot_inputs(self):
+        for kind in compaction.CASES:
+            with self.subTest(kind=kind), TemporaryDirectory() as root:
+                table = local_table(Path(root))
+                trial = dict(kind=kind)
+                compaction.prepare(table, trial)
+                trial['initial'] = [compaction.inspect(table, s, trial) for s in trial['before']]
+                compaction.validate_initial(trial)
+
+    def test_rewrite_checks_retained_history_and_both_deletes(self):
+        with TemporaryDirectory() as root:
+            table = local_table(Path(root))
+            trial = dict(kind='deletes')
+            compaction.prepare(table, trial)
+            initial = trial['initial'] = [compaction.inspect(table, s, trial) for s in trial['before']]
+            last = initial[-1]
+            sid = last['id'] + 1
+            rewritten = dict(id=sid, parent=last['id'], files={trial['singleton']: 2, 'replacement': 2},
+                             rows=last['rows'], delete_files=[trial['singleton_delete']])
+            result = dict(snapshots=[*initial, rewritten], current=sid, unreadable=[])
+            trial.update(readbacks=[deepcopy(result), deepcopy(result)],
+                         rewrite=dict(status=200, files=2, groups=1, base=last['id'], committed='revision'))
+            compaction.verify(trial)
+            for change in ('unreadable', 'revived', 'forgotten', 'history'):
+                with self.subTest(change=change), self.assertRaises(SmokeFailure):
+                    data = deepcopy(trial)
+                    for report in data['readbacks']:
+                        if change == 'unreadable':
+                            report['unreadable'].append(dict(id=sid, scheme='relative'))
+                        elif change == 'revived':
+                            report['snapshots'][-1]['rows'] = [compaction.row(1), *last['rows']]
+                        elif change == 'forgotten':
+                            report['snapshots'][-1]['delete_files'] = []
+                        else:
+                            report['snapshots'].pop(0)
+                    compaction.verify(data)
+
+    def test_failed_rewrite_does_not_suppress_siblings_or_remove_a_foreign_namespace(self):
+        node = Mock()
+        state = dict(warehouse='test', endpoints=['node'], region='us-east-1')
+        namespace = {}
+        def create(name, owner):
+            if len(namespace) == 1:
+                namespace[name] = {'owner': 'foreign'}
+                raise SmokeFailure('already exists')
+            namespace[name] = owner
+
+        node.create_namespace.side_effect = create
+        node.load_namespace_properties.side_effect = namespace.__getitem__
+        with patch.object(compaction, 'exercise', side_effect=SmokeFailure('unreadable')), \
+                patch('protocol.tables.qualification.cleanup') as cleanup, self.assertRaises(SmokeFailure):
+            compaction.run([node], state)
+        self.assertEqual([t['kind'] for t in state['trials']], list(compaction.CASES))
+        self.assertEqual([c.args[1]['kind'] for c in cleanup.call_args_list], ['deletes', 'append'])
+        self.assertEqual(state['operator_cleanup'], dict(deletes='passed', partitions='not_run', append='passed'))
+
+    def test_unreadable_rewrite_still_checks_both_readers_after_failed_retry(self):
+        with TemporaryDirectory() as root:
+            table = local_table(Path(root))
+            trial = dict(kind='append', namespace='test')
+            from contextlib import nullcontext
+            with patch.object(compaction.commits, 'loaded', side_effect=lambda *a, **kw: nullcontext(table)), \
+                    patch.object(compaction.commits, 'overlap', return_value=[
+                        dict(status=409, start_ns=1, end_ns=5), dict(status=200, start_ns=2, end_ns=4)]), \
+                    patch.object(compaction, 'append_intent', side_effect=[{}, FileNotFoundError()]), \
+                    patch.object(compaction, 'verify', side_effect=SmokeFailure('failed retry')), \
+                    self.assertRaises(SmokeFailure):
+                compaction.exercise([Mock() for _ in range(4)], trial)
+            self.assertEqual(trial['writer_retry'], dict(status=None, error='FileNotFoundError'))
+            self.assertEqual([r['snapshots'] for r in trial['readbacks']], [trial['initial']] * 2)
+
+    def test_ambiguous_create_only_removes_confirmed_namespace(self):
+        from pyiceberg.exceptions import NoSuchNamespaceError
+
+        node = Mock()
+        state = dict(warehouse='test', endpoints=['node'], region='us-east-1')
+        created = {}
+
+        def create(ns, owner):
+            created[ns] = owner
+            raise TimeoutError('lost response')
+
+        def observe(ns):
+            if len(created) == 1:
+                return created[ns]
+            if len(created) == 2:
+                return {compaction.OWNER: 'another-run'}
+            raise NoSuchNamespaceError(ns)
+
+        node.create_namespace.side_effect = create
+        node.load_namespace_properties.side_effect = observe
+        with patch('protocol.tables.qualification.cleanup') as cleanup, self.assertRaises(SmokeFailure):
+            compaction.run([node], state)
+        self.assertEqual([c.args[0] for c in node.load_namespace_properties.call_args_list], list(created))
+        cleanup.assert_called_once_with(node, state['trials'][0])
+        self.assertEqual(state['operator_cleanup'], dict(deletes='passed', partitions='not_run', append='not_run'))
+        self.assertTrue(all(t['status'] == 'failed' for t in state['trials']))
+
+    def test_deferred_interrupt_cannot_hide_completed_cleanup(self):
+        from .buckets import defer_mutation_interrupt
+
+        state = dict(warehouse='test', endpoints=['node'], region='us-east-1')
+        node = Mock()
+        node.load_namespace_properties.side_effect = lambda ns: {compaction.OWNER: ns.removeprefix('s3chaos_')}
+
+        def cleanup(*_):
+            self.assertTrue(defer_mutation_interrupt())
+
+        with patch.object(compaction, 'exercise'), patch('protocol.tables.qualification.cleanup', cleanup), \
+                self.assertRaises(KeyboardInterrupt):
+            compaction.run([node], state)
+        self.assertEqual(state['operator_cleanup'], {'deletes': 'passed'})
+
+    def test_reader_failure_preserves_phase_without_exception_message(self):
+        from contextlib import ExitStack, nullcontext
+        from pyiceberg.manifest import ManifestFile
+        from pyiceberg.table import DataScan
+        from pyiceberg.table.snapshots import Snapshot
+
+        for cls, method, phase in ((Snapshot, 'manifests', 'manifest-list-decode'),
+                                   (ManifestFile, 'fetch_manifest_entry', 'manifest-entries-decode'),
+                                   (DataScan, 'plan_files', 'plan-files'), (DataScan, 'to_arrow', 'row-scan')):
+            with self.subTest(phase=phase), TemporaryDirectory() as root, ExitStack() as stack:
+                table = local_table(Path(root))
+                trial = dict(kind='partitions', namespace='test')
+
+                def fault(*_):
+                    stack.enter_context(patch.object(cls, method, side_effect=ValueError('sensitive diagnostic')))
+                    return dict(status=200, groups=1, files=2, committed='pointer')
+
+                stack.enter_context(patch.object(compaction.commits, 'loaded', side_effect=lambda *a, **kw: nullcontext(table)))
+                stack.enter_context(patch.object(compaction, 'compact', side_effect=fault))
+                with self.assertRaisesRegex(SmokeFailure, 'unreadable'):
+                    compaction.exercise([Mock() for _ in range(4)], trial)
+                self.assertEqual(len(trial['readbacks']), 2)
+                for report in trial['readbacks']:
+                    self.assertEqual(report['unreadable'], [
+                        dict(id=s['id'], stage=phase, scheme='file', error='ValueError') for s in trial['before']])
+                self.assertNotIn('sensitive diagnostic', str(trial))
+
+    def test_partition_rewrite_must_combine_files_within_the_new_spec(self):
+        with TemporaryDirectory() as root:
+            table = local_table(Path(root))
+            trial = dict(kind='partitions')
+            compaction.prepare(table, trial)
+            initial = trial['initial'] = [compaction.inspect(table, s, trial) for s in trial['before']]
+            last = initial[-1]
+            self.assertEqual(compaction.partition_files(last), {('bucket-0',): 2, ('bucket-1',): 2})
+            trial['rewrite'] = dict(status=200, files=2, groups=1, base=last['id'], committed='revision')
+
+            def combine(spec, values):
+                merged = deepcopy(last)
+                merged.update(id=last['id'] + 1, parent=last['id'])
+                pair = [p for p, info in last['partitions'].items() if info[:2] == [spec, values]]
+                self.assertEqual(len(pair), 2)
+                merged['files']['combined'] = sum(merged['files'].pop(p) for p in pair)
+                for path in pair:
+                    merged['partitions'].pop(path)
+                merged['partitions']['combined'] = [spec, values, 0]
+                result = dict(current=merged['id'], snapshots=[*initial, merged], unreadable=[])
+                trial['readbacks'] = [result, deepcopy(result)]
+                compaction.verify(trial)
+
+            with self.assertRaisesRegex(SmokeFailure, 'no file reduction within a spec 1 partition'):
+                combine(0, [])
+            combine(1, ['bucket-0'])
+            trial['rewrite'] = dict(status=400)
+            with self.assertRaisesRegex(SmokeFailure, 'no committed file rewrite'):
+                combine(1, ['bucket-1'])

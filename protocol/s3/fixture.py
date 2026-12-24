@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
 import os
+import signal
 import threading
 from time import monotonic_ns
 from urllib.parse import urlsplit
@@ -14,6 +15,33 @@ from uuid import uuid4
 from protocol.cross_node import OWNER, require
 from protocol.data_smoke import now
 from protocol.tables.smoke import SmokeFailure
+
+
+REQUEST_FIELDS = ('Bucket', 'Key', 'VersionId', 'IfMatch', 'IfNoneMatch', 'Range', 'UploadId',
+                  'PartNumber', 'Prefix', 'Delimiter', 'MaxKeys', 'ChecksumSHA256', 'CopySource', 'Delete',
+                  'MultipartUpload', 'VersioningConfiguration', 'ServerSideEncryption', 'BucketLoggingStatus')
+
+
+@contextmanager
+def defer_cancellation():
+    """Finish a bounded service transition or shutdown before delivering a pending cancellation."""
+    pending = None
+    previous = {}
+
+    def defer(signum, frame):
+        nonlocal pending
+        pending = signum
+
+    # The helper may start a long-lived service, which must inherit an unblocked signal mask.
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, defer)
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if pending is not None:
+            signal.raise_signal(pending)
 
 
 def checksum(data):
@@ -59,20 +87,23 @@ def assert_deleted(reply):
     expected_error(reply, (404, 'NoSuchKey'))
 
 
-def sdk(endpoint, region, style='path'):
+def sdk(endpoint, region, style='path', *, credentials=None):
     import boto3
     from botocore.config import Config
-    return boto3.client('s3', endpoint_url=endpoint, region_name=region,
-                        config=Config(connect_timeout=5, read_timeout=30, signature_version='s3v4',
+    proxies = {} if urlsplit(endpoint).hostname in ('127.0.0.1', '::1', 'localhost') else None
+    return boto3.client('s3', endpoint_url=endpoint, region_name=region, **(credentials or {}),
+                        config=Config(connect_timeout=5, read_timeout=30, signature_version='s3v4', proxies=proxies,
                                       retries={'total_max_attempts': 1}, s3={'addressing_style': style}))
 
 
 class Node:
     """One independent client per endpoint. Record only fields safe for a report."""
 
-    def __init__(self, endpoint, bucket, region, log, style='path'):
+    def __init__(self, endpoint, bucket, region, log, style='path', *, credentials=None):
         self.endpoint, self.bucket, self.log = endpoint, bucket, log
-        self.client = sdk(endpoint, region, style)
+        self.client = sdk(endpoint, region, style, credentials=credentials) if credentials else sdk(endpoint, region, style)
+        self.temporary = bool(credentials and credentials.get('aws_session_token'))
+        self.session_id = checksum((bucket + ':' + credentials['aws_access_key_id']).encode()) if credentials else None
         self.local = threading.local()
         self.client.meta.events.register('before-send.s3', self.before_send)
 
@@ -81,24 +112,35 @@ class Node:
         require('sent_ns' not in record, 'SDK sent an unexpected retry')
         record.update(method=request.method, host=urlsplit(request.url).netloc,
                       path=urlsplit(request.url).path)
+        if 'input_sha256' in record:
+            record['signed'] = 'Authorization' in request.headers
+            if self.session_id:
+                auth = request.headers['Authorization']
+                auth = auth.decode() if isinstance(auth, bytes) else auth
+                key = auth.partition('Credential=')[2].partition('/')[0]
+                require(bool(request.headers.get('X-Amz-Security-Token')) is self.temporary and
+                        checksum((self.bucket + ':' + key).encode()) == self.session_id, 'wrong session signer')
+                record['session_id'] = self.session_id
+            origin = request.headers.get('Origin')
+            if origin is not None:
+                record['origin'] = origin.decode() if isinstance(origin, bytes) else origin
         if request.method in ('PUT', 'POST', 'DELETE'):
             self.log({**record, 'event': 'intent'})
         if self.local.barrier is not None:
             self.local.barrier.wait(timeout=15)
         record['sent_ns'] = monotonic_ns()
 
-    def call(self, operation, *, allow=(), barrier=None, expected=200, **args):
+    def call(self, operation, *, allow=(), barrier=None, expected=200, capture=None, **args):
         from botocore.exceptions import ClientError
         if operation != 'list_buckets':
             args.setdefault('Bucket', self.bucket)
-        fields = ('Bucket', 'Key', 'VersionId', 'IfMatch', 'IfNoneMatch', 'Range', 'UploadId',
-                  'PartNumber', 'Prefix', 'Delimiter', 'MaxKeys', 'ChecksumSHA256', 'CopySource', 'Delete',
-                  'MultipartUpload', 'VersioningConfiguration', 'ServerSideEncryption', 'BucketLoggingStatus')
         record = self.local.record = {
             'operation_id': uuid4().hex, 'operation': operation, 'endpoint': self.endpoint,
-            'params': {k: args[k] for k in fields if k in args},
+            'params': {k: args[k] for k in REQUEST_FIELDS if k in args},
             'expected_status': [expected, *allow], 'started_at': now(), 'outcome': 'unknown',
         }
+        if capture is not None:
+            record['input_sha256'] = capture.fingerprint(args)
         if isinstance(args.get('Body'), bytes):
             record['body_sha256'] = checksum(args['Body'])
         self.local.barrier = barrier
@@ -130,12 +172,14 @@ class Node:
                                           entries=sum(len(reply.get(k, [])) for k in kinds))
             if (http == expected and 'Error' not in reply) or (http == 304 and http in allow):
                 record['outcome'] = 'acknowledged'
-            elif isinstance(http, int) and 400 <= http < 500 and http != 408:
+            elif isinstance(http, int) and ((400 <= http < 500 and http != 408) or (http in allow and http in (500, 503, 507))):
                 record['outcome'] = 'rejected'
             require((http == expected and 'Error' not in reply) or (http in allow and 'Error' in reply),
                     f'{operation} unexpected HTTP {http} ({code})')
             require(record['retries'] == 0 and record['request_id'] and 'sent_ns' in record,
                     f'{operation} missing request evidence or retried')
+            if capture is not None:
+                record['response'].update(capture.observe(reply))
             return reply
         except BaseException as exc:
             if 'reply' in locals() and 'Body' in reply:
@@ -147,7 +191,7 @@ class Node:
             self.log(record)
 
 
-def race(operations):
+def race(operations, *, receipts=False):
     """Require overlapping wire requests. A serial execution proves no race."""
     barrier = threading.Barrier(len(operations))
 
@@ -163,7 +207,7 @@ def race(operations):
         results = list(pool.map(invoke, operations))
     require(max(row['sent_ns'] for _, row in results) < min(row['finished_ns'] for _, row in results),
             'wire requests did not overlap')
-    return [reply for reply, _ in results]
+    return [record for _, record in results] if receipts else [reply for reply, _ in results]
 
 
 def delete_batch(node, entries, **params):

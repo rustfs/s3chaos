@@ -19,6 +19,8 @@ from .smoke import SmokeFailure, step
 
 MAX_JOBS = 32
 MAX_POLLS = 96
+OWNERSHIP = ('worker', 'lease')
+MISSED = ('maintenance job is not running', 'maintenance job is not current')
 PLAN = {'delete': False, 'retain-recent-metadata-files': 1,
         'snapshot-expiration': {'min-snapshots-to-keep': 2, 'max-snapshot-age-ms': 86_400_000}}
 
@@ -47,7 +49,7 @@ def event_summary(event):
     return {key: event[key] for key in ('action', 'actor', 'timestamp', 'before-status', 'after-status')}
 
 
-def in_window(trial, exchanges):
+def requests_overlap(trial, exchanges):
     """Corroborate the server timestamps with the client's actual overlapping HTTP requests."""
     worker, = [r for r in exchanges if r['path'].endswith('/metadata')]
     heartbeat, = [r for r in exchanges if r['path'].endswith('/heartbeat')]
@@ -60,8 +62,44 @@ def in_window(trial, exchanges):
     worker_start = worker['finished_ns'] - 1000 * worker['latency_us']
     heartbeat_start = heartbeat['finished_ns'] - 1000 * heartbeat['latency_us']
     return (receipt['worker_pending'] and 0 < worker_start < observation['finished_ns']
-            <= heartbeat_start < worker['finished_ns']
-            and timestamp(receipt['heartbeat_at']) < timestamp(trial['finished_at']))
+            <= heartbeat_start < worker['finished_ns'])
+
+
+def in_window(trial, exchanges):
+    return requests_overlap(trial, exchanges) and timestamp(
+        trial['renewal']['heartbeat_at']) < timestamp(trial['finished_at'])
+
+
+def reject_foreign(node, path, running, receipt, body, worker_call, mismatch):
+    # Alter only one field, leaving the other bound to the observed active lease.
+    job = running['job']
+    invalid = dict(body)
+    invalid[mismatch + '-id'] = 's3chaos-foreign' if mismatch == 'worker' else job['job_id']
+    require(invalid != body, 'foreign selector unexpectedly matches the current lease')
+    receipt.update(before=job['heartbeat_at'], request_sha256=digest(invalid))
+    with finish_mutation():
+        receipt['worker_pending'] = not worker_call.done()
+        error = rest(node, path + '/heartbeat', 'POST', invalid, status=409)['error']
+    reason = f'maintenance {mismatch} does not match'
+    require(error['type'] == 'CommitFailedException' and error['message'] in (*MISSED, reason),
+            'unexpected error for a foreign maintenance heartbeat')
+    receipt.update(http_status=409, reason=error['message'])
+
+
+def ownership_rejected(trial, exchanges):
+    mismatch, receipt = trial['mismatch'], trial['renewal']
+    expected = f'maintenance {mismatch} does not match'
+    require(receipt['http_status'] == 409 and receipt['reason'] in (*MISSED, expected)
+            and trial['terminal_heartbeats'] == [] and trial['completed_heartbeat_at'] == trial['started_at']
+            and receipt['before'] == trial['started_at'] and receipt['request_sha256'] != trial['request_sha256']
+            and receipt['request_sha256'] not in (digest({}), sha256(b'').hexdigest()),
+            'foreign request changed the job or reused its current lease')
+    lease_probe = digest({'lease-id': trial['job'], 'worker-id': 'rustfs-admin'})
+    require(mismatch in OWNERSHIP and re.fullmatch('[a-f0-9]{64}', receipt['request_sha256'])
+            and (receipt['request_sha256'] == lease_probe) == (mismatch == 'lease')
+            and receipt['request_sha256'] != digest({'lease-id': trial['job'], 'worker-id': 's3chaos-foreign'}),
+            'ownership probe changed the wrong field')
+    return receipt['reason'] == expected and requests_overlap(trial, exchanges)
 
 
 def renew(node, path, running, receipt, body, worker_call):
@@ -112,7 +150,7 @@ def completion(report):
     return result
 
 
-def run_job(nodes, path, state, trial, previous):
+def run_job(nodes, path, state, trial, previous, mismatch=None):
     start = len(state['requests'])
     polls = trial['polls'] = []
 
@@ -132,7 +170,11 @@ def run_job(nodes, path, state, trial, previous):
             require(job['status'] in ('RUNNING', 'SUCCESSFUL'), 'unexpected maintenance job state')
             if job['status'] == 'RUNNING':
                 trial['renewal'] = receipt = {'node': 0}
-                renew(nodes[0], path + 'jobs/' + job['job_id'], report, receipt, body, worker_call)
+                args = nodes[0], path + 'jobs/' + job['job_id'], report, receipt, body, worker_call
+                if mismatch:
+                    reject_foreign(*args, mismatch)
+                else:
+                    renew(*args)
             return job['job_id'], body
 
     # Run the synchronous maintenance request in the background. The main
@@ -165,6 +207,16 @@ def run_job(nodes, path, state, trial, previous):
                 'late heartbeat changed a completed job')
         trial.update(late_heartbeat=409, unchanged=True)
     heartbeats = [r for r in state['requests'][start:] if r['path'].endswith('/heartbeat')]
+    if mismatch:
+        trial['mismatch'] = mismatch
+        trial['terminal_heartbeats'] = [event_summary(e) for e in completed['audit-events']
+                                        if e['action'] == 'WORKER_HEARTBEAT']
+        trial['completed_heartbeat_at'] = job['heartbeat_at']
+        require([r['request_sha256'] for r in heartbeats] ==
+                ([trial['renewal']['request_sha256']] if 'renewal' in trial else []),
+                'wrong foreign request digest')
+        trial['in_window'] = 'renewal' in trial and ownership_rejected(trial, exchanges)
+        return trial['in_window']
     require(len(heartbeats) == int('renewal' in trial) + int(renewed)
             and all(r['request_sha256'] == digest(body) for r in heartbeats), 'heartbeat request differs from active lease')
     # The published RUNNING alias can briefly outlive the actual work.
@@ -188,14 +240,19 @@ def run(nodes, state):
         validate_job(initial['job'], state)
         state['initial_job'] = completion(initial)
         previous = state['initial_job']['job']
-    with step('renew running maintenance lease'):
-        for _ in range(MAX_JOBS):
-            trials.append({})
-            if run_job(nodes, path, state, trials[-1], previous):
-                break
-            previous = trials[-1]['job']
-        else:
-            raise SmokeFailure('no running maintenance lease was successfully renewed')
+    modes = OWNERSHIP if state['case'] == 'heartbeat-ownership' else (None,)
+    for mismatch in modes:
+        with step('reject foreign ' + mismatch if mismatch else 'renew running maintenance lease'):
+            for _ in range(MAX_JOBS):
+                trials.append({})
+                success = run_job(nodes, path, state, trials[-1], previous, mismatch)
+                previous = trials[-1]['job']
+                if success:
+                    break
+            else:
+                if mismatch:
+                    raise SmokeFailure('no active job rejected the foreign ' + mismatch)
+                raise SmokeFailure('no running maintenance lease was successfully renewed')
     with step('read heartbeat snapshots on all four nodes'):
         commits.readback(nodes, state)
 
@@ -203,10 +260,13 @@ def run(nodes, state):
 def complete(data, requests):
     """Match each maintenance dry run, its concurrent polls and the completed-lease rejection."""
     try:
-        if not seeded_table_complete(data, requests, 'heartbeat', 1) or requests != data['requests']:
+        ownership = data['case'] == 'heartbeat-ownership'
+        case = 'heartbeat-ownership' if ownership else 'heartbeat'
+        if not seeded_table_complete(data, requests, case, 1) or requests != data['requests']:
             return False
         jobs = data['heartbeat_jobs']
-        if not 1 <= len(jobs) <= MAX_JOBS or len({job['job'] for job in jobs}) != len(jobs):
+        stage, attempts = 0, 0
+        if not 1 <= len(jobs) <= MAX_JOBS * (2 if ownership else 1) or len({job['job'] for job in jobs}) != len(jobs):
             return False
         hosts = [urlsplit(node).netloc for node in operator_endpoints(data['endpoints'])]
         root = f"/iceberg/v1/{data['warehouse']}/namespaces"
@@ -245,12 +305,20 @@ def complete(data, requests):
                 return False
             if bool(renewal) != (polls[-1] == 'RUNNING'):
                 return False
-            if renewal and (renewal['request_sha256'] != body or type(renewal['worker_pending']) is not bool
-                            or renewal['node'] != 0):
+            if renewal and (type(renewal['worker_pending']) is not bool or renewal['node'] != 0):
                 return False
             final = index == len(jobs) - 1
             renewed = renewal and renewal['http_status'] == 200
-            if renewed:
+            if ownership:
+                attempts += 1
+                if (attempts > MAX_JOBS or trial['mismatch'] != OWNERSHIP[stage] or renewed
+                        or trial['terminal_heartbeats'] or trial['completed_heartbeat_at'] != trial['started_at']):
+                    return False
+                if renewal:
+                    body = renewal['request_sha256']
+            elif renewal and renewal['request_sha256'] != body:
+                return False
+            elif renewed:
                 validate_renewal(renewal)
                 events = trial['terminal_heartbeats']
                 if (renewal['before'] != trial['started_at'] or not isinstance(events, list)
@@ -277,13 +345,22 @@ def complete(data, requests):
                     heartbeat_pending = False
                 else:
                     return False
-            if renewed and (trial['in_window'] is not final or in_window(trial, requests[start:cursor]) != final):
+            if ownership:
+                rejected = bool(renewal) and ownership_rejected(trial, requests[start:cursor])
+                if trial['in_window'] is not rejected:
+                    return False
+                if rejected:
+                    stage += 1
+                    attempts = 0
+            elif renewed and (trial['in_window'] is not final or in_window(trial, requests[start:cursor]) != final):
                 return False
             call(3, 'GET', job_path)
             call(1, 'GET', path + 'jobs/current')
             if renewed:
                 call(2, 'POST', job_path + '/heartbeat', 409, body)
                 call(3, 'GET', job_path)
+        if ownership and stage != len(OWNERSHIP):
+            return False
         if Counter(r['node'] for r in requests[cursor:cursor + 4]) != Counter(hosts):
             return False
         for _ in hosts:

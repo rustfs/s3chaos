@@ -14,7 +14,10 @@ python -m protocol.vectors.qualification --case pages \
 python -m protocol.vectors.lifecycle \
   --endpoint "$NODE_1" --endpoint "$NODE_2" --endpoint "$NODE_3" --endpoint "$NODE_4" > lifecycle.json
 python -m unittest protocol.vectors.test_smoke protocol.vectors.test_recall protocol.vectors.test_lifecycle \
-  protocol.vectors.test_qualification protocol.vectors.test_quality protocol.vectors.test_lance_evidence
+  protocol.vectors.test_qualification protocol.vectors.test_quality protocol.vectors.test_lance_evidence \
+  protocol.vectors.test_activity protocol.vectors.test_recovery protocol.vectors.test_storage \
+  protocol.vectors.test_interruptions protocol.vectors.test_quota_rankings protocol.vectors.test_accounts \
+  protocol.vectors.test_cluster protocol.vectors.test_compaction protocol.vectors.test_rebuild protocol.vectors.test_index_release
 ```
 
 | Selection | Operation and pass criteria | Capacity and time to allow |
@@ -58,6 +61,281 @@ Inspect `checks`, `requests` and `resources` in `lifecycle.json`. The worker ver
 the node and error code for each expected rejection, and requires a successful cleanup for every resource.
 It confirms the ownership tag immediately before cleanup and verifies that each deleted name returns HTTP 404.
 Physical storage reclamation runs asynchronously in RustFS.
+
+## Four-node concurrency, access, retirement and rankings
+
+These independent workers create only run-owned temporary vector buckets and indexes. Use the same four
+direct node origins as for `vectors-lifecycle`. Each invocation writes a JSON report to stdout.
+
+```bash
+for name in concurrency controls sessions retirement rankings
+do
+  python -m "protocol.vectors.$name" \
+    --endpoint "$NODE_1" --endpoint "$NODE_2" --endpoint "$NODE_3" --endpoint "$NODE_4" > "vectors-$name.json"
+done
+```
+
+| Qualification case | Prerequisites and checks |
+| --- | --- |
+| `vectors-concurrency` | Use one authorized account. Create the same bucket and index concurrently on different nodes. Each race requires one HTTP 200 and one 409. Compare both overlapping batches, a replay, and every legal state of a concurrent read, write and deletion. Reapply ENHANCED during writes and queries. Compute Euclidean rankings independently on each node, including equal distances and an empty filter result. |
+| `vectors-controls` | Configure the same SSE-S3 wrapping key on each node or use a working KMS. Check AES256 inheritance, two independently searchable text fields, selective field removal and a sibling index. Replace a tag-conditioned policy during a read. Check the complete document, effective permissions, untouched tags and original coordinates after each change. |
+| `vectors-sessions` | Use long-term credentials permitted to call STS AssumeRole. Six 900-second sessions exercise query-only, read-only, write-only, sibling index and tag-based grants. Check denied text and hybrid queries, configuration reads and mutations, a cursor transferred to a second reader, and revocation and restoration in the same session. Credentials expire automatically. The report uses a per-run digest of each temporary access key ID and excludes session tokens and secrets. |
+| `vectors-rankings` | Shuffle 195 rows in three clusters with repeated coordinates and three outliers. At each of four stages, compare every row and eight exact Euclidean searches on all four nodes. Compare distances at float32 precision, check UTF-8 key ordering across tied cutoffs and continue a 137-neighbor query and an independent listing from the original snapshot after updates and deletions. |
+| `vectors-retirement` | Exercise bucket and index paging during creation and deletion. Add a text field to 4,097 rows, observe BUILDING, race a write with index deletion, then recreate the index and check for old rows, tags and text configuration. Race a fresh index creation with bucket deletion. Check either a usable index in the surviving bucket or rejection of the create, then reuse the bucket name and verify its new creation time. |
+
+Inspect the captured HTTP operation, request ID, origin, body digest and time interval in `requests`.
+The `checks` entries link to those IDs and preserve the SDK result fields used for ranking, authorization and
+inventory checks. The offline inspector repeats the same business assertions. It checks that racing requests
+overlap, that each expected rejection has its precise service error and that the cleanup sequence confirms
+ownership and absence. Continuation tokens stay in memory. The digest of the next request binds each
+continuation to its page. A missing required overlap or a text build that has already finished fails the case.
+Logical deletion alone does not prove physical reclamation.
+
+## Isolated restart and KMS recovery
+
+```bash
+python -m protocol.vectors.recovery --binary "$RUSTFS_BINARY" > vectors-recovery.json
+```
+
+`vectors-recovery` starts its own RustFS executable on loopback, using a temporary directory containing four
+disks, random credentials and a private static KMS. It needs the packages in `protocol/requirements-data.txt`.
+It uses no deployment endpoint. The command kills only the worker's initial process after observing a text
+build in progress. Each later process reuses the same four directories.
+
+1. With Vectors enabled, write an encrypted index, an ordinary S3 object and an Iceberg row. Verify that an
+   actual managed Lance object and its bucket listing are forbidden through S3. Store two distinct bucket policies.
+2. With Vectors disabled, require HTTP 503 for bucket lookup and listing. Read the S3 object, list the table
+   bucket and reload the same Iceberg table, snapshot and rows.
+3. With Vectors enabled and KMS unavailable, require HTTP 503 for encrypted reads, queries, batch replacement
+   and index creation. Verify that the failed index was never published.
+4. Restore KMS. Verify both policies, modes, creation times and inventories, inspect the original encrypted rows,
+   retry the failed creation and check inheritance. Wait for ACTIVE, query old and new text and exclude deleted rows.
+
+The report records the executable SHA-256, process IDs, stop results, request boundaries, control reads and
+temporary directory removal. `requests` counts Vectors calls. Separate S3, Tables and Iceberg receipts are stored
+with the corresponding control check. The offline inspector rejects missing stages and requests outside the
+recorded process windows.
+
+## Named IAM users and bucket policy grants
+
+```bash
+python -m protocol.vectors.accounts --binary "$RUSTFS_BINARY" > vectors-accounts.json
+```
+
+`vectors-accounts` starts a private loopback server, creates two IAM users and attaches a separate
+policy to each user. Both race to create a tagged bucket. Exactly one request succeeds, the other returns
+HTTP 409 and a retry must preserve the winning ownership tag. One user has service-level listing
+permission and must see exactly the public names and ARNs. The other receives HTTP 403. Each user can
+look up its assigned bucket and receives HTTP 403 on the other bucket.
+
+The owner grants QueryVectors on a different index to each user through the bucket policy. Cross-index
+queries, writes and point reads remain forbidden. Deleting the policy removes both named grants.
+An independent IAM grant on a third index must work before, during and after the policy change.
+Finally, the worker verifies all three indexes and removes the test users, policies and data. The report
+retains ten signed administration receipts under `checks.iam` and Vectors SDK receipts under `requests`.
+
+## Interrupted requests and a lost success response
+
+```bash
+python -m protocol.vectors.interruptions --binary "$RUSTFS_BINARY" > vectors-interruptions.json
+```
+
+`vectors-interruptions` starts five private RustFS processes in sequence over the same four directories.
+Each of the first four processes receives a signed HTTP request on loopback. The worker waits for a
+specific storage transition, pauses the child with SIGSTOP, verifies that no response is readable,
+records the marker size and SHA-256, sends SIGKILL and checks for a disconnected HTTP connection.
+An early response, missing marker or timeout fails the run.
+
+| Operation | Storage transition | Recovery check |
+| --- | --- | --- |
+| CreateVectorBucket | New physical bucket with the requested directory record | Match the published name to its listing or retry a discarded reservation. Check ownership, policy and writes. |
+| DeleteVectorBucket | New pending retirement record for the original physical bucket | If the bucket survived, verify its identity, policy and ownership. Retry deletion and check an empty replacement. |
+| CreateIndex | First version manifest under a previously empty control bucket | Retry creation and verify a single published index, its schema, ownership, initial contents and successful writes. |
+| DeleteVectors | New deletion file under the dataset containing the seed fragment | Accept only complete pre-delete or post-delete data. Repeat the deletion and compare point reads, listing and search results, including unaffected rows. |
+
+The four interrupted exchanges have no server response IDs. The offline inspector checks each operation
+in `checks` against the request digest, marker path, process ID, timestamps and exit status. SDK calls in
+`requests` verify recovery and cleanup. All restarts use one private server.
+
+A separate request creates a new tagged bucket. A socket observer peeks at the HTTP 200 status and the
+client closes without consuming the response. The worker adds an index, rows and a policy, retries
+creation and requires HTTP 409 with the original bucket and contents intact. The discarded response is
+recorded under `checks.lost-reply`.
+
+## Four-process restart and loss of write quorum
+
+```bash
+python -m protocol.vectors.cluster --binary "$RUSTFS_BINARY" > vectors-cluster.json
+```
+
+`vectors-cluster` creates four loopback processes with a single erasure set under a temporary directory.
+It compares the deployment ID, disk IDs, ordering and process IDs across member replacements. A restart
+must replace exactly the selected members. Only these child processes receive signals.
+
+- Interrupt DeleteVectorBucket and DeleteVectors when their storage markers appear. Restart the receiving
+  member, inspect the result through peers and retry through a different member. Compare point reads,
+  listings and searches on all four nodes. A pre-delete list continuation must retain the original rows.
+- Race the two IAM users on distinct endpoints. Verify public bucket identity, the default mode, tags
+  and the complete index inventory on every node before and after member restarts.
+- Enable Vectors and maintenance on every member. Populate a control index with the same dataset.
+  Require ACTIVE and a successful text search through each member before injecting the fault.
+- Save a ListVectors page, start a text backfill and require BUILDING. Stop the receiving member and one
+  peer. Verify that an unfinished field is unavailable for text queries and a write receives HTTP 503.
+  Restore both members, require ACTIVE and compare old, inserted, rejected and deleted records on every
+  node. Resume the original listing across nodes and compare every saved row to the original snapshot.
+- Remove all test resources, require empty listings on each endpoint and verify normal shutdown. The
+  offline inspector checks the order of process events, SDK requests, in-flight storage markers and
+  disconnected HTTP exchanges.
+
+The control build allows 120 one-second waits. After recovery the worker checks all four nodes in rotation
+for up to 390 one-second waits. Set `S3CHAOS_VECTOR_EXTENDED_LEASE=1` to allow up to 1,260 polls after
+recovery, covering a 900-second worker lease and one discovery interval with jitter. The worker reads the
+original continuation before entering this extended window. Each wait ends as soon as ACTIVE is observed.
+
+## Reads and writes during compaction
+
+```bash
+python -m protocol.vectors.compaction --binary "$RUSTFS_BINARY" > vectors-compaction.json
+```
+
+`vectors-compaction` writes eight batches of 100 rows on a private four-member cluster. With the dataset
+below the ANN threshold, it restarts one member with maintenance enabled and waits up to 390 seconds
+for a new Lance data file. The other members keep optimization disabled. No client writes occur during
+discovery. When the new file appears, it pauses the worker and verifies the original manifest inventory.
+Two point reads, a search, a batch insert and overwrite, and a deletion must start before the worker resumes.
+
+The worker checks the retained listing and all four members' current contents, including exact coordinates,
+metadata and nearest-neighbor results. A successful run also requires the original dataset, the reserve
+and rewrite versions in addition to both mutations, and a reference to the merged file in the newest
+manifest. The inspector records only names, hashes and disk numbers for matched manifest fragments.
+A missing physical observation fails the run. Pass `--case vectors-compaction-control` for an
+independent read-only control. This mode starts the same initial rewrite and the same three reads
+with no concurrent mutations. The report records the chosen mode in `control`. Candidate versions,
+the newest manifest references and all member exit codes remain available for diagnosis.
+
+## Searches during a physical index rebuild
+
+```bash
+python -m protocol.vectors.compaction --case vectors-rebuild --binary "$RUSTFS_BINARY" > vectors-rebuild.json
+```
+
+Use this mode separately from the read-only control. The report records `observe_build` under
+`vectors-rebuild`. Allow two discovery windows of up to 390 seconds on the private four-member
+cluster. The worker builds an IVF_FLAT index over 1,024 rows, doubles the dataset and changes,
+adds and deletes keys before a second build. Each window needs a new physical index UUID.
+The observer pauses the only member running maintenance after a new index object appears.
+Four peer searches must finish while it is paused, with the preceding manifest inventory still
+visible on all disks. After the worker resumes, the test checks the new files, a newer manifest,
+all rows and the listing. A cold search on the restarted member must open the observed index
+and report an ANN plan inside the same request. Replay checks distances, order and metadata
+against the current dataset and requires mean recall@10 of at least 0.95 separately before
+each build, during observation, while paused, after resume and after restart.
+
+## Session lifetime and physical cleanup
+
+```bash
+python -m protocol.vectors.expiration --binary "$RUSTFS_BINARY" > vectors-expiration.json
+```
+
+Allow about 80 minutes. The worker uses normal server time. It opens a snapshot over 4,000 rows, deletes
+those rows in batches and writes 20 successive revisions of one new key. Before expiry the original
+continuation must return the entire previous dataset. After 902 seconds, ListVectors must return HTTP 400
+for the old token while all original data and session objects remain on the four disks. A new listing and
+query must return only the latest revision. After at least 3,665 seconds from the last revision, the worker
+restarts the private server with maintenance enabled, polls for reclamation of all original data and session
+objects, rechecks rejection of the old token and reads the surviving row. The report retains object keys
+and sizes. It excludes session contents and continuation tokens.
+
+## Moving a dataset between storage pools
+
+`python -m protocol.vectors.migration --binary "$RUSTFS_BINARY"` starts
+an isolated process with one pool of four temporary drives. It adds
+another pool of four drives, starts decommissioning the first pool and
+checks that the migration remains active across S3 writes, paged listing,
+vector updates and searches. The case requires an error-free completion.
+It restarts with only the remaining pool and compares the index ARN,
+bucket policy, query results, S3 versions, object metadata and access
+checks. The administrative requests target the worker's own process.
+
+## Hard quotas and storage capacity
+
+```bash
+python -m protocol.vectors.quota --binary "$RUSTFS_BINARY" > vectors-quota.json
+S3CHAOS_VECTOR_OBSERVE_RELEASE=1 python -m protocol.vectors.quota --binary "$RUSTFS_BINARY" > vectors-release.json
+python -m protocol.vectors.index_release --binary "$RUSTFS_BINARY" > vectors-index-release.json
+```
+
+`vectors-quota` identifies the two physical buckets created on its private disks. Signed Admin v3 requests
+set independent hard quotas using reservation protocol 2. The first bucket has existing data when the
+worker reduces its limit to one byte. A batch containing a replacement and an insertion must fail with
+HTTP 402 and ServiceQuotaExceededException. The same batch must succeed in the control bucket under its
+8 MiB limit. After clearing the first limit, the worker retries the original batch and checks both buckets'
+contents and quota settings. An initial HTTP 503 during ledger initialization has a bounded retry window.
+A 503 cannot satisfy the required 402. The report separates signed quota calls in `checks` from SDK calls.
+
+The optional release observation takes about 80 minutes. It sets an 8 MiB limit, writes 400 rows, records
+quota statistics, deletes the rows and advances 20 revisions. After the retention window, it requires
+physical file reclamation, lower measured usage under the same limit and a successful refill. Check
+`observe_release` before including this observation in a run report.
+
+`vectors-index-release` runs independently of `vectors-quota` on fresh private storage. It writes
+and verifies 4,000 rows and records the dataset, the current quota usage and a
+500-row control bucket. After DeleteIndex, the deleted index must be inaccessible. The worker allows the
+900-second safety window to expire, restarts with maintenance enabled and requires all four disks to
+release the deleted dataset. Measured usage must fall and a second index must remain readable.
+After deleting the loaded bucket, the original physical directory and pending retirement records must
+disappear from every disk. The control bucket must retain its exact rows and measured usage. Each cleanup
+window allows up to 390 seconds after the initial 905-second wait. Quota statistics can require extra time.
+Both selectors require a zero exit status for each private process. A nonzero exit after SIGTERM records
+the failed process phase, PID and return code alongside the data checks and cleanup evidence.
+
+`vectors-capacity` requires an empty, dedicated Linux tmpfs named `s3chaos-scratch` in a private mount
+namespace. Set `S3CHAOS_CAPACITY_ROOT` to that absolute mount point and `RUSTFS_BINARY` to the executable.
+The worker checks that the mount is private and between 32 and 256 MiB. It reserves the remaining bytes,
+requires HTTP 503 on a batch replacement, releases the reservation, verifies the prior contents and retries.
+
+## Isolated adaptive indexes and retirement
+
+```bash
+python -m protocol.vectors.storage --binary "$RUSTFS_BINARY" > vectors-storage.json
+```
+
+`vectors-storage` uses the same loopback launcher and four private directories as `vectors-recovery`.
+Both commands accept the `RUSTFS_BINARY` environment variable. The worker samples allocated bytes under
+its temporary directory during loading, optimization and retirement and fails at 6 GiB. Allow space between
+samples. The report retains point reads for 25,000 rows at 16 dimensions.
+
+1. Write 1,024 rows with periodic optimization disabled. Save the first ListVectors page. Enable optimization
+   on restart and poll with point reads and nearest-neighbor queries until all four disks contain nonempty
+   `xl.meta` for both `index.idx` and `auxiliary.idx` under one UUID. Restart with optimization disabled.
+2. Grow the same dataset to 25,000 rows, including an overwrite, insertion and deletion. Delete and reuse
+   one key before the next optimization starts. Verify the new coordinates, metadata and search results.
+   Require a new vector index UUID, key index pages and lookup metadata on all disks. Restart with
+   optimization disabled. The observed index file sizes and SHA-256 digests must survive both cold restarts.
+3. At each size, run four top-ten searches before optimization, at startup, after index files appear and
+   after a cold restart. At 25,000 rows also record a baseline after the key is reused. Compare each result
+   to a full Euclidean search. Each group requires ordered distances, correct metadata and mean recall
+   of at least 0.95. Scores include the request IDs, query keys and, for misses, exact and returned keys.
+   After restart, compare every row in GetVectors batches and the complete paginated key set. Continue
+   the original snapshot and verify its exact contents, including previous row versions.
+4. Delete the index and bucket and immediately reuse both names. Require an empty index, write a new row,
+   restart with maintenance enabled and poll for the original directory to disappear on all four disks.
+   Check the new row during cleanup and verify the final contents. Each optimization and retirement
+   window allows 210 polls spaced two seconds apart.
+
+Set `S3CHAOS_VECTOR_EXTENDED_RETIREMENT=1` to allow up to 660 two-second retirement polls after the
+two optimization windows. This mode records the original 210-poll outcome, per-disk file counts by
+object type and pending retirement records under `checks.retirement-progress` and its source checks.
+It ends when both the old bucket directories and pending records are gone. A decline in file counts
+alone cannot satisfy the physical reclamation check.
+
+`checks.trace` retains selected Lance events during GetVectors and QueryVectors. Each required cold read
+must match an index opening and a corresponding execution plan within one request. The UUID must match
+the metadata on all four disks. The first cold search must show IVF_FLAT. The second must show a new
+IVF_SQ index and the corresponding point read must show BTree. These observations alone cannot identify
+the committed catalog version or exclude every fallback. `checks.physical-reclamation` records whether
+the old bucket was removed before teardown. Low recall, missing index evidence, abnormal process exits
+and a retained old bucket fail the run after independent checks have collected their evidence.
 
 ## Search quality and index evidence
 

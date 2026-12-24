@@ -124,6 +124,28 @@ def capture_revision(table, state):
     require(len(body) == reply['ContentLength'] and json.loads(body)['table-uuid'] == state['table_uuid'],
             'current metadata is truncated or belongs to another table')
     revisions[uri] = {'size_bytes': len(body), 'sha256': sha256(body).hexdigest()}
+    return body
+
+
+def backup_files(table, state):
+    current = owned_metadata(table, state)
+    revisions = state['metadata_revisions']
+    expected = {current: 'TABLE_METADATA'}
+    expected.update({entry.metadata_file: 'TABLE_METADATA' for entry in table.metadata.metadata_log})
+    require(len(revisions) == 4 and revisions.keys() == expected.keys(), 'metadata history differs from captured revisions')
+    prefixes = (current.rsplit('/', 1)[0] + '/', state['location'] + '/')
+
+    def owned_file(uri):
+        return isinstance(uri, str) and uri.startswith(prefixes) and not any(s in uri for s in ('..', '%', '\\', '?', '#'))
+
+    for snapshot in state['history']:
+        saved = table.snapshot_by_id(snapshot['id'])
+        require(owned_file(saved.manifest_list), 'manifest list outside the generated table')
+        expected[saved.manifest_list] = 'MANIFEST_LIST'
+        expected.update({m.manifest_path: 'MANIFEST_FILE' for m in saved.manifests(table.io)})
+        expected.update({path: 'DATA_FILE' for path in snapshot['files']})
+    require(all(owned_file(uri) for uri in expected), 'backup file outside generated table')
+    return expected
 
 
 def backup_inventory(artifact, report, table, state):
@@ -146,24 +168,10 @@ def backup_inventory(artifact, report, table, state):
         body = bytes(obj['data'])
         require(sha256(body).hexdigest() == obj['sha256'], 'embedded backup object failed verification')
     current = owned_metadata(table, state)
+    expected = backup_files(table, state)
     revisions = state['metadata_revisions']
-    expected = {current: 'TABLE_METADATA'}
-    expected.update({entry.metadata_file: 'TABLE_METADATA' for entry in table.metadata.metadata_log})
-    require(len(revisions) == 4 and revisions.keys() == expected.keys(), 'metadata history differs from captured revisions')
-    prefixes = (current.rsplit('/', 1)[0] + '/', state['location'] + '/')
-
-    def owned_file(uri):
-        return isinstance(uri, str) and uri.startswith(prefixes) and not any(s in uri for s in ('..', '%', '\\', '?', '#'))
-
-    for snapshot in state['history']:
-        saved = table.snapshot_by_id(snapshot['id'])
-        require(owned_file(saved.manifest_list), 'manifest list outside the generated table')
-        expected[saved.manifest_list] = 'MANIFEST_LIST'
-        expected.update({m.manifest_path: 'MANIFEST_FILE' for m in saved.manifests(table.io)})
-        expected.update({path: 'DATA_FILE' for path in snapshot['files']})
     actual = {f"s3://{r['bucket']}/{r['object']}": r for r in refs}
     require({uri: ref['kind'] for uri, ref in actual.items()} == expected
-            and all(owned_file(uri) for uri in actual)
             and [o['object'] for o in objects if o['bucket'] == bucket] == [actual[current]['object']],
             'backup omitted or added Iceberg files')
     for uri, ref in actual.items():

@@ -11,7 +11,8 @@ outputs. All examples below run from the repository root.
 ```sh
 python -m unittest protocol.tables.test_buckets protocol.tables.test_smoke \
   protocol.tables.test_duckdb_readback protocol.tables.test_qualification \
-  protocol.tables.test_operators protocol.tables.test_heartbeat
+  protocol.tables.test_operators protocol.tables.test_heartbeat \
+  protocol.tables.test_discovery protocol.tables.test_workflows protocol.tables.test_restart
 python -m protocol.tables.qualification catalog > catalog.json
 python -m protocol.tables.qualification maintenance > maintenance.json
 ```
@@ -205,6 +206,340 @@ HTTP 409. Node 4 compares the named job before and after the rejection.
 All four nodes verify the original snapshots, files and rows before cleanup
 removes the generated table and namespace. On cancellation, the runner
 waits for requests in progress and stops issuing polls and renewals.
+
+## Additional four-node catalog cases
+
+The cases in this section require four distinct direct node origins. Each case creates
+a run-specific namespace and verifies the generated table's snapshot
+ancestry, files and exact rows. Use a dedicated deployment without other
+writers or periodic maintenance workers. The `tables-*` selectors in the
+qualification catalog use the same case names as the module commands,
+with a `tables-` prefix.
+
+```sh
+set -- --endpoint "$NODE_1" --endpoint "$NODE_2" \
+       --endpoint "$NODE_3" --endpoint "$NODE_4"
+for case_name in catalog-conflicts compaction namespace-races namespace-churn revisions scheduler heartbeat-ownership boundaries
+do
+  python -B -m protocol.tables.qualification "$case_name" "$@" \
+    --warehouse "$S3CHAOS_TABLE_WAREHOUSE" > "$case_name.json" || exit 1
+done
+```
+
+* `catalog-conflicts` races namespace and view creation and independent
+  namespace property updates. It checks paged namespace listings,
+  a tag that stays on its original snapshot as main advances, two conditional
+  branch changes competing for the same parent and snapshot retention. It moves a populated table between namespaces, creates a
+  distinct replacement at the former name and verifies that a conflicting
+  rename keeps both tables intact. Overlap a rename with an actual
+  append and retry any rejected write at the new name. A delayed commit
+  must fail against the replacement UUID. Compare signed and anonymous
+  data access on the surviving table before and after dropping its sibling.
+* `compaction` exercises three independent namespaces. Run a committed
+  compaction over files with position deletes, read files from different
+  partition specifications, and race a rewrite against an append. Check
+  each resulting manifest path, retained snapshots and visible rows from
+  independent clients. A successful maintenance response alone cannot pass.
+* `namespace-races` stages a table without committing it. Other clients
+  must see only the original table. Two concurrent creates then compete for
+  that name. The test writes to the winning table, checks failed attempts
+  to use occupied storage or missing metadata and recreates the table with
+  a new identity. Four nodes read pages of two identifiers from eight
+  tables and seven views. Concurrent view replacements use one expected
+  metadata location while a third reader checks existence. The final
+  delete and replace race must leave the view absent and its base table
+  readable.
+* `namespace-churn` pauses a paginated scan between responses, then
+  creates and deletes namespaces while two other clients check existence.
+  Stable names must appear once. A new scan must agree with all four
+  nodes. A concurrent parent removal and child creation must leave both
+  visible or both absent. A separate table deletion overlaps an append
+  and a reader. The test reuses its name and requires the old commit to
+  be rejected without changing the replacement's rows.
+* `revisions` compares catalog exports with committed generations during
+  property updates, checks repeated rollbacks and rejects a rollback that
+  would reuse a sequence number. It switches external source metadata,
+  tests missing and foreign files, and prevents an outdated sync from
+  replacing a local change. A rollback and a metadata pointer update
+  compete using the same version token. Exactly one must publish. The
+  winner must remain readable after diagnostics and repeated recovery.
+  Export a revision to a generated object and compare the stored bytes on
+  another node after four rounds of writes. Publish two successive row
+  changes from the same external source. Compare snapshots and all rows
+  across four endpoints after each sync and again after duplicate requests.
+* `scheduler` pauses and resumes the table worker, races two schedulers,
+  and waits for a three-second queue lease to expire. A fresh job must
+  replace the failed one. Its first claim is conditional on job ID and
+  attempt. Two workers compete and the winning request is replayed across
+  nodes. The report requires one successful attempt, zero deletions and
+  the original expiry audit event. Both pairs of competing requests must
+  overlap in the recorded HTTP timings. This exercises a queued lease.
+  Expiry during execution requires a separate worker interruption.
+  Compare the reported scheduler action while paused, queued and ready.
+  Dry runs retaining zero and sixteen previous files must identify different
+  cleanup candidates without deleting any files. Republish the detached
+  metadata and read the original data.
+* `heartbeat-ownership` uses the same in-flight polling and optional lab
+  delay as `heartbeat`. Separate runs change only the worker ID or only
+  the lease ID. Each requires HTTP 409 with the exact ownership error
+  while the maintenance request is outstanding. A completed or replaced
+  job counts as a missed window. Up to 32 jobs are allowed for each
+  rejection. The named and current reports must preserve the real
+  worker's lease and finish successfully with no deletion. Receipts omit
+  lease values.
+
+* `boundaries` uses a restricted STS session that may list the bucket and
+  read one ordinary object. An administrator first verifies two protected
+  Parquet files and two pending uploads, one ordinary and one inside the
+  table. The session must read the ordinary object and receive HTTP 403
+  for the protected files and current metadata. The test compares
+  ListObjects, ListObjectsV2, ListObjectVersions, ListMultipartUploads
+  and both RustFS metadata listings under mixed and protected prefixes.
+  The XML and delimiter groups must hide the protected keys and uploads.
+  Both uploads are aborted by their original IDs.
+
+### Enable and retire an ordinary bucket
+
+Enable `RUSTFS_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED=true` on
+all test nodes before using explicit catalog cleanup. Use the four
+`--endpoint` arguments above. This case creates its own bucket.
+
+```sh
+python -B -m protocol.tables.qualification activation "$@" > activation.json
+```
+
+The case writes an ordinary object, confirms that a native table bucket
+cannot take over its name, and overlaps enablement and disablement with
+a peer query. It compares the native bucket listing and catalog state on
+all nodes. A namespace, an empty table and retained metadata must each
+prevent ordinary disablement. Explicit cleanup must reject a bucket with
+a remaining ordinary object. After the object is removed, the case
+cleans up the empty table history, deletes the bucket and recreates it
+through S3 Tables. It checks that the old tag and key are absent and that
+the replacement table has a new UUID, metadata file and location.
+The first table has an uncommitted append. Keep the generated Parquet file
+and both Avro files while checking the nonempty-bucket conflict. Check
+their digests before removing them. A temporary bucket policy grants public
+read access to the generated control object only. The recreated bucket must
+contain neither that policy nor any of the staged files, and an anonymous
+reader must be denied access to a new control object.
+
+### Two-warehouse checks
+
+Use two distinct test buckets. For `directory` and `scope`, both buckets
+must be empty with directory indexing inactive at the start. Run
+`directory` on a fleet with the two directory settings described above.
+Enable `RUSTFS_TABLE_CATALOG_CREDENTIAL_VENDING=true` for `scope`. Use
+the node arguments in the preceding shell example.
+
+```sh
+for case_name in discovery directory scope
+do
+  python -B -m protocol.tables.qualification "$case_name" "$@" \
+    --warehouse "$S3CHAOS_TABLE_WAREHOUSE" \
+    --peer-warehouse "$S3CHAOS_OPERATOR_WAREHOUSE" > "$case_name.json" || exit 1
+done
+```
+
+* `discovery` records all eight client initialization requests to
+  `GET /iceberg/v1/config`. Each independent PyIceberg session obtains
+  its prefix from the server. The result must select its requested
+  warehouse, expose the standard REST routes and preserve the selected
+  endpoint. Both catalogs use identical namespace, table and view names
+  with different UUIDs. The test exercises all advertised operations,
+  checks view history and replacement, and reads both snapshots after
+  registration and rename. The primary table then adds, renames and removes
+  a column with an append after each change. The case reads every snapshot
+  at each step, builds 22 snapshots in total and registers the table again
+  through a different node. UUID, schema and field IDs, rows and data file
+  inventories must match the expected history before and after registration.
+* `directory` starts both index builds, advances pages in parallel,
+  changes a table name during position-index backfill and creates and
+  removes a second table during the build. It checks configuration and
+  job isolation between tables and backup isolation between warehouses.
+  The first directory is disabled, the table renamed again and the
+  directory rebuilt while the other catalog remains available. Both
+  directories must be disabled and all generated tables removed.
+* `scope` obtains separate temporary storage credentials for two tables
+  in one warehouse and a third in the other. Each table has distinct rows.
+  The setup principal records the length and SHA-256 of both Parquet files
+  and the active metadata for each table. Every session must read exactly
+  its own files, match the recorded lengths and digests, and receive S3
+  access denials for the other two tables. The test checks scoped catalog requests,
+  including namespace updates, maintenance configuration and view
+  deletion, then verifies the resources with the original principal.
+  Reports contain paths, hashes and observations of allowed and denied
+  requests. Credentials remain in memory.
+
+### Backup integrity and replay
+
+Run `backup-integrity` in an empty, exclusive warehouse on a disposable
+deployment. It has the same permissions and retention requirements as
+`operators` and does not activate directory indexing.
+
+```sh
+python -B -m protocol.tables.qualification backup-integrity "$@" \
+  --warehouse "$S3CHAOS_OPERATOR_WAREHOUSE" > backup-integrity.json
+```
+
+The test exports three independent backups. The first contains the empty
+catalog. Import it and restore it into the still-empty warehouse. Check
+the fingerprint and the empty inventory across all four nodes before
+creating anything. The second backup covers the table, tagged history and branch.
+The third adds a namespace, a view and a finished maintenance report.
+New backups must leave prior exports byte-identical. Restoring an older
+snapshot over newer catalog entries must fail with HTTP 409.
+
+Only the first Parquet file created for this run is eligible for the
+conflict check. After comparing its path, length and checksum with the
+backup inventory, the test changes one byte. Preparation and restore
+must both reject it without replacing the changed file or publishing
+the missing namespace. The test then removes the file, proves a backup
+import leaves it missing and prepares its original bytes. After restore
+it verifies the namespace, view, job, references and table data across
+all four nodes. Repeating the restore must preserve a later namespace
+edit. Every restore uses `allow-replace=false`. The generated namespaces
+and data prefix are cleaned up. The saved backups remain under server
+administration.
+
+## Private process restart
+
+Run `tables-restart` with a local RustFS executable. The runner creates a
+temporary four-drive deployment on a loopback port, generates fresh
+credentials and controls only its own child processes. It rejects
+`--endpoint` and `--warehouse`. The binary must support the object-backed
+table catalog and directory indexing.
+
+```sh
+RUSTFS_BINARY=/path/to/rustfs python -B -m protocol.tables.qualification restart > restart.json
+```
+
+The test creates two snapshots, rolls back a property update, then appends
+a third row using an idempotency key. It replaces a view twice, configures
+an external catalog bridge and sets a table maintenance policy for dry runs.
+Another 130 namespaces provide enough entries for a multi-page directory
+scan. After one full 128-entry page and a queued job, the test kills the
+private server with SIGKILL and starts another process on the same drives.
+
+A new PyIceberg client must rediscover the warehouse, read all three
+snapshots, retain the view history, and recover the same bridge, policy
+and queued job. The original commit must replay without creating another
+snapshot or generation. The next directory page must finish the build and
+a conditional worker must finish the original queued job on its first
+attempt with zero deletions. The report includes process lifetimes, the
+executable checksum, the request boundary and confirmation that the
+temporary drives were removed.
+
+### Lifecycle and recovery on private drives
+
+These cases use the same loopback-only process controls as `restart`.
+The runner removes its temporary data when each case exits.
+
+```sh
+export RUSTFS_BINARY=/path/to/rustfs
+for case_name in expiry disaster-recovery records quarantine worker-recovery \
+                 publication catalog-restart unpublished expired-heartbeat \
+                 bucket-races bucket-access permissions parallel-queues \
+                 imports missing-files file-cleanup staged-cleanup
+do
+  python -B -m protocol.tables.qualification "$case_name" > "$case_name.json" || exit 1
+done
+```
+
+* `bucket-races` interrupts table bucket creation, deletion, activation and
+  deactivation. It also overlaps deletion with child creation. Recovery
+  checks the catalog, ordinary objects, ownership and the native API.
+* `bucket-access` requires both Tables and Vectors. It races authorized and
+  unauthorized callers, changes bucket membership between pages, revokes
+  access and compares the visible table buckets with direct lookups.
+* `permissions` creates two temporary IAM users in the private server.
+  It tests owner and peer listings, denied registration, read-only catalog
+  access, scoped file reads and the actual expiry of a 60-second credential.
+  The worker refreshes the credential and revokes issuance while retaining
+  catalog access. It stores hashes of session identifiers.
+* `parallel-queues` schedules two tables, compares external associations and
+  diagnostics, then withdraws delete permission on one table before running
+  the workers. The other table's queued work must finish independently.
+* `imports` tests occupied names, unavailable files and foreign warehouses.
+  It restarts a server during an import, retries and verifies the complete
+  history. A corrupted Parquet file must fail import or fail an actual scan.
+* `missing-files` temporarily moves a staged manifest list and a referenced
+  Parquet object while the server is stopped. Both publications must fail
+  without advancing the pointer. The worker restores each file and checks
+  the retry against the original request body and the new process lifetime.
+* `file-cleanup` and `staged-cleanup` wait for the server's actual safety
+  interval before running a delete worker. Allow at least 16 minutes each
+  with a 900-second interval. The cases verify files that became referenced
+  after planning, a new file still inside the interval, detached metadata
+  and the Parquet file left by a rejected append. Recheck retained rows,
+  tags and branches and require a missing object response for deleted data.
+* `rolling` also requires `OLD_RUSTFS_BINARY` and a distinct `RUSTFS_BINARY`.
+  Use a Linux host with four loopback listeners available. The case replaces
+  one process at a time, checks the deployment ID and disk membership,
+  compares snapshots, views, an unfinished directory build and a queued
+  job, and completes an upload started on the old build. It verifies
+  historical versions and anonymous access after each replacement.
+
+* `expiry` installs matching past-date rules in a table bucket and a
+  control bucket. It restarts the scanner, waits for the ordinary copies
+  to expire and checks that the unrelated control key still exists.
+  Both table snapshots remain readable with the same Parquet versions,
+  file digests and active metadata.
+* `disaster-recovery` exports two namespaces, each with a table, a view,
+  two snapshots, a branch and a tag. It closes a streaming export after
+  64 bytes and checks that a retry returns the complete original. A
+  second server creates an empty bucket with the same name and imports
+  the archive twice. The missing external files must block restore and
+  leave the catalog unpublished. The test prepares all 22 files after
+  verifying their source bytes and digests. It checks every view,
+  reference, snapshot and row before and after an abrupt destination
+  restart and restore replay.
+* `records` captures a keyed commit and a backup. With the child stopped,
+  it moves individual generated object directories on all four drives.
+  RustFS must repair a missing idempotency index once, request manual
+  review for an incomplete log, reject a load without current metadata
+  and report a missing Parquet file during a real scan. A second table
+  remains readable during each loss. A separate fault swaps the two
+  warehouse index records. Two backfill attempts must reject the
+  conflict and preserve the original bytes. After restoration the
+  original backup must match and a new commit must advance one generation.
+* `worker-recovery` interrupts a conditional worker after all drives
+  publish its running job. It verifies backpressure until the five-second
+  lease expires, a distinct successor, an expiry audit event, rejection
+  of stale workers and one successful replacement despite replay.
+  `expired-heartbeat` separately requires HTTP 409 for an expired lease
+  before another worker is scheduled. A successful renewal fails this
+  case and records the observed timestamps and scheduler state.
+* `publication` interrupts one append before the table pointer changes,
+  a second append after publication, and a rollback before finalization.
+  It checks the recovery classification, repeated recovery and replay,
+  historical scans and the ability to back up the repaired catalog.
+* `catalog-restart` interrupts creation of a namespace, creation of its
+  table and a cross-namespace rename at the catalog writes. A rename
+  retry can finish pending recovery or report that its source is gone
+  after startup recovery. Only the destination may expose the original
+  UUID, metadata and two snapshots. A new table at the original name
+  receives a separate row and is deleted before the last historical scan.
+* `unpublished` interrupts view creation, view replacement and table
+  creation after new metadata files appear on all four drives. Each
+  restart checks the previously published view and two table snapshots.
+  The two unfinished creates must remain invisible. Retrying table
+  creation must create an empty table with its own identity.
+* `quarantine` triggers a failed maintenance DELETE with deletion disabled.
+  This job has no quarantined objects and must reject RELEASE, RETRY and
+  ABANDON. To exercise these actions on an active quarantine, the test
+  creates a separate v2 backup fixture from that job. It sets the count
+  to one in the named record and both aliases and updates their audit
+  metadata. This tests administrative decisions on an imported fixture.
+  Automatic quarantine after repeated failures needs separate coverage.
+  The test checks decision history, competing sessions, conditional worker
+  replay and snapshot integrity. The last step queues a real DELETE job,
+  stops the server and moves its active metadata off all four drives.
+  The worker must report the missing file and publish a failed attempt.
+  After the file is restored and retry backoff expires, the same job must
+  succeed on attempt two and retain the failure audit. Replaying either
+  claim must leave the report unchanged. Only private recovery cases use
+  `allow-replace=true` to restore a generated test catalog.
 
 ## Concurrent and interrupted commits
 

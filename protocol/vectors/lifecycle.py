@@ -41,7 +41,7 @@ def tags(client, arn, expected):
 
 
 @contextmanager
-def temporary_bucket(client, name, report, interrupts=None):
+def temporary_bucket(client, name, report, interrupts=None, *, create=None, retire=None, **options):
     target = {"vectorBucketName": name}
     owner = {"s3chaos-owner": uuid4().hex}
     resource = f"bucket/{name}"
@@ -51,7 +51,7 @@ def temporary_bucket(client, name, report, interrupts=None):
     try:
         try:
             with defer_interrupt(interrupts):
-                reply = check_status(client.create_vector_bucket(**target, tags=owner))
+                reply = check_status((create or client.create_vector_bucket)(**target, **options, tags=owner))
         except Exception as exc:
             if failure("CreateVectorBucket", exc).get("http_status") == 409:
                 entry["cleanup"] = "creation_conflict"
@@ -68,7 +68,10 @@ def temporary_bucket(client, name, report, interrupts=None):
                     entry["cleanup"] = recover_ownership(client, client.get_vector_bucket, target, "vectorBucket",
                                                          "vectorBucketArn", resource, owner)
                     require(entry["cleanup"] == "owned", "Cannot confirm bucket ownership during cleanup")
-                    check_status(client.delete_vector_bucket(**target))
+                    if retire is None or unwinding:
+                        check_status(client.delete_vector_bucket(**target))
+                    else:
+                        retire(target)
                     entry["deleted_status"] = expect_error(
                         client.get_vector_bucket, client.exceptions.NotFoundException, 404, **target)
                     entry["cleanup"] = "passed"

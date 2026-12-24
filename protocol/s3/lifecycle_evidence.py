@@ -56,9 +56,10 @@ def extension_checks(nodes, row, calls):
     objects = {'metadata': 'true', 'list-type': '2'}
     versions = {'metadata': 'true', 'versions': ''}
     if name == 'extensions/private':
-        return (len(calls) == 2*n
-                and all(extension(calls[2*i], OBJECTS, node, objects, 403, 'AccessDenied')
-                        and extension(calls[2*i+1], VERSIONS, node, versions, 403, 'AccessDenied')
+        return (len(calls) == 3*n
+                and all(extension(calls[3*i], OBJECTS, node, objects, 403, 'AccessDenied')
+                        and extension(calls[3*i+1], VERSIONS, node, versions, 403, 'AccessDenied')
+                        and extension(calls[3*i+2], ENGINE, node, {'x-rustfs-engine-op': 'inspect'}, 403, 'AccessDenied')
                         for i, node in enumerate(nodes)))
     if name == 'extensions/unbound':
         return (len(calls) == 1 + 4*n and calls[0]['operation'] == 'put_object'

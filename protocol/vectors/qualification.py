@@ -121,17 +121,26 @@ def restart_checkpoint(directory, report, name, arn, origin, timeout=600):
                                    "after_pid": event["after_pid"]}
 
 
-def cleanup_index(client, target, entry, resource):
+def cleanup_index(client, target, entry, resource, retire=None):
     entry["cleanup"] = recover_ownership(client, client.get_index, target, "index", "indexArn", resource,
                                          entry["ownership_tag"])
     if entry["cleanup"] == "owned":
-        check_status(client.delete_index(**target))
+        if retire is None:
+            check_status(client.delete_index(**target))
+        else:
+            try:
+                retire(target)
+            except (Exception, KeyboardInterrupt):
+                # A failed precondition can leave the original index in place.
+                # Recheck the identity and tags before attempting regular cleanup.
+                cleanup_index(client, target, entry, resource)
+                raise
         entry["deleted_status"] = expect_error(client.get_index, client.exceptions.NotFoundException, 404, **target)
         entry["cleanup"] = "passed"
 
 
 @contextmanager
-def temporary_index(client, bucket, report, dimension, *, name=None, metric="euclidean", interrupts=None, **options):
+def temporary_index(client, bucket, report, dimension, *, name=None, metric="euclidean", interrupts=None, create=None, retire=None, **options):
     name = name or f"s3chaos-{uuid4().hex}"
     target = {"vectorBucketName": bucket, "indexName": name}
     owner = {"s3chaos-owner": uuid4().hex}
@@ -143,7 +152,7 @@ def temporary_index(client, bucket, report, dimension, *, name=None, metric="euc
     try:
         try:
             with defer_interrupt(interrupts):
-                reply = check_status(client.create_index(**target, **config, **options, tags=owner))
+                reply = check_status((create or client.create_index)(**target, **config, **options, tags=owner))
         except Exception as exc:
             if failure("CreateIndex", exc).get("http_status") == 409:
                 entry["cleanup"] = "creation_conflict"
@@ -161,10 +170,11 @@ def temporary_index(client, bucket, report, dimension, *, name=None, metric="euc
         if entry["cleanup"] != "creation_conflict":
             try:
                 with defer_interrupt(interrupts):
-                    cleanup_index(client, target, entry, resource)
+                    cleanup_index(client, target, entry, resource, None if unwinding else retire)
                     require(entry["cleanup"] == "passed", "Cannot confirm index ownership during cleanup")
             except Exception as exc:
-                entry.update(cleanup="failed", cleanup_failure=failure("DeleteIndex", exc))
+                if entry.get("cleanup") != "passed":
+                    entry.update(cleanup="failed", cleanup_failure=failure("DeleteIndex", exc))
                 if not unwinding:
                     raise
 

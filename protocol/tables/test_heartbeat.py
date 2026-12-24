@@ -71,6 +71,16 @@ class HeartbeatTests(TestCase):
             return self.finished
         self.assertTrue(self.start.wait(2))
         if route.endswith('/heartbeat'):
+            if self.data['case'] == 'heartbeat-ownership':
+                self.assertEqual(status, 409)
+                expected = {'lease-id': self.leases[-1], 'worker-id': 'rustfs-admin'}
+                kind = 'worker' if self.outcome == 'missed' else self.outcome
+                expected[kind + '-id'] = 's3chaos-foreign' if kind == 'worker' else self.queued['job_id']
+                self.assertEqual(payload, expected)
+                reason = 'maintenance job is not running' if self.outcome == 'missed' else f'maintenance {kind} does not match'
+                self.record(node, method, route, status, payload)
+                self.renewed.set()
+                return {'error': {'type': 'CommitFailedException', 'message': reason}}
             self.assertEqual(payload, {'worker-id': self.active['job']['worker_id'], 'lease-id': self.leases[-1]})
             if status == 409:
                 self.assertTrue(self.terminal.is_set())
@@ -116,6 +126,41 @@ class HeartbeatTests(TestCase):
             self.record(0, 'DELETE', route, 204)
             self.record(0, 'HEAD', route, 404)
         self.assertTrue(heartbeat.complete(self.data, self.receipts))
+
+    def test_foreign_worker_and_lease_need_independent_active_job_rejections(self):
+        self.data['case'] = 'heartbeat-ownership'
+        self.outcomes = ['missed', 'worker', 'finished', 'lease']
+        self.exercise()
+        self.assertEqual([job['in_window'] for job in self.data['heartbeat_jobs']], [False, True, False, True])
+        for lease in self.leases:
+            self.assertNotIn(lease, json.dumps(self.data))
+        _, worker, _, lease = self.data['heartbeat_jobs']
+        for item, changes in [(worker['renewal'], dict(reason='maintenance job is not running')),
+                              (lease['renewal'], dict(reason='maintenance worker does not match')),
+                              (worker, dict(terminal_heartbeats=[{'action': 'WORKER_HEARTBEAT'}])),
+                              (worker, dict(completed_heartbeat_at='2026-01-01T10:00:00.2Z')),
+                              (lease['renewal'], dict(request_sha256=lease['request_sha256'])),
+                              (worker['renewal'], dict(worker_pending=False)), (worker, dict(mismatch='lease'))]:
+            with self.subTest(changes=changes), patch.dict(item, changes):
+                self.assertFalse(heartbeat.complete(self.data, self.receipts))
+
+    def test_foreign_worker_cannot_reuse_the_known_wrong_lease_request(self):
+        self.data['case'] = 'heartbeat-ownership'
+        self.outcomes = ['worker', 'lease']
+        self.exercise()
+        worker, lease = self.data['heartbeat_jobs']
+        for trial, selector in ((worker, 'rustfs-admin'), (worker, 's3chaos-foreign'), (lease, 's3chaos-foreign')):
+            fingerprint = heartbeat.digest({'lease-id': trial['job'], 'worker-id': selector})
+            call, = [r for r in self.receipts if r['path'].endswith('/' + trial['job'] + '/heartbeat')]
+            with self.subTest(selector=selector), patch.dict(trial['renewal'], request_sha256=fingerprint), \
+                    patch.dict(call, request_sha256=fingerprint):
+                self.assertFalse(heartbeat.complete(self.data, self.receipts))
+
+    def test_completed_job_conflict_does_not_prove_ownership(self):
+        self.data['case'] = 'heartbeat-ownership'
+        self.outcomes = ['missed']
+        with patch.object(heartbeat, 'MAX_JOBS', 1), self.assertRaisesRegex(SmokeFailure, 'foreign worker'):
+            self.exercise()
 
     def test_only_successful_renewal_counts_and_no_lease_is_saved(self):
         self.outcomes = ['finished', 'conflict', 'renewed']

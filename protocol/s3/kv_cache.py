@@ -43,7 +43,7 @@ def create(node, region):
 
 
 @contextmanager
-def owned_bucket(node, result, region, *, lock=False):
+def owned_bucket(node, result, region, *, lock=False, keys=KEYS):
     """Engine buckets support single-key deletion and have no version inventory."""
     require(not lock and status(node.call('head_bucket', allow=(404,))) == 404, 'expected a fresh cache bucket')
     result['cleanup'] = 'unresolved'
@@ -66,7 +66,7 @@ def owned_bucket(node, result, region, *, lock=False):
             try:
                 require(node.call('get_bucket_tagging')['TagSet'] == tags, 'cache bucket ownership mismatch')
                 if claimed:
-                    for key in KEYS:
+                    for key in keys:
                         node.call('delete_object', Key=key, expected=204)
                 node.call('delete_bucket', expected=204)
                 require(status(node.call('head_bucket', allow=(404,))) == 404, 'cache bucket remains after deletion')
@@ -75,21 +75,21 @@ def owned_bucket(node, result, region, *, lock=False):
                 result.update(cleanup='failed', cleanup_error=describe(exc))
 
 
-def payload(operation):
+def payload(operation, keys=KEYS, values=VALUES):
     if operation != 'batch-write':
-        return json.dumps({'keys': KEYS}, separators=(',', ':')).encode()
-    items = [{'key': k, 'size': len(v)} for k, v in zip(KEYS, VALUES, strict=True)]
+        return json.dumps({'keys': keys}, separators=(',', ':')).encode()
+    items = [{'key': k, 'size': len(v)} for k, v in zip(keys, values, strict=True)]
     header = json.dumps({'items': items}, separators=(',', ':')).encode()
-    return struct.pack('<I', len(header)) + header + b''.join(VALUES)
+    return struct.pack('<I', len(header)) + header + b''.join(values)
 
 
-def decode_read(response):
+def decode_read(response, keys=KEYS):
     data = response.content
     require(len(data) >= 4, 'missing batch-read header length')
     start = 4 + struct.unpack_from('<I', data)[0]
     require(start <= len(data), 'truncated batch-read header')
     sizes = json.loads(data[4:start])['sizes']
-    require(isinstance(sizes, list) and len(sizes) == len(KEYS), 'wrong batch-read item count')
+    require(isinstance(sizes, list) and len(sizes) == len(keys), 'wrong batch-read item count')
     hashes = []
     for size in sizes:
         if size is None:
@@ -102,11 +102,11 @@ def decode_read(response):
     return {'sizes': sizes, 'sha256': hashes}
 
 
-def decode_prefix(response):
+def decode_prefix(response, keys=KEYS):
     reply = json.loads(response.content)
     hits, present = reply['hits'], reply['present']
     header = response.headers.get('x-rustfs-engine-hits')
-    require(type(hits) is int and isinstance(present, list) and len(present) == len(KEYS)
+    require(type(hits) is int and isinstance(present, list) and len(present) == len(keys)
             and all(type(v) is bool for v in present) and isinstance(header, str) and header.isdecimal(),
             'invalid prefix-query result')
     return {'hits': hits, 'present': present, 'header_hits': header}
@@ -153,6 +153,12 @@ def run(nodes, args, check):
             for node in nodes:
                 prefix = operation(node, phase, 'prefix-query')
                 operation(node, phase, 'batch-read')
+            if phase == 'gap':
+                # A rejected write must not fill the gap. The signed restore must still write exactly that page.
+                for node in nodes:
+                    for name, mime in [('prefix-query', 'application/json'), ('batch-write', 'application/octet-stream')]:
+                        extensions.request(node, extensions.ENGINE, {OP: name}, body=payload(name),
+                                           content_type=mime, anonymous=True)
             row.update(hits=prefix['hits'], present=prefix['present'])
         if row['status'] != 'passed':
             break
@@ -163,7 +169,7 @@ def same_json(actual, expected_value):
     return json.dumps(actual, sort_keys=True) == json.dumps(expected_value, sort_keys=True)
 
 
-def cleanup_receipts(report, requests, bucket_call):
+def cleanup_receipts(report, requests, bucket_call, *, keys=KEYS):
     checks, bucket = report['checks'], report['bucket']
     if (len(report['endpoints']) != 4 or report['requests'] != len(requests)
             or bucket != 'qualification-' + report['run_id'] or report['cleanup'] != 'passed'
@@ -183,10 +189,10 @@ def cleanup_receipts(report, requests, bucket_call):
             and same_json(listing['response'], {'IsTruncated': False, 'KeyCount': 0, 'entries': 0})
             and bucket_call(requests[4], 'put_bucket_tagging', 'PUT') and requests[4]['owner_sha256'] == owner
             and bucket_call(requests[5], 'get_bucket_tagging', 'GET') and requests[5]['owner_sha256'] == owner
-            and len(tail) == len(KEYS) + 3 and bucket_call(tail[0], 'get_bucket_tagging', 'GET')
+            and len(tail) == len(keys) + 3 and bucket_call(tail[0], 'get_bucket_tagging', 'GET')
             and tail[0]['owner_sha256'] == owner
             and all(bucket_call(r, 'delete_object', 'DELETE', 204, key=k)
-                    and r['params'] == {'Bucket': bucket, 'Key': k} for r, k in zip(tail[1:-2], KEYS, strict=True))
+                    and r['params'] == {'Bucket': bucket, 'Key': k} for r, k in zip(tail[1:-2], keys, strict=True))
             and bucket_call(tail[-2], 'delete_bucket', 'DELETE', 204)
             and bucket_call(tail[-1], 'head_bucket', 'HEAD', 404))
 
@@ -212,6 +218,18 @@ def check_receipts(data, row, calls):
                 return False
         elif not engine(change, nodes[0] if phase == 'filled' else nodes[2], 'batch-write'):
             return False
+    if phase == 'gap':
+        calls, denied = calls[:2 * len(nodes)], calls[2 * len(nodes):]
+        if len(denied) != 2 * len(nodes):
+            return False
+        for i, r in enumerate(denied):
+            name = ('prefix-query', 'batch-write')[i % 2]
+            if not (r['operation'] == extensions.ENGINE and r['method'] == 'POST' and r['http_status'] == 403
+                    and r['code'] == 'AccessDenied' and r['outcome'] == 'rejected' and r['endpoint'] == nodes[i // 2]
+                    and r['path'] == '/' + bucket and r['body_sha256'] == checksum(payload(name))
+                    and same_json(r['params'], {'Bucket': bucket, 'Anonymous': True, OP: name})
+                    and list(r['response']) == ['body_sha256'] and r['response']['body_sha256']):
+                return False
     return (len(calls) == 2 * len(nodes)
             and all(engine(calls[2 * i], node, 'prefix-query') and engine(calls[2 * i + 1], node, 'batch-read')
                     for i, node in enumerate(nodes)))

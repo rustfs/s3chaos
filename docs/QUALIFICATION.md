@@ -60,7 +60,25 @@ python -m protocol.qualification run --case s3-bucket-reuse
 python -m protocol.qualification run --case vectors-lifecycle
 ```
 
-Two checks require explicit selection on an isolated four-node deployment.
+Use explicit selection for cases with special resource, process or fault requirements.
+The directory records each case's command, dependencies, resource requirements and cleanup.
+The S3, Tables and Vectors documentation lists the assertions for each operation.
+
+| Scope | Examples of explicit selectors | Requirements |
+| --- | --- | --- |
+| [S3 workflows](S3.md#explicit-functional-cycles) | `s3-website-cycle`, `s3-session-cycle`, `s3-quota-cycle` | Direct endpoints and permission to manage disposable resources |
+| [Destinations](S3.md#replication-archive-and-delivery-checks) | `s3-replication-cycle`, `s3-archive-cycle` | A second deployment or a provisioned storage tier |
+| [Catalog operations](TABLES.md) | `tables-discovery`, `tables-scope`, `tables-directory` | Two distinct warehouses and four endpoints |
+| [Maintenance](TABLES.md) | `tables-scheduler`, `tables-heartbeat-ownership` | One test warehouse, four endpoints and maintenance access |
+| [Vector operations](VECTORS.md) | `vectors-concurrency`, `vectors-sessions`, `vectors-retirement` | A four-node cluster, disposable resources and access to STS for session tests |
+| Private processes | `s3-restart-cycle`, `tables-restart`, `vectors-recovery` | `RUSTFS_BINARY` and temporary directories on the runner |
+| [Exhausted storage](S3.md#private-process-cases) | `s3-space-cycle`, `vectors-capacity` | A dedicated small tmpfs inside a private mount namespace |
+
+Use `doctor --case CASE` on the runner before scheduling explicit checks.
+A successful report requires the expected business results and cleanup.
+A capability advertised by the server, an HTTP response on its own, or a
+successful negative case does not establish that the positive path worked.
+
 For [S3](S3.md), enable the kv-cache engine on every node and use the
 deployment owner. For [Tables](TABLES.md), provide a dedicated
 `S3CHAOS_TABLE_WAREHOUSE` and permission to run metadata maintenance.

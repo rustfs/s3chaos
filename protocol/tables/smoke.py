@@ -116,9 +116,7 @@ def check_catalog_target(catalog, endpoint, warehouse):
         raise SmokeFailure('catalog selected a different endpoint or warehouse')
 
 
-def make_catalog(endpoint, warehouse, region):
-    from pyiceberg.catalog import load_catalog
-
+def catalog_properties(endpoint, warehouse, region):
     endpoint = endpoint.rstrip('/')
     props = {
         'type': 'rest', 'uri': endpoint + '/iceberg', 'warehouse': warehouse, 'prefix': warehouse,
@@ -129,7 +127,14 @@ def make_catalog(endpoint, warehouse, region):
     }
     if token := os.environ.get('AWS_SESSION_TOKEN'):
         props['s3.session-token'] = token
-    catalog = load_catalog('s3chaos', **props)
+    return props
+
+
+def make_catalog(endpoint, warehouse, region):
+    from pyiceberg.catalog import load_catalog
+
+    endpoint = endpoint.rstrip('/')
+    catalog = load_catalog('s3chaos', **catalog_properties(endpoint, warehouse, region))
     try:
         check_catalog_target(catalog, endpoint, warehouse)
     except SmokeFailure:

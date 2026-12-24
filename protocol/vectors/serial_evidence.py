@@ -31,8 +31,10 @@ class Trace:
         require(r["operation"] == operation and r["node"] == node and r["http_status"] == status
                 and (r["method"], r["path"]) == route and start <= r["start_ns"] <= r["end_ns"]
                 and (request_id is None or r["request_id"] == request_id)
-                and r.get("error_code") == {400: "ValidationException", 403: "AccessDeniedException",
-                                             404: "NotFoundException", 409: "ConflictException"}.get(status)
+                and r.get("error_code") == {400: "ValidationException", 402: "ServiceQuotaExceededException",
+                                             403: "AccessDeniedException",
+                                             404: "NotFoundException", 409: "ConflictException",
+                                             503: "ServiceUnavailableException"}.get(status)
                 and re.fullmatch("[a-f0-9]{64}", r["body_sha256"]))
         self.end = max(self.end, r["end_ns"])
         return r["body_sha256"]

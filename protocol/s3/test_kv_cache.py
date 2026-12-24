@@ -33,8 +33,11 @@ class CacheTests(unittest.TestCase):
             method = request.method
             status, body = 200, b''
             headers = {'x-amz-request-id': uuid4().hex}
-            self.assertIn('Authorization', request.headers)
-            if method == 'HEAD':
+            if 'Authorization' not in request.headers:
+                self.assertEqual(method, 'POST')
+                self.assertIn(parse_qs(url.query)['x-rustfs-engine-op'][0], ('prefix-query', 'batch-write'))
+                status, body = 403, b'<Error><Code>AccessDenied</Code></Error>'
+            elif method == 'HEAD':
                 status = 404
             elif method == 'PUT' and 'tagging' not in url.query:
                 self.assertEqual(request.headers[kv_cache.HEADER], b'kv-cache')
@@ -136,7 +139,8 @@ class CacheTests(unittest.TestCase):
                 (filled+1, 'http_status', 204), (filled+1, 'path', '/different'),
                 (filled+2, 'response.sha256', [None] * 4), (gap, 'params.Key', kv_cache.KEYS[0]),
                 (gap+1, 'response.present', [True, False, False, True]), (gap+3, 'response.hits', 3),
-                (gap+4, 'response.sizes', [5, 6, 10, 4]), (restored, 'response.results', ['written'] * 4),
+                (gap+4, 'response.sizes', [5, 6, 10, 4]), (gap+9, 'code', 'NotImplemented'),
+                (gap+10, 'params.Anonymous', False), (gap+11, 'body_sha256', 'wrong'), (restored, 'response.results', ['written'] * 4),
                 (restored+7, 'retries', 1), (restored+8, 'params.Bucket', 'other'),
                 (-7, 'owner_sha256', []), (-3, 'params.Key', kv_cache.KEYS[1])):
             with self.subTest(index=index, field=field):
@@ -215,4 +219,4 @@ class CacheTests(unittest.TestCase):
             with patch('sys.argv', ['protocol.s3', *cases]), patch('signal.signal'), patch('builtins.print'), \
                     patch.object(cli, 'run', side_effect=lambda args: selected.append(args.case) or {'status': 'passed'}):
                 self.assertEqual(cli.main(), 0)
-            self.assertEqual(selected, [c for c in cli.CASES if c != 'kv-cache' or expected])
+            self.assertEqual(selected, [c for c in cli.CASES if c not in cli.EXPLICIT or (c == 'kv-cache' and expected)])

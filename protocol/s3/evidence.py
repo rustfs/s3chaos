@@ -4,7 +4,7 @@ from random import Random
 from urllib.parse import quote, urlsplit
 
 from protocol.cross_node import SmokeFailure, origins
-from protocol.s3 import kv_cache, lifecycle_evidence
+from protocol.s3 import capacity, cycles, delivery, engine_recovery, kv_cache, lifecycle_evidence, member, protection, recreate, remote, restart
 from protocol.s3.clients import CLIENTS
 from protocol.s3.extensions import ENGINE
 from protocol.s3.conditional_evidence import MODES, conditional_receipts
@@ -12,7 +12,8 @@ from protocol.s3.fixture import checksum
 from protocol.s3.objects import BOUNDARY_KEY, OBJECT_CASES
 
 CHECKS = {
-    **lifecycle_evidence.CHECKS,
+    **lifecycle_evidence.CHECKS, **cycles.CHECKS,
+    capacity.CASE: 'full', **remote.CHECKS, **delivery.CHECKS,
     'kv-cache': ' '.join(kv_cache.PHASES),
     'bucket': 'identity cors website accelerate payment notification logging access lifecycle replication-absent tag-removal',
     'multipart': 'complete active-inventory active-read completed-read boundaries',
@@ -50,6 +51,20 @@ def check_names(data):
     return names
 
 
+def log_cleanup_page(page, sizes):
+    if not sizes:
+        return page['entries'] == 0 and page['IsTruncated'] is False
+    return (page['entries'] == sum(sizes) <= 1000 and all(size == 64 for size in sizes[:-1])
+            and type(page['IsTruncated']) is bool)
+
+
+def log_cleanup(report, keys):
+    # Logs can arrive after the last observation and before cleanup lists the destination.
+    prefix = 'access/' + report['run_id'] + '/'
+    return (set(report['keys']).issubset(keys) and len(keys) == len(set(keys))
+            and all(k.startswith(prefix) and k != prefix for k in keys))
+
+
 def cleanup_receipts(report, requests, remove=None):
     """Match the owned bucket lifecycle, including aborted uploads and paged version removal."""
     first, bucket = report['endpoints'][0], report['bucket']
@@ -71,6 +86,8 @@ def cleanup_receipts(report, requests, remove=None):
         return False
     if report.get('case') == 's3-kv-cache':
         return kv_cache.cleanup_receipts(report, requests, bucket_call)
+    if report.get('case') == 's3-' + engine_recovery.CASE:
+        return kv_cache.cleanup_receipts(report, requests, bucket_call, keys=engine_recovery.KEYS)
     tag_index = 2
     if report.get('case') == 'secondary' and report['reused']:
         for request, operation in zip(requests[2:4], ('list_object_versions', 'list_multipart_uploads')):
@@ -140,21 +157,45 @@ def cleanup_receipts(report, requests, remove=None):
     while i < len(tail) - 2:
         if not bucket_call(tail[i], 'list_object_versions', 'GET') or 'Prefix' in tail[i]['params']:
             return False
+        page = tail[i].get('response', {})
         i += 1
         if i == len(tail) - 2:
+            if report.get('logging') and not log_cleanup_page(page, []):
+                return False
             break
         if tail[i]['operation'] != 'delete_objects':
             return False
+        sizes = []
         while tail[i]['operation'] == 'delete_objects':
             batch = tail[i]['params']['Delete']['Objects']
             if not bucket_call(tail[i], 'delete_objects', 'POST') or not 1 <= len(batch) <= 64:
                 return False
             entries.extend((item['Key'], item.get('VersionId')) for item in batch)
+            sizes.append(len(batch))
             i += 1
+        if report.get('logging') and not log_cleanup_page(page, sizes):
+            return False
     if tail[-3]['operation'] != 'list_object_versions' or len(entries) != len(set(entries)):
         return False
     if case == 'secondary':
-        return sorted(k for k, _ in entries) == report['keys']
+        keys = sorted(k for k, _ in entries)
+        return log_cleanup(report, keys) if report.get('logging') else keys == report['keys']
+    if case == 's3-space-cycle':
+        return sorted(entries) == sorted(map(tuple, checks[0]['inventory']))
+    if case == 's3-notification-batch':
+        return sorted(entries) == sorted(map(tuple, checks[0]['keys']))
+    if case.removeprefix('s3-') in delivery.CHECKS:
+        return sorted(entries) == sorted((key, 'null') for key in checks[0]['keys'])
+    if case.removeprefix('s3-') in remote.CASES:
+        owner = [checksum(report['run_id'].encode())]
+        return (requests[2]['owner_sha256'] == tail[0]['owner_sha256'] == owner
+                and sorted(entries) == sorted(remote.inventory(case, checks)))
+    if case.removeprefix('s3-') in cycles.CHECKS:
+        owner = [checksum(report['run_id'].encode())]
+        return (requests[2]['owner_sha256'] == tail[0]['owner_sha256'] == owner
+                and tail[1]['response'] == {'IsTruncated': False, 'entries': 0}
+                and tail[-3]['response'] == {'IsTruncated': False, 'entries': 0}
+                and sorted(entries) == sorted(map(tuple, checks[-1]['inventory'])))
     if case.removeprefix('s3-') in lifecycle_evidence.CHECKS:
         return sorted(entries) == sorted(lifecycle_evidence.inventory(case, checks))
     if case in ('s3-conditional', 's3-multipart-race'):
@@ -243,6 +284,34 @@ def check_nodes(data, row, calls):
     def endpoints(op):
         return [r['endpoint'] for r in calls if r['operation'] == op]
 
+    if name == 'space-cycle/full':
+        return capacity.validate(data, row, calls)
+    if name.split('/')[0] in delivery.CHECKS:
+        return delivery.validate(data, row, calls)
+    if name.split('/')[0] in remote.CASES:
+        return len(nodes) == 4 and remote.check_receipts(data, row, calls)
+    if name.startswith('bucket-isolation/'):
+        secondary = row['secondary']
+        peer = secondary['bucket']
+        if secondary['cleanup'] != 'passed' or peer != 'qualification-peer-' + secondary['run_id']:
+            return False
+        keys = ['copy'] if name == 'bucket-isolation/data' else []
+        if name == 'bucket-isolation/logging':
+            keys = row['log_keys']
+        report = dict(secondary, endpoints=nodes, case='secondary', keys=keys, reused=False,
+                      logging=name == 'bucket-isolation/logging')
+        first_sdk = next(i for i, r in enumerate(calls) if 'input_sha256' in r)
+        last_sdk = max(i for i, r in enumerate(calls) if 'input_sha256' in r)
+        setup, tail = calls[:first_sdk], calls[last_sdk+1:]
+        owner = [checksum(secondary['run_id'].encode())]
+        if (len(setup) != 3 or len(tail) < 5
+                or (not report['logging'] and len(tail) != (6 + (len(keys) + 63) // 64 if keys else 5))
+                or setup[2]['owner_sha256'] != owner or tail[0]['owner_sha256'] != owner
+                or not cleanup_receipts(report, setup + tail)):
+            return False
+        calls = calls[first_sdk:last_sdk+1]
+    if name.partition('/')[0] in cycles.CHECKS:
+        return cycles.check_receipts(data, row, calls)
     if name.startswith('kv-cache/'):
         return kv_cache.check_receipts(data, row, calls)
     if name.partition('/')[0] in lifecycle_evidence.CHECKS:
@@ -421,6 +490,15 @@ def _complete_checks(data, history):
             accepted = (None, '304', 'NotModified') if status == 304 else (None,)
             if r['outcome'] != 'acknowledged' or code not in accepted:
                 return False
+        elif status == 503 and data['case'] == 's3-kms-cycle' and r['operation'] == 'put_object':
+            if code != 'ServiceUnavailable' or r['outcome'] != 'rejected' or r['expected_status'] != [200, 503]:
+                return False
+        elif status == 503 and data['case'] == 's3-quota-cycle' and r['operation'] == 'put_object':
+            if code != 'SlowDown' or r['outcome'] != 'rejected' or r['expected_status'] != [200, 503]:
+                return False
+        elif status in (500, 503, 507) and data['case'] == 's3-space-cycle':
+            if r['outcome'] != 'rejected' or status not in r['expected_status']:
+                return False
         elif status == 501 and data['case'] == 's3-extensions' and r['operation'] == ENGINE:
             if code != 'NotImplemented' or r['outcome'] != 'rejected':
                 return False
@@ -429,8 +507,15 @@ def _complete_checks(data, history):
             return False
         if r['operation'] == 'head_bucket' and not (
                 status == 404 and code in ('404', 'NotFound', 'NoSuchBucket')
-                or status == 200 and data['case'] in ('s3-bucket', 's3-bucket-reuse')):
+                or status == 200 and data['case'] in ('s3-bucket', 's3-bucket-reuse')
+                or data['case'] in ('s3-access-cycle', 's3-session-cycle') and status in (200, 403)):
             return False
+    if data['case'].removeprefix('s3-') in ('restart-cycle', *delivery.CHECKS, *protection.CHECKS) and not restart.validate(data, history):
+        return False
+    if data['case'].removeprefix('s3-') in (member.CASE, recreate.CASE, engine_recovery.CASE) and not member.validate(data, history):
+        return False
+    if data['case'] == 's3-space-cycle' and not capacity.private_process(data, history):
+        return False
     if not cleanup_receipts(data, history):
         return False
     # The three part observations are nested in the outer completion interval.
