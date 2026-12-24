@@ -16,6 +16,16 @@ from .smoke import SmokeFailure
 
 
 class OperatorTests(TestCase):
+    def test_distinct_schemes_cannot_identify_two_nodes_in_rest_receipts(self):
+        data = report()
+        data['endpoints'][1] = 'https://n0:9000'
+        for req in data['requests']:
+            if req['node'] == 'n1:9000':
+                req['node'] = 'n0:9000'
+        with self.assertRaisesRegex(SmokeFailure, 'distinct host and port'):
+            qualification.run(SimpleNamespace(case='operators', endpoint=data['endpoints']), {})
+        self.assertFalse(operators_complete(data, data['requests'], scheduled=True))
+
     def test_empty_warehouse_and_disabled_directory_are_required(self):
         node = Mock()
         node.list_namespaces.return_value = [('existing',)]

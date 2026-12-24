@@ -100,7 +100,8 @@ metadata publication, maintenance and S3 read, write, delete and
 `ListBucket` permissions. The run principal verifies HTTP 404 for absent
 files. A table-scoped session cannot reliably distinguish a missing object
 from denied access.
-The case refuses to start if any node lists a namespace or an active directory.
+Use four distinct host and port pairs so each REST receipt identifies one
+node. The case refuses to start if any node lists a namespace or an active directory.
 Enable both `RUSTFS_TABLE_CATALOG_DIRECTORY_INDEX=true` and
 `RUSTFS_TABLE_CATALOG_DIRECTORY_INDEX_FLEET_CONFIRMED=true` on every node
 before running the directory checks.

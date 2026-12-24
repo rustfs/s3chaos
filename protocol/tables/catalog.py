@@ -9,8 +9,16 @@ from time import time_ns
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from protocol.cross_node import OWNER, require
+from protocol.cross_node import OWNER, origins, require
 from .smoke import SmokeFailure, check_table_target, http_observation, step, verify_rows, verify_snapshots
+
+
+def operator_endpoints(values):
+    """REST receipts retain only the host and port for each direct endpoint."""
+    nodes = origins(values)
+    require(len({urlsplit(node).netloc for node in nodes}) == len(nodes),
+            'operators requires four distinct host and port pairs')
+    return nodes
 
 
 def response_receipt(response):

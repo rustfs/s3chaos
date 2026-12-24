@@ -9,7 +9,7 @@ from uuid import UUID
 
 from protocol.cross_node import OWNER, origins
 from protocol.evidence import positive_int
-from .catalog import COMPACTION_REQUEST, EXPIRATION_REQUEST
+from .catalog import COMPACTION_REQUEST, EXPIRATION_REQUEST, operator_endpoints
 from .smoke import SmokeFailure
 
 
@@ -568,7 +568,7 @@ def operators_complete(data, requests, *, scheduled):
                 or len({r["request_id"] for r in requests}) != len(requests)
                 or not all(isinstance(r["request_id"], str) and r["request_id"] for r in requests)):
             return False
-        endpoints = origins(data["endpoints"])
+        endpoints = operator_endpoints(data["endpoints"])
         run, bucket, ns = data["run_id"], data["warehouse"], data["namespace"]
         location = f"s3://{bucket}/test-{run}/events"
         if (not re.fullmatch("[a-f0-9]{32}", run) or ns != "s3chaos_" + run

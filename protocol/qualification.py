@@ -105,6 +105,8 @@ def prerequisites(case):
             try:
                 addr = urlsplit(os.environ[key])
                 origin = (addr.scheme, addr.hostname, addr.port or (443 if addr.scheme == "https" else 80))
+                if case["id"] == "tables-operators":
+                    origin = origin[1:]
                 if (origin in nodes or addr.scheme not in ("http", "https") or not addr.hostname
                         or case["id"] == "s3-sse-c" and addr.scheme != "https"
                         or addr.username is not None or addr.password is not None or addr.query or addr.fragment
@@ -287,7 +289,8 @@ def observations(data, history):
     nodes = {node: i for i, node in enumerate(data.get("endpoints", []), 1)}
     if data.get("case") == "operators":
         # Iceberg REST receipts identify nodes by authority.
-        nodes = {urlsplit(origin).netloc: number for origin, number in nodes.items()}
+        hosts = [urlsplit(origin).netloc for origin in data.get("endpoints", [])]
+        nodes = {host: number for number, host in enumerate(hosts, 1) if hosts.count(host) == 1}
     recent, unexpected = [], []
     for i, request in enumerate(history, 1):
         status = request.get("http_status", request.get("status"))

@@ -11,7 +11,7 @@ import sys
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from protocol.cross_node import OWNER, client, empty_prefix, origins, require, save
+from protocol.cross_node import OWNER, client, empty_prefix, require, save
 from protocol.data_smoke import now, sdk_versions
 from . import catalog, commits, extensions, operators
 from .buckets import bucket_arn, check_status, defer_mutation_interrupt, delete_bucket, finish_mutation, run as bucket_smoke
@@ -219,7 +219,7 @@ def cleanup(c, state):
 
 def run(args, state):
     if args.case == 'operators':
-        nodes = origins(args.endpoint or [])
+        nodes = catalog.operator_endpoints(args.endpoint or [])
     else:
         nodes = endpoints(args.endpoint or [os.environ.get('S3CHAOS_ENDPOINT', '')], args.case == 'race')
     restoring = args.stage in ('resume', 'cleanup')

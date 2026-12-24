@@ -338,6 +338,12 @@ time.sleep(5)
         view = q.observations(data, requests)
         self.assertEqual([r["node"] for r in view["recent"]], [4, 1, 3, 2])
         self.assertNotIn(":9000", json.dumps(view))
+        aliases = [NODES[0], "https://node1:9000", *NODES[2:]]
+        env = {f"NODE_{i}": origin for i, origin in enumerate(aliases, 1)}
+        with patch.dict(os.environ, env, clear=True), patch.object(q.metadata, "version", return_value="1"):
+            self.assertIn("NODE_2", q.prerequisites(self.cases["tables-operators"]))
+        view = q.observations(dict(case="operators", endpoints=aliases), requests)
+        self.assertIsNone(view["recent"][1]["node"])
 
     def test_four_node_inspection_rejects_empty_checks_with_successful_http(self):
         with tempfile.TemporaryDirectory() as folder:
