@@ -11,7 +11,9 @@ python -m protocol.vectors.qualification --case bounds --case race > bounds-race
 python -m protocol.vectors.qualification --case text > text.json
 python -m protocol.vectors.qualification --case pages \
   --endpoint "$NODE_1" --endpoint "$NODE_2" --endpoint "$NODE_3" --endpoint "$NODE_4" > pages.json
-python -m unittest protocol.vectors.test_smoke protocol.vectors.test_recall \
+python -m protocol.vectors.lifecycle \
+  --endpoint "$NODE_1" --endpoint "$NODE_2" --endpoint "$NODE_3" --endpoint "$NODE_4" > lifecycle.json
+python -m unittest protocol.vectors.test_smoke protocol.vectors.test_recall protocol.vectors.test_lifecycle \
   protocol.vectors.test_qualification protocol.vectors.test_quality protocol.vectors.test_lance_evidence
 ```
 
@@ -22,12 +24,40 @@ python -m unittest protocol.vectors.test_smoke protocol.vectors.test_recall \
 | bounds | Send an unsupported data type, invalid dimensions and batch sizes to the service and require HTTP 400 ValidationException. Exercise dimensions 1 and 4,096 and top K of 1 and 10,000. Check that rejected mutations leave data unchanged and equal distances follow UTF-8 key order before truncation. | Two small indexes, several minutes. |
 | race | Start two same-key writes together. Verify overlapping calls and the same complete winning value on every endpoint, including after replay. | One row, two clients or threads, usually under a minute. |
 | pages | Verify an empty prefix result and list a shared index prefix across deletion of the page anchor. Open 205-row Query and List sessions, change three rows through a peer and verify both the original and current results. Verify four disjoint List segments, distances and a changed top K rejection. | Up to three indexes. Allow several minutes. |
+| lifecycle | Exercise all 22 supported operations across four nodes. Check bucket pagination, scoped policy changes, index tags, rejection of nonempty deletion, and isolation after index and bucket name reuse. | Up to two temporary buckets and two indexes at once. Allow several minutes. |
 | text | Observe BUILDING around a vector query, insert, update and delete. Check ACTIVE, filtering, previous keywords, BM25 ordering and reciprocal rank fusion. Remove the field, verify preservation of metadata, rebuild it and query through each endpoint. | 8,198 rows across several backfill batches. Two 600-second build deadlines plus readback. |
 | quality | Check all rows before and after measured searches, verify updates and deletes on every endpoint, and score independent exact neighbors at K of 1, 10 and 100. | Plan before running. Small trials take minutes. Large matrices can take hours. |
 
 The qualification command runs all four cases when `--case` is omitted. A single endpoint exercises the protocol locally. Supply distinct direct node origins for cross-node testing and retain deployment topology evidence separately. One hostname per input does not establish physical isolation. Reuse the same CLI selection and random seeds to repeat a failed experiment with fresh resources.
 
 Successful requests include HTTP methods, paths, timestamps, retry counts and request IDs. A missing response, missing ID, incorrect value or failed cleanup prevents a successful result. Read `checks`, `requests` and the per-case `resources` entries. Each case's request range starts at `request_start` and excludes `request_end`. A build that completes before the mutations can be observed or two writes that fail to overlap are inconclusive. A nonzero exit requires inspection of the saved result. Preserve evidence before investigating cleanup. For an interrupted process, use the logged resource name and its exact `s3chaos-owner` tag to verify ownership before deleting an index. The preconfigured bucket belongs to the deployment.
+
+## Four-node vector lifecycle
+
+Use `python -m protocol.qualification run --case vectors-lifecycle` with `NODE_1` through `NODE_4`
+or run the standalone command above. The lifecycle worker uses four distinct origins and SDK credentials with access to create and delete vector buckets,
+manage their policies, modes, indexes and tags, and read and write vector data. It generates its own bucket names under
+a unique `s3chaos-vl-` prefix and leaves `S3CHAOS_VECTOR_BUCKET` untouched. Each creation receives a fresh
+`s3chaos-owner` tag, including when the test reuses a name.
+
+- Continue a one-bucket page on a peer after deleting the preceding bucket and inserting a new one.
+  Recreating the bucket at the next page boundary must invalidate the old continuation. A fresh listing must succeed.
+- Create identically named indexes with distinct contents in two buckets. Verify the inherited mode, activate a text field,
+  reapply the mode to a populated index and require a conflict when deleting its bucket. Replace and remove index tags
+  twice while checking that the bucket and peer index keep their own tags.
+- Deny writes to one index. Attempt a batch replacement and a deletion, then compare the original rows on every node.
+  Replace the policy with a read denial and verify Get, List and Query fail on that index while the peer remains readable.
+  Remove the policy, update and delete rows, query a group with no remaining matches, and empty and refill the index.
+- Start a 101-row query. After revoking query access, a peer must reject the continuation. Once access is restored,
+  the same request must return the final ranked row. After index recreation the same token must fail validation.
+- Delete a populated index and require all three data read paths to report its absence. Reuse the index name and then
+  the bucket name. Check for stale rows, policies, tags and text configuration before writing new data. Each readback
+  checks coordinates, metadata, key sets, ranking and Euclidean distances on all four nodes.
+
+Inspect `checks`, `requests` and `resources` in `lifecycle.json`. The worker verifies the ordered requests, including
+the node and error code for each expected rejection, and requires a successful cleanup for every resource.
+It confirms the ownership tag immediately before cleanup and verifies that each deleted name returns HTTP 404.
+Physical storage reclamation runs asynchronously in RustFS.
 
 ## Search quality and index evidence
 

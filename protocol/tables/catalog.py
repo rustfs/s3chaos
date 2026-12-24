@@ -45,18 +45,26 @@ def instrument(catalog, evidence):
     catalog._session.hooks['response'].append(record)
 
 
-def rest(catalog, path, method='GET', payload=None, *, status=200, key=None, params=None, delegate=False):
+def rest(catalog, path, method='GET', payload=None, *, status=200, key=None, params=None, delegate=False,
+         warehouse=False, raw=False):
     headers = {'X-Iceberg-Access-Delegation': 'vended-credentials' if delegate else None}
     if key:
         headers['Idempotency-Key'] = key
-    url = f'{catalog.uri.rstrip("/")}/v1/{catalog.properties["prefix"]}/namespaces/{path}'
-    with catalog._session.request(method, url, json=payload, headers=headers, params=params,
+    scope = 'catalog' if warehouse else 'namespaces'
+    url = f'{catalog.uri.rstrip("/")}/v1/{catalog.properties["prefix"]}/{scope}/{path}'
+    # Backup imports must preserve the exact bytes of the exported artifact.
+    if isinstance(payload, bytes):
+        headers['Content-Type'] = 'application/json'
+        body = {'data': payload}
+    else:
+        body = {'json': payload}
+    with catalog._session.request(method, url, **body, headers=headers, params=params,
                                   allow_redirects=False, timeout=(5, 90)) as response:
         if response.status_code != status:
             raise SmokeFailure(f'{method} {path}: expected HTTP {status}, {http_observation(response)}',
                                dict(node=catalog.uri, method=method, path=path, **response_receipt(response)))
         if method != 'HEAD' and status != 204:
-            return response.json()
+            return response.content if raw else response.json()
 
 
 def load(catalog, state, name='events'):
@@ -337,11 +345,15 @@ def maintenance(catalog, state):
     state['compaction'] = {'files_before': len(current['files']), 'files_after': len(history[-1]['files'])}
 
 
-def seed(catalog, state):
+def seed(catalog, state, *, capture_revision=None):
     table = create(catalog, state)
+    if capture_revision:
+        capture_revision(table, state)
     for i in (1, 2):
         row = {'id': i, 'value': f'event_{i}'}
         remember(state, append(table, row), (state['history'][-1]['rows'] if state['history'] else []) + [row])
+        if capture_revision:
+            capture_revision(table, state)
     check_history(load(catalog, state), state)
 
 

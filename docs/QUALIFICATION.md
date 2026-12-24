@@ -46,6 +46,28 @@ Choose a single `--case`, a `--domain`, a `--profile` or the intersection of dom
 
 The standard `tables-catalog` selection uses the provisioned warehouse. `python -m protocol.qualification run --case tables-fresh-bucket` is an explicit case for a disposable deployment. RustFS can retain snapshot metadata that blocks removal of its generated bucket. Domain and profile runs omit this explicit case. Inspect any cleanup failure as described in [Tables](TABLES.md).
 
+On an isolated four-node deployment, use the four direct origins `NODE_1`
+through `NODE_4` and the test principal described in each worker guide.
+The [S3](S3.md) extension check needs the deployment owner for the unbound
+engine response. [Vectors](VECTORS.md) creates its own temporary vector buckets.
+Each command prints a separate run directory for `inspect`.
+
+```bash
+python -m protocol.qualification run --case s3-extensions
+python -m protocol.qualification run --case s3-version-lifecycle
+python -m protocol.qualification run --case s3-multipart-isolation
+python -m protocol.qualification run --case s3-bucket-reuse
+python -m protocol.qualification run --case vectors-lifecycle
+```
+
+For [Tables operator checks](TABLES.md), set `S3CHAOS_OPERATOR_WAREHOUSE`
+to an exclusive, empty table bucket on a disposable deployment. Configure
+directory indexing and fleet confirmation on every node. Stop other writers
+before selecting `python -m protocol.qualification run --case tables-operators`.
+This explicit case changes the directory, removes and restores a test data
+file, and replays a catalog restore. Saved backups remain with the deployment.
+Domain, profile and release runs omit this case.
+
 The disruptive quorum test requires separate authorization and an isolated four-node deployment with one erasure set. Select `python -m protocol.qualification run --case deployment-quorum` explicitly. The control program must also handle `stop-node-3` and `start-node-3`. Both nodes 3 and 4 stop during the test. Confirm independent access to restart both. Domain, profile and release runs omit this test. Inspection repeats `fault.deployment_quorum.verify` against the worker summary.
 
 For an authorized [rolling upgrade](UPGRADE.md), set `OLD_DIGEST`, `NEW_DIGEST` and absolute paths `UPGRADE_IDENTITY` and `UPGRADE_TRANSITION`. Select `--case upgrade` explicitly. This case changes the deployed build and stays outside the release profile.

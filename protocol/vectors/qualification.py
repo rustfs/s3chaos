@@ -71,11 +71,12 @@ def client_args(parser):
     parser.add_argument("--restart-dir", type=Path, help="wait for the external restart driver at each checkpoint")
 
 
-def clients(args, stack):
+def clients(args, stack, *, require_bucket=True):
     import boto3
     from botocore.config import Config
 
-    require(args.bucket, "Supply --bucket or S3CHAOS_VECTOR_BUCKET")
+    if require_bucket:
+        require(args.bucket, "Supply --bucket or S3CHAOS_VECTOR_BUCKET")
     endpoints = args.endpoint or [os.getenv("S3CHAOS_ENDPOINT")]
     result = []
     origins = set()

@@ -205,14 +205,19 @@ class IntegrityTests(unittest.TestCase):
         whole = ('version', '"etag"', b''.join(bodies), digest)
         rows = [{'PartNumber': i + 1, 'Size': 3, 'ChecksumSHA256': fixture.checksum(data)}
                 for i, data in enumerate(bodies)]
-        attrs = {'ETag': 'etag', 'VersionId': 'version', 'ObjectSize': 6, 'Checksum': {'ChecksumSHA256': digest},
+        attrs = {'ETag': 'etag', 'VersionId': 'version', 'ObjectSize': 6,
+                 'Checksum': {'ChecksumSHA256': digest.removesuffix('-2'), 'ChecksumType': 'COMPOSITE'},
                  'ObjectParts': {'TotalPartsCount': 2, 'IsTruncated': False, 'Parts': rows}}
         multipart.verify_attributes(attrs, bodies, whole)
         for bad in [rows[:-1], rows[::-1], [{**rows[0], 'ChecksumSHA256': 'x'}, rows[1]]]:
             with self.assertRaises(SmokeFailure):
                 multipart.verify_attributes({**attrs, 'ObjectParts': {**attrs['ObjectParts'], 'Parts': bad}}, bodies, whole)
-        with self.assertRaises(SmokeFailure):
-            multipart.verify_attributes({**attrs, 'Checksum': {'ChecksumSHA256': 'x'}}, bodies, whole)
+        for field, value in [('ChecksumSHA256', 'x'), ('ChecksumSHA256', digest), ('ChecksumType', 'FULL_OBJECT')]:
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(SmokeFailure, field):
+                multipart.verify_attributes({**attrs, 'Checksum': {**attrs['Checksum'], field: value}}, bodies, whole)
+        for field, value in [('VersionId', 'stale'), ('ETag', 'old'), ('ObjectSize', 3)]:
+            with self.subTest(field=field), self.assertRaisesRegex(SmokeFailure, field):
+                multipart.verify_attributes({**attrs, field: value}, bodies, whole)
 
     def test_fixture_does_not_delete_unowned_or_truncated_data(self):
         node = fake(reply(TagSet=[]))

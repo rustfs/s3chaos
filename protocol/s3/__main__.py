@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from protocol.cross_node import origins, require, save
 from protocol.data_smoke import now, sdk_versions
-from protocol.s3 import buckets, clients, conditional, multipart, objects
+from protocol.s3 import buckets, clients, conditional, extensions, lifecycle, multipart, objects
 from protocol.s3.fixture import describe, fixture
 
 CASES = {
@@ -20,8 +20,11 @@ CASES = {
     'bucket': buckets.bucket, 'bucket-race': buckets.bucket_race, 'retention': buckets.retention,
     'encryption': buckets.encryption, 'kms': buckets.encryption, 'sse-c': buckets.encryption, 'expiry': buckets.expiry,
     'presign': clients.presign, 'virtual': clients.virtual, 'select': clients.select, 'clients': clients.external,
+    'extensions': extensions.run, 'version-lifecycle': lifecycle.versions,
+    'multipart-isolation': multipart.isolation, 'bucket-reuse': lifecycle.bucket_reuse,
 }
-DISTRIBUTED = {'conditional', 'multipart-race', 'bucket-race', 'versioning'}
+DISTRIBUTED = {'conditional', 'multipart-race', 'bucket-race', 'versioning',
+               'extensions', 'version-lifecycle', 'multipart-isolation', 'bucket-reuse'}
 
 
 def run(args):

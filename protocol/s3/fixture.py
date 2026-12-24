@@ -115,7 +115,13 @@ class Node:
             record.update(http_status=http, code=code, request_id=meta.get('RequestId'),
                           retries=meta.get('RetryAttempts'),
                           response={k: reply[k] for k in ('VersionId', 'ETag', 'DeleteMarker', 'UploadId',
-                                                          'ChecksumSHA256', 'ContentLength', 'LoggingEnabled') if k in reply})
+                                                          'ChecksumSHA256', 'ObjectSize', 'Checksum', 'ContentLength', 'LoggingEnabled') if k in reply})
+            if operation == 'get_bucket_versioning':
+                record['response']['configured'] = 'Status' in reply
+            if operation in ('list_object_versions', 'list_multipart_uploads') and 'Prefix' not in args:
+                kinds = ('Versions', 'DeleteMarkers') if operation == 'list_object_versions' else ('Uploads',)
+                record['response'].update(IsTruncated=reply.get('IsTruncated'),
+                                          entries=sum(len(reply.get(k, [])) for k in kinds))
             if (http == expected and 'Error' not in reply) or (http == 304 and http in allow):
                 record['outcome'] = 'acknowledged'
             elif isinstance(http, int) and 400 <= http < 500 and http != 408:
@@ -185,7 +191,7 @@ def cleanup(node, run_id):
 
 
 @contextmanager
-def owned_bucket(node, result, region, *, lock=False):
+def owned_bucket(node, result, region, *, lock=False, reused=False):
     """Create a fresh tagged bucket and record its own cleanup, including on test failure."""
     require(status(node.call('head_bucket', allow=(404,))) == 404, 'bucket already exists')
     config = {} if region == 'us-east-1' else {'CreateBucketConfiguration': {'LocationConstraint': region}}
@@ -193,6 +199,16 @@ def owned_bucket(node, result, region, *, lock=False):
         config['ObjectLockEnabledForBucket'] = True
     result['cleanup'] = 'unresolved'
     node.call('create_bucket', **config)
+    if reused:
+        # A duplicate CreateBucket can succeed in us-east-1. Fail before claiming or cleaning the name.
+        versions = node.call('list_object_versions')
+        require(versions.get('IsTruncated') is False and not versions.get('Versions')
+                and not versions.get('DeleteMarkers'), 'recreated bucket contains versions or delete markers')
+        uploads = node.call('list_multipart_uploads')
+        require(uploads.get('IsTruncated') is False and not uploads.get('Uploads'), 'recreated bucket contains uploads')
+        expected_error(node.call('get_bucket_tagging', allow=(404,)), (404, 'NoSuchTagSet'))
+        expected_error(node.call('get_bucket_policy', allow=(404,)), (404, 'NoSuchBucketPolicy'))
+        require('Status' not in node.call('get_bucket_versioning'), 'recreated bucket has versioning settings')
     try:
         node.call('put_bucket_tagging', Tagging={'TagSet': [{'Key': OWNER, 'Value': result['run_id']}]})
         yield node

@@ -11,9 +11,9 @@ import sys
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from protocol.cross_node import OWNER, client, empty_prefix, require, save
+from protocol.cross_node import OWNER, client, empty_prefix, origins, require, save
 from protocol.data_smoke import now, sdk_versions
-from . import catalog, commits, extensions
+from . import catalog, commits, extensions, operators
 from .buckets import bucket_arn, check_status, defer_mutation_interrupt, delete_bucket, finish_mutation, run as bucket_smoke
 from .smoke import SmokeFailure, make_catalog, step
 
@@ -218,7 +218,10 @@ def cleanup(c, state):
 
 
 def run(args, state):
-    nodes = endpoints(args.endpoint or [os.environ.get('S3CHAOS_ENDPOINT', '')], args.case == 'race')
+    if args.case == 'operators':
+        nodes = origins(args.endpoint or [])
+    else:
+        nodes = endpoints(args.endpoint or [os.environ.get('S3CHAOS_ENDPOINT', '')], args.case == 'race')
     restoring = args.stage in ('resume', 'cleanup')
     if restoring:
         saved = json.loads(args.state.read_text())
@@ -276,6 +279,8 @@ def run(args, state):
                 catalog.instrument(c, state['requests'])
                 catalogs.append(c)
             first = catalogs[0]
+            if args.case == 'operators':
+                operators.preflight(catalogs)
             if not restoring:
                 with finish_mutation():
                     first.create_namespace(state['namespace'], {OWNER: run_id, 'initial': 'yes'})
@@ -285,6 +290,8 @@ def run(args, state):
                 check = (lambda: blocked_delete(tables, state)) if dedicated else None
                 catalog.lifecycle(first, state, check, args.require_vended)
                 extensions.native_checks(first, state)
+            elif args.case == 'operators':
+                operators.run(catalogs, state, args.directory)
             elif args.case == 'maintenance':
                 catalog.seed(first, state)
                 catalog.maintenance(first, state)
@@ -321,7 +328,7 @@ def run(args, state):
                         if owned_namespace:
                             state['cleanup'] = 'running'
                             cleanup(first, state)
-                            state['cleanup'] = 'passed'
+                            state['cleanup'] = operators.cleanup_status(state) if args.case == 'operators' else 'passed'
                         elif state['cleanup'] == 'pending':
                             fixture = state.get('bucket_lifecycle', state.get('bucket_smoke', {}))
                             state['cleanup'] = fixture.get('cleanup', 'not_run')
@@ -339,18 +346,24 @@ def run(args, state):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=['catalog', 'race', 'maintenance', 'engines'])
+    parser.add_argument('case', choices=['catalog', 'operators', 'race', 'maintenance', 'engines'])
     parser.add_argument('--endpoint', action='append')
     parser.add_argument('--region', default=os.environ.get('AWS_DEFAULT_REGION', 'us-east-1'))
-    parser.add_argument('--warehouse', default=os.environ.get('S3CHAOS_TABLE_WAREHOUSE'))
+    parser.add_argument('--warehouse')
     parser.add_argument('--scenario', choices=['full', 'replay'], help='race workload, default full')
     parser.add_argument('--stage', choices=['run', 'prepare', 'resume', 'cleanup'], default='run')
     parser.add_argument('--state', type=Path)
     parser.add_argument('--fresh-bucket', action='store_true')
+    parser.add_argument('--directory', action='store_true', help='exercise directory activation on an enabled fleet')
     parser.add_argument('--require-vended', action='store_true')
     parser.add_argument('--check-denied', action='store_true')
     parser.add_argument('--engines', nargs='+', choices=['duckdb', 'spark', 'trino'], default=['duckdb', 'spark', 'trino'])
     args = parser.parse_args()
+    if args.warehouse is None:
+        key = 'S3CHAOS_OPERATOR_WAREHOUSE' if args.case == 'operators' else 'S3CHAOS_TABLE_WAREHOUSE'
+        args.warehouse = os.environ.get(key)
+    if args.directory and args.case != 'operators':
+        parser.error('--directory requires operators')
     if args.scenario and (args.case != 'race' or args.stage not in ('prepare', 'run')):
         parser.error('--scenario requires race --stage run or prepare. Resume uses the saved scenario.')
     if (args.stage != 'run') != bool(args.state) or args.state and args.case != 'race':

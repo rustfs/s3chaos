@@ -49,6 +49,8 @@ def observe_requests(client, history):
         body = params.get("body") or b""
         record = {"node": client.meta.endpoint_url, "operation": model.name, "method": params["method"],
                   "path": urlsplit(params["url"]).path, "start_ns": time.time_ns(), "outcome": "unknown"}
+        if model.name == "UntagResource":
+            record["query_sha256"] = hashlib.sha256(urlsplit(params["url"]).query.encode()).hexdigest()
         if isinstance(body, bytes):
             record["body_sha256"] = hashlib.sha256(body).hexdigest()
         context["s3chaos_start"] = record

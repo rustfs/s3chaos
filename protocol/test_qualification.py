@@ -309,6 +309,46 @@ time.sleep(5)
                 if token.startswith("$"):
                     self.assertIn(token[1:], [*c["env"], "WORK_DIR"])
 
+    def test_four_node_cases_keep_operator_warehouse_explicit_and_isolated(self):
+        release = q.selected(self.cases, profile="release")
+        operator = self.cases["tables-operators"]
+        self.assertNotIn(operator, q.selected(self.cases, "tables"))
+        self.assertEqual(q.selected(self.cases, case="tables-operators"), [operator])
+        self.assertNotIn(operator, release)
+        env = {"AWS_ACCESS_KEY_ID": "sample", "AWS_SECRET_ACCESS_KEY": "sample",
+               "S3CHAOS_TABLE_WAREHOUSE": "shared", **{f"NODE_{i}": node for i, node in enumerate(NODES, 1)}}
+        with patch.dict(os.environ, env, clear=True), patch.object(q.metadata, "version", return_value="1"):
+            self.assertEqual(q.prerequisites(operator), ["S3CHAOS_OPERATOR_WAREHOUSE"])
+            os.environ["S3CHAOS_OPERATOR_WAREHOUSE"] = "exclusive"
+            for key in ("s3-extensions", "s3-version-lifecycle", "s3-multipart-isolation", "s3-bucket-reuse",
+                        "vectors-lifecycle", "tables-operators"):
+                case = self.cases[key]
+                self.assertEqual(q.prerequisites(case), [])
+                args = q.command(case, Path("run"))
+                self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "--endpoint"], NODES)
+                if case == operator:
+                    self.assertEqual(args[args.index("--warehouse")+1], "exclusive")
+                    self.assertIn("--directory", args)
+                else:
+                    self.assertIn(case, release)
+
+    def test_operator_view_links_rest_receipts_to_nodes_without_showing_addresses(self):
+        data = dict(case="operators", endpoints=NODES)
+        requests = [dict(node=f"node{i}:9000", method="HEAD", status=204) for i in (4, 1, 3, 2)]
+        view = q.observations(data, requests)
+        self.assertEqual([r["node"] for r in view["recent"]], [4, 1, 3, 2])
+        self.assertNotIn(":9000", json.dumps(view))
+
+    def test_four_node_inspection_rejects_empty_checks_with_successful_http(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for worker, key in (("operators", "tables-operators"), ("vectors-lifecycle", "vectors-lifecycle")):
+                path = Path(folder) / "result.json"
+                path.write_text(json.dumps(dict(case=worker, status="passed", cleanup="passed", phase="finished",
+                                                endpoints=NODES, requests=[request()], checks={})))
+                row, = q.inspect(path, self.cases)["cases"]
+                self.assertEqual(row["id"], key)
+                self.assertEqual(row["status"], "incomplete")
+
     def test_quorum_requires_explicit_selection_and_worker_verification(self):
         case = self.cases["deployment-quorum"]
         for selector in (dict(domain="fault"), dict(profile="fault"), dict(profile="release")):

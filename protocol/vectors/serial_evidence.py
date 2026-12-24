@@ -26,11 +26,13 @@ class Trace:
     def take(self, operation, node, status=200, *, arn=None, request_id=None, after=None):
         r = self.pending.popleft()
         start = self.end if after is None else after
-        route = ("GET", "/tags/" + quote(arn, safe="")) if arn else ("POST", "/" + operation)
+        tag_methods = {"ListTagsForResource": "GET", "TagResource": "POST", "UntagResource": "DELETE"}
+        route = (tag_methods[operation], "/tags/" + quote(arn, safe="")) if arn else ("POST", "/" + operation)
         require(r["operation"] == operation and r["node"] == node and r["http_status"] == status
                 and (r["method"], r["path"]) == route and start <= r["start_ns"] <= r["end_ns"]
                 and (request_id is None or r["request_id"] == request_id)
-                and r.get("error_code") == {400: "ValidationException", 404: "NotFoundException"}.get(status)
+                and r.get("error_code") == {400: "ValidationException", 403: "AccessDeniedException",
+                                             404: "NotFoundException", 409: "ConflictException"}.get(status)
                 and re.fullmatch("[a-f0-9]{64}", r["body_sha256"]))
         self.end = max(self.end, r["end_ns"])
         return r["body_sha256"]

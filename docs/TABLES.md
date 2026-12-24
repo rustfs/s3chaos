@@ -10,7 +10,8 @@ outputs. All examples below run from the repository root.
 
 ```sh
 python -m unittest protocol.tables.test_buckets protocol.tables.test_smoke \
-  protocol.tables.test_duckdb_readback protocol.tables.test_qualification
+  protocol.tables.test_duckdb_readback protocol.tables.test_qualification \
+  protocol.tables.test_operators
 python -m protocol.tables.qualification catalog > catalog.json
 python -m protocol.tables.qualification maintenance > maintenance.json
 ```
@@ -88,6 +89,69 @@ no active lease for a successful heartbeat request.
 * `maintenance` expires the older snapshot and reads the shared files through
   the retained snapshot. Committed compaction must produce fewer files with
   unchanged contents, usable manifest URIs and preserved history.
+
+## Four-node catalog administration
+
+Use four distinct direct endpoints on a single deployment. Set
+`S3CHAOS_OPERATOR_WAREHOUSE` to an empty table bucket reserved exclusively
+for this run. Keep other clients and periodic workers
+out until cleanup finishes. The principal needs catalog migration, registration,
+metadata publication, maintenance and S3 read, write, delete and
+`ListBucket` permissions. The run principal verifies HTTP 404 for absent
+files. A table-scoped session cannot reliably distinguish a missing object
+from denied access.
+The case refuses to start if any node lists a namespace or an active directory.
+Enable both `RUSTFS_TABLE_CATALOG_DIRECTORY_INDEX=true` and
+`RUSTFS_TABLE_CATALOG_DIRECTORY_INDEX_FLEET_CONFIRMED=true` on every node
+before running the directory checks.
+
+```sh
+python -B -m protocol.tables.qualification operators --directory \
+  --warehouse "$S3CHAOS_OPERATOR_WAREHOUSE" \
+  --endpoint "$NODE_1" --endpoint "$NODE_2" \
+  --endpoint "$NODE_3" --endpoint "$NODE_4" > operators.json
+```
+
+The scheduled `tables-operators` case requires the directory checks. A direct
+run without `--directory` omits directory activation, advancement and rollback.
+Both modes backfill the warehouse index twice and compare the metadata pointer,
+table inventory, snapshot ancestry, manifest files and exact rows across nodes.
+The directory checks cancel an in-progress build, complete a second build and
+disable it. After the build and again after disabling it, the case compares
+the table listing with HEAD on every node and reads both snapshots.
+
+The case creates two snapshots, a tag, a branch and a second namespace. It
+checks the v2 backup against the original metadata, manifests and Parquet
+bytes. RustFS restricts S3 reads of reserved metadata to the current
+revision. The case captures each revision's size and SHA-256 while it is
+current and compares all four records with the exported inventory. It
+drops the second namespace, rejects a truncated import, imports the
+same saved bytes twice and compares a new export byte for byte. It checks
+that an unlisted Parquet key in the table data directory is absent before
+and after its rejected preparation, temporarily removes one generated
+Parquet file, prepares it twice and verifies the bytes after both requests.
+The missing namespace must stay absent until restore. Restore uses
+`allow-replace=false` and a run-specific ID, then repeats that request and
+checks both namespaces, references and data through all four nodes.
+
+External catalog checks use an operator-supplied metadata location from the
+generated table. They register the same association twice, publish a property
+revision, reject a stale sync and read back the bridge and table. No external
+service credentials are needed. A synchronous dry run supplies a completed
+job for a late heartbeat. The request must return HTTP 409 and leave the
+job unchanged. Active lease renewal requires a running worker.
+
+Cleanup checks ownership before removing each generated namespace and the
+table. It removes object versions under the run-specific data prefix and
+verifies absence. The report tracks directory rollback and the second
+namespace separately under `operator_cleanup`. A failure in either step
+fails cleanup. A timed-out mutation can finish after an absence check, so
+an uncertain outcome leaves cleanup `pending`. The supplied bucket,
+server-managed metadata and saved backup remain under RustFS administration.
+Use a disposable deployment for
+this workload. Reports contain request digests and receipts, snapshot and
+file observations, directory scan counts and backup identifiers. Backup
+bytes, version tokens and worker leases stay out of the report.
 
 ## Concurrent and interrupted commits
 

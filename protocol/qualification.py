@@ -23,8 +23,8 @@ from fault.evidence import (PROCESS_SCENARIOS, mixed_complete, mixed_readback, n
 from protocol.cross_node import save
 from protocol.evidence import all_passed, interrupted_exit
 from protocol.oidc.evidence import oidc_complete, oidc_ranges
-from protocol.tables.evidence import (engine_exchanges, engines_complete, maintenance_complete, publication_complete,
-                                      table_race_complete)
+from protocol.tables.evidence import (engine_exchanges, engines_complete, maintenance_complete, operators_complete,
+                                      publication_complete, table_race_complete)
 from protocol.vectors.evidence import (quality_complete, quality_receipts, readback_receipts, recall_complete,
                                        vector_case_complete, vector_history)
 from protocol.data_smoke import CHECKS, now, valid_evidence, validate_summary
@@ -224,6 +224,11 @@ def complete(case, data, history, *, scheduled=True, root=None):
                 and complete_checks(data, history)
                 and all(r["request_id"] and r["retries"] == 0 and r["http_status"] in r["expected_status"]
                         and r["outcome"] in ("rejected", "acknowledged") for r in history))
+    if key == "vectors-lifecycle":
+        from protocol.vectors.lifecycle import complete as lifecycle_complete
+        return lifecycle_complete(data)
+    if key == "tables-operators":
+        return operators_complete(data, history, scheduled=scheduled)
     if case["domain"] == "tables":
         worker = {"tables-fresh-bucket": "tables-catalog", "tables-replay": "tables-race"}.get(key, key)
         if (worker != "tables-" + data["case"] or data["cleanup"] != "passed" or data["phase"] != "finished"
@@ -280,6 +285,9 @@ def observations(data, history):
     counts = Counter(r.get("http_status", r.get("status")) for r in history)
     result = {"requests": len(history), "http": {str(k): v for k, v in counts.items() if type(k) is int}}
     nodes = {node: i for i, node in enumerate(data.get("endpoints", []), 1)}
+    if data.get("case") == "operators":
+        # Iceberg REST receipts identify nodes by authority.
+        nodes = {urlsplit(origin).netloc: number for origin, number in nodes.items()}
     recent, unexpected = [], []
     for i, request in enumerate(history, 1):
         status = request.get("http_status", request.get("status"))
@@ -489,7 +497,7 @@ def inspect(path, cases, expected=None, *, require_oidc=False):
     if key == "race" and data.get("scenario") == "replay":
         replay = cases["tables-race"] | {"id": "tables-replay"}
         return snapshot(None, [{"id": replay["id"], **review(replay, path, document=data)}])
-    if key in ("catalog", "race", "maintenance", "engines"):
+    if key in ("catalog", "race", "maintenance", "engines", "operators"):
         key = "tables-fresh-bucket" if key == "catalog" and "arn" in data else "tables-" + key
     elif key == "member-recovery":
         key = "member-" + data["fault"] + ("-control" if data["healthy"] else "")

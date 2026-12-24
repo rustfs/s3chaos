@@ -4,12 +4,15 @@ from random import Random
 from urllib.parse import quote, urlsplit
 
 from protocol.cross_node import SmokeFailure, origins
+from protocol.s3 import lifecycle_evidence
 from protocol.s3.clients import CLIENTS
+from protocol.s3.extensions import ENGINE
 from protocol.s3.conditional_evidence import MODES, conditional_receipts
 from protocol.s3.fixture import checksum
 from protocol.s3.objects import BOUNDARY_KEY, OBJECT_CASES
 
 CHECKS = {
+    **lifecycle_evidence.CHECKS,
     'bucket': 'identity cors website accelerate payment notification logging access lifecycle replication-absent tag-removal',
     'multipart': 'complete active-inventory active-read completed-read boundaries',
     'objects': 'empty escaped boundary stream key-too-long conditions copy tags-and-acl restore-and-torrent',
@@ -54,21 +57,40 @@ def cleanup_receipts(report, requests, remove=None):
 
     def bucket_call(r, op, method, status=200, *, node=first, key=None):
         path = '/' + bucket + ('/' + quote(key) if key else '')
+        absent = {'get_bucket_tagging': ('NoSuchTagSet',), 'get_bucket_policy': ('NoSuchBucketPolicy',)}.get(
+            op, ('404', 'NotFound', 'NoSuchBucket'))
         return (r['operation'] == op and r['method'] == method and r['http_status'] == status
                 and r['outcome'] == ('rejected' if status == 404 else 'acknowledged')
-                and (status != 404 or r['code'] in ('404', 'NotFound', 'NoSuchBucket'))
+                and (status != 404 or r['code'] in absent)
                 and r['params']['Bucket'] == bucket and r['params'].get('Key') == key
                 and r['endpoint'] == node and r['path'] == path)
 
     if not (bucket_call(requests[0], 'head_bucket', 'HEAD', 404)
-            and bucket_call(requests[1], 'create_bucket', 'PUT')
-            and bucket_call(requests[2], 'put_bucket_tagging', 'PUT')):
+            and bucket_call(requests[1], 'create_bucket', 'PUT')):
+        return False
+    tag_index = 2
+    if report.get('case') == 'secondary' and report['reused']:
+        for request, operation in zip(requests[2:4], ('list_object_versions', 'list_multipart_uploads')):
+            observed = request['response']
+            if (not bucket_call(request, operation, 'GET') or request['params'] != {'Bucket': bucket}
+                    or observed.get('IsTruncated') is not False or observed.get('entries') != 0):
+                return False
+        if not (bucket_call(requests[4], 'get_bucket_tagging', 'GET', 404)
+                and bucket_call(requests[5], 'get_bucket_policy', 'GET', 404)
+                and bucket_call(requests[6], 'get_bucket_versioning', 'GET')
+                and requests[6]['response'].get('configured') is False):
+            return False
+        tag_index = 7
+    if not bucket_call(requests[tag_index], 'put_bucket_tagging', 'PUT'):
         return False
     if remove is not None:
         # Member recovery supplies its own verified inventory and setup checks.
         if len(requests) < 10 or requests[-4] is not remove:
             return False
         case, end = 'member-recovery', len(requests) - 7
+    elif report['case'] == 'secondary':
+        case = 'secondary'
+        end = max(i for i, r in enumerate(requests) if r['operation'] == 'get_bucket_tagging')
     elif report['case'] == 'logging-target':
         case = 'logging-target'
         end = next(i for i, r in enumerate(requests) if r['operation'] == 'get_bucket_tagging'
@@ -78,7 +100,8 @@ def cleanup_receipts(report, requests, remove=None):
         if report['cleanup'] != 'passed':
             return False
         setup = requests[3:checks[0]['request_start']]
-        if case in ('s3-conditional', 's3-versioning', 's3-multipart', 's3-multipart-race'):
+        if case in ('s3-conditional', 's3-versioning', 's3-multipart', 's3-multipart-race',
+                    's3-extensions', 's3-version-lifecycle', 's3-multipart-isolation'):
             if (not bucket_call(setup[0], 'put_bucket_versioning', 'PUT')
                     or setup[0]['params']['VersioningConfiguration'] != {'Status': 'Enabled'}
                     or not all(bucket_call(r, 'get_bucket_versioning', 'GET', node=n)
@@ -127,6 +150,10 @@ def cleanup_receipts(report, requests, remove=None):
             i += 1
     if tail[-3]['operation'] != 'list_object_versions' or len(entries) != len(set(entries)):
         return False
+    if case == 'secondary':
+        return sorted(k for k, _ in entries) == report['keys']
+    if case.removeprefix('s3-') in lifecycle_evidence.CHECKS:
+        return sorted(entries) == sorted(lifecycle_evidence.inventory(case, checks))
     if case in ('s3-conditional', 's3-multipart-race'):
         expected = {(c['name'], v) for c in checks for v in c.get('versions', [])}
         expected.update((c['name'], c['marker']) for c in checks if c.get('marker'))
@@ -213,6 +240,20 @@ def check_nodes(data, row, calls):
     def endpoints(op):
         return [r['endpoint'] for r in calls if r['operation'] == op]
 
+    if name.partition('/')[0] in lifecycle_evidence.CHECKS:
+        if name in lifecycle_evidence.SECONDARY_KEYS:
+            state = row['secondary']
+            creator = data['checks'][0]['secondary'] if name == 'bucket-reuse/recreate' else state
+            if (state['cleanup'] != 'passed' or state['bucket'] != 'qualification-peer-' + creator['run_id']
+                    or state['bucket'] == data['bucket'] or (name == 'bucket-reuse/recreate' and state['run_id'] == creator['run_id'])):
+                return False
+            subset = [r for r in calls if r['params'].get('Bucket') == state['bucket']]
+            end = max(i for i, r in enumerate(subset) if r['operation'] == 'delete_bucket')
+            report = dict(state, endpoints=nodes, case='secondary', keys=lifecycle_evidence.SECONDARY_KEYS[name],
+                          reused=name == 'bucket-reuse/recreate')
+            if not cleanup_receipts(report, subset[:end + 2]):
+                return False
+        return lifecycle_evidence.check_receipts(data, row, calls)
     if name in ('objects/conditions', 'objects/restore-and-torrent'):
         bucket = data['bucket']
         if name == 'objects/conditions':
@@ -332,7 +373,8 @@ def complete_checks(data, history):
         nodes = data['endpoints']
         if not 1 <= len(nodes) <= 4 or origins(nodes, len(nodes)) != nodes:
             return False
-        if len(nodes) == 1 and data['case'] in ('s3-conditional', 's3-bucket-race', 's3-multipart-race', 's3-versioning'):
+        if len(nodes) == 1 and (data['case'] in ('s3-conditional', 's3-bucket-race', 's3-multipart-race', 's3-versioning')
+                               or data['case'].removeprefix('s3-') in lifecycle_evidence.CHECKS):
             return False
         hosts = {n: urlsplit(n).netloc for n in nodes}
         # Older journals predate per-request run and case fields. Never mix formats within a run.
@@ -374,12 +416,15 @@ def _complete_checks(data, history):
             accepted = (None, '304', 'NotModified') if status == 304 else (None,)
             if r['outcome'] != 'acknowledged' or code not in accepted:
                 return False
+        elif status == 501 and data['case'] == 's3-extensions' and r['operation'] == ENGINE:
+            if code != 'NotImplemented' or r['outcome'] != 'rejected':
+                return False
         elif not (400 <= status < 500 and status != 408 and r['outcome'] == 'rejected'
                   and isinstance(code, str) and code.strip()):
             return False
         if r['operation'] == 'head_bucket' and not (
                 status == 404 and code in ('404', 'NotFound', 'NoSuchBucket')
-                or status == 200 and data['case'] == 's3-bucket'):
+                or status == 200 and data['case'] in ('s3-bucket', 's3-bucket-reuse')):
             return False
     if not cleanup_receipts(data, history):
         return False
