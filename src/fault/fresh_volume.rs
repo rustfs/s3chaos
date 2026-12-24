@@ -2550,7 +2550,6 @@ fn quorum_bindings(
         .map(|pod| {
             let claim = pod
                 .persistent_volume_claims
-                .as_slice()
                 .first()
                 .context("runtime Pod has no sole PVC")?;
             let volume = claim
