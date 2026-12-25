@@ -23,23 +23,26 @@ def frame(written, epoch, cycle, objects, seconds, quiet=False):
             continue
         cert = dict(epoch=epoch, cycle=cycle, certified_at=clock)
         measured[name] = dict(objects_count=count, size=size, usage_value_state="certified", usage_certification=cert)
-        account[name] = dict(objects=count, size=size, usage_value_state="certified", usage_updated_at=updated)
+        account[name] = dict(objects=count, size=size, usage_value_state="certified", usage_updated_at=updated,
+                             initial_scan=False)
     pending = [] if quiet else [HOT]
     observed = None if quiet else dict(objects=objects, size=objects * 1024, completed_at=clock)
     view = dict(epoch=epoch, cycle=cycle, measured=measured, complete=True, partial=False, observational=False,
                 converged=quiet, unmeasured=pending, pending=pending, observed=observed,
                 objects=1 + (written if quiet else 0), size=4 + (written * 1024 if quiet else 0))
-    return dict(written=written, before=view, after=copy.deepcopy(view), account=account, progress={})
+    return dict(written=written, before=view, after=copy.deepcopy(view), account=account, progress={}, progress_after={})
 
 
 def scenario():
     pre = [frame(SEED + i, 1, 0, SEED, 100) for i in (1, 2)]
     pre[-1]["progress"] = dict(stage="scanning", partial=True, objects=1023, updated_at=101000)
-    after = [frame(SEED + 3, 1, 0, SEED, 100), frame(SEED + 4, 2, 1, SEED + 3, 110)]
-    quiet = frame(SEED + 4, 2, 2, SEED + 4, 120, quiet=True)
+    pre[-1]["progress_after"] = pre[-1]["progress"].copy()
+    after = [frame(SEED + 3, 1, 0, SEED, 100), frame(SEED + 4, 2, 0, SEED, 100),
+             frame(SEED + 5, 2, 1, SEED + 3, 110)]
+    quiet = frame(SEED + 5, 2, 2, SEED + 5, 120, quiet=True)
     return dict(pid=10, restarted_pid=11, returncode=-signal.SIGKILL, pre_crash=pre, restarted=after, quiet=quiet,
                 phase="complete", status="passed", duration_seconds=90,
-                listed={HOT: dict(objects=SEED + 4, size=(SEED + 4) * 1024), COLD: dict(objects=1, size=4)})
+                listed={HOT: dict(objects=SEED + 5, size=(SEED + 5) * 1024), COLD: dict(objects=1, size=4)})
 
 
 def change(frame, **fields):
@@ -75,23 +78,32 @@ class ScannerRestartTests(unittest.TestCase):
             mutants = {
                 "same process": lambda t: t.update(restarted_pid=t["pid"]),
                 "clean exit": lambda t: t.update(returncode=0),
-                "missing progress reset": lambda t: t["pre_crash"][-1].update(progress={}),
-                "reset predates observation": lambda t: t["pre_crash"][-1]["progress"].update(updated_at=1),
+                "first progress only": lambda t: t["pre_crash"][-1].pop("progress_after"),
+                "missing progress reset": lambda t: t["pre_crash"][-1].update(progress_after={}),
+                "sweep ended before kill": lambda t: t["pre_crash"][-1]["progress_after"].update(stage="completed"),
+                "reset predates observation": lambda t: t["pre_crash"][-1]["progress_after"].update(updated_at=1),
                 "lost estimate": lambda t: t["pre_crash"][0]["account"][HOT].pop("observed_usage"),
                 "progress replaced estimate": lambda t: t["pre_crash"][1]["account"][HOT]["observed_usage"].update(
                     objects=1023, size=1023 * 1024),
                 "estimate became certified": lambda t: t["restarted"][0]["account"][HOT].update(objects=SEED),
                 "torn publication": lambda t: t["restarted"][0]["after"].update(epoch=3),
                 "lost during recovery": lambda t: change(t["restarted"][0], observed=None),
-                "partial counted as recovery": lambda t: change(t["restarted"][1], complete=False, partial=True),
-                "estimate added to totals": lambda t: change(t["restarted"][1], objects=SEED + 4),
+                "retained only in old epoch": lambda t: t["restarted"].pop(1),
+                "replacement first": lambda t: t.update(restarted=[frame(SEED + 3, 2, 0, SEED + 3, 110), t["restarted"][-1]]),
+                "changed count at original time": lambda t: t["restarted"][1].update(frame(SEED + 4, 2, 0, SEED + 1, 100)),
+                "partial counted as recovery": lambda t: change(t["restarted"][-1], complete=False, partial=True),
+                "estimate added to totals": lambda t: change(t["restarted"][-1], objects=SEED + 4),
                 "missing cold certificate": lambda t: drop_certificate(t["pre_crash"][0], COLD),
                 "no writes after restart": lambda t: t["restarted"][0].update(written=SEED + 2),
-                "stale publication": lambda t: change(t["restarted"][1], epoch=1, cycle=0),
+                "stale publication": lambda t: change(t["restarted"][-1], epoch=1, cycle=0),
                 "boolean cold count": lambda t: t["listed"][COLD].update(objects=True),
                 "no new observation": lambda t: t["restarted"].pop(),
-                "missing S3 key": lambda t: t["listed"][HOT].update(objects=SEED + 3),
+                "missing S3 key": lambda t: t["listed"][HOT].update(objects=SEED + 4),
                 "wrong account bytes": lambda t: t["quiet"]["account"][HOT].update(size=1),
+                "still scanning": lambda t: t["quiet"]["account"][HOT].update(initial_scan=True),
+                "missing scan flag": lambda t: t["quiet"]["account"][HOT].pop("initial_scan"),
+                "stale estimate after certification": lambda t: t["quiet"]["account"][HOT].update(
+                    t["restarted"][-1]["account"][HOT]),
                 "missing quiet certificate": lambda t: drop_certificate(t["quiet"], HOT),
                 "still pending": lambda t: change(t["quiet"], pending=[HOT]),
             }
@@ -101,10 +113,26 @@ class ScannerRestartTests(unittest.TestCase):
                     mutate(trial)
                     self.assertEqual(inspect(trial), "incomplete")
 
+    def test_epoch_change_requires_the_original_timestamp_even_within_one_millisecond(self):
+        trial = scenario()
+        for side in ("before", "after"):
+            trial["restarted"][1][side]["observed"]["completed_at"]["nanos_since_epoch"] += 1
+        self.assertFalse(scanner.complete(trial))
+
+    def test_quiet_display_must_match_a_remaining_observation(self):
+        trial = scenario()
+        quiet, last = trial["quiet"], trial["restarted"][-1]
+        change(quiet, observed=last["before"]["observed"])
+        self.assertFalse(scanner.complete(trial))
+        quiet["account"][HOT].update(copy.deepcopy(last["account"][HOT]))
+        self.assertTrue(scanner.complete(trial))
+        quiet["account"][HOT]["observed_usage"]["completed_at"] += 1
+        self.assertFalse(scanner.complete(trial))
+
     def test_partial_recovery_can_advance_cold_certificate_but_must_retain_estimate(self):
         trial = scenario()
-        transient = trial["restarted"][0]
-        change(transient, complete=False, partial=True, epoch=2)
+        transient = trial["restarted"][1]
+        change(transient, complete=False, partial=True)
         for side in ("before", "after"):
             transient[side]["measured"][COLD]["usage_certification"].update(epoch=2, cycle=1)
         self.assertTrue(scanner.complete(trial))
@@ -125,6 +153,26 @@ class ScannerRestartTests(unittest.TestCase):
         self.assertEqual(result, expected)
         self.assertEqual(scanner.check_frame(result), 100123)
 
+    def test_progress_completing_during_account_read_prevents_a_late_kill(self):
+        trial = scenario()
+        first, reset = trial["pre_crash"]
+        completed = dict(stage="completed", partial=False, objects=SEED, updated_at=102000)
+        rows = [dict(row, name=name) for name, row in reset["account"].items()]
+        next(row for row in rows if row["name"] == HOT)["scan_progress"] = completed
+        with (patch.object(scanner, "usage", side_effect=[(reset["before"], reset["progress"]),
+                                                          (reset["after"], completed)]),
+              patch.object(scanner, "admin", return_value=dict(buckets=rows))):
+            advanced = scanner.sample("localhost", reset["written"])
+        self.assertEqual(advanced["progress_after"], completed)
+        trial["pre_crash"][-1] = advanced
+        self.assertFalse(scanner.complete(trial))
+        history = []
+        next_sweep = dict(advanced, written=SEED + 3, progress_after=dict(reset["progress_after"], updated_at=103000))
+        with (patch.object(scanner.time, "sleep"),
+              patch.object(scanner, "sample", side_effect=[first, advanced, next_sweep])):
+            scanner.churn(Mock(), "localhost", history, Mock())
+        self.assertEqual([f["written"] for f in history], [SEED + 1, SEED + 2, SEED + 3])
+
     def test_sidecar_race_is_not_an_account_regression(self):
         sample = scenario()["pre_crash"][0]
         with (patch.object(scanner, "usage", side_effect=[(sample["before"], {}), (sample["after"], {})]),
@@ -141,7 +189,7 @@ class ScannerRestartTests(unittest.TestCase):
             scanner.churn(s3, "localhost", before, Mock())
             scanner.churn(s3, "localhost", after, Mock(), before[-1])
         self.assertEqual([call.kwargs["Key"] for call in s3.put_object.call_args_list],
-                         [scanner.key(SEED + i) for i in range(4)])
+                         [scanner.key(SEED + i) for i in range(5)])
         self.assertEqual((before, after), (trial["pre_crash"], trial["restarted"]))
 
     def test_inventory_rejects_replayed_pages_even_if_counts_match(self):

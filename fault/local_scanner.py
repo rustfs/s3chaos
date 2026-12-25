@@ -83,13 +83,14 @@ def sample(address, written):
     # advance independently. Never compare across a sidecar or epoch change.
     before, progress = usage(address)
     rows = admin(address, "accountinfo")["buckets"]
-    after, _ = usage(address)
+    after, progress_after = usage(address)
     if before != after:
         return None
     require(sorted(row["name"] for row in rows) == [COLD, HOT], "missing or duplicate account bucket")
     fields = ("objects", "size", "usage_updated_at", "usage_value_state", "observed_usage", "initial_scan", "scan_progress")
     account = {row["name"]: {k: row[k] for k in fields if k in row} for row in rows}
-    return dict(written=written, before=before, account=account, after=after, progress=progress)
+    return dict(written=written, before=before, account=account, after=after,
+                progress=progress, progress_after=progress_after)
 
 
 def natural(value):
@@ -145,15 +146,25 @@ def check_frame(frame, quiet=False):
             and positive_int(view["size"]) and view["size"] == count * len(BODY) + len(CONTROL),
             "incorrect authoritative totals")
     exact(frame, COLD, 1, len(CONTROL))
-    if quiet:
-        return exact(frame, HOT, count, count * len(BODY))
     observed, account = view["observed"], frame["account"][HOT]
+    if quiet:
+        require(account.get("initial_scan") is False, "certified hot bucket still in initial scan")
+        if observed is None:
+            require("observed_usage" not in account, "stale AccountInfo estimate after certification")
+        else:
+            check_observation(frame)
+        return exact(frame, HOT, count, count * len(BODY))
+    require(not {"objects", "size", "usage_value_state", "usage_updated_at"}.intersection(account),
+            "AccountInfo promoted an estimate into a certified row")
+    return check_observation(frame)
+
+
+def check_observation(frame):
+    observed, account = frame["before"]["observed"], frame["account"][HOT]
     require(isinstance(observed, dict), "complete hot observation disappeared")
     require(positive_int(observed["objects"]) and SEED <= observed["objects"] <= frame["written"]
             and positive_int(observed["size"])
             and observed["size"] == observed["objects"] * len(BODY), "invalid append-only observation")
-    require(not {"objects", "size", "usage_value_state", "usage_updated_at"}.intersection(account),
-            "AccountInfo promoted an estimate into a certified row")
     completed = millis(observed["completed_at"])
     estimate = account.get("observed_usage")
     require(isinstance(estimate, dict) and all(positive_int(estimate.get(f)) for f in ("objects", "size", "completed_at"))
@@ -164,7 +175,8 @@ def check_frame(frame, quiet=False):
 
 
 def reset(frame):
-    progress = frame["progress"]
+    # The sweep can finish during AccountInfo without changing the publication.
+    progress = frame["progress_after"]
     observed = frame["before"]["observed"]
     return (observed and progress.get("stage") == "scanning" and progress.get("partial") is True
             and natural(progress.get("objects")) and progress["objects"] < observed["objects"]
@@ -188,7 +200,14 @@ def verify(record):
                 and observed["objects"] >= count, "append-only history regressed")
         written, publication, completed, count = frame["written"], identity(frame["before"]), updated, observed["objects"]
     prior = before[-1]
-    require(publication[0] > prior["before"]["epoch"] and completed > millis(prior["before"]["observed"]["completed_at"])
+    previous = prior["before"]["observed"]
+    # The persisted old epoch can still be visible just after process start.
+    # A replacement on the first new-epoch read cannot prove retention.
+    retained = next((f["before"]["observed"] for f in after[:-1]
+                     if f["before"]["epoch"] > prior["before"]["epoch"]), None)
+    require(retained is not None and all(retained[k] == previous[k] for k in ("objects", "size", "completed_at")),
+            "no retained pre-crash observation in the new epoch")
+    require(publication[0] > prior["before"]["epoch"] and completed > millis(previous["completed_at"])
             and count > prior["written"], "no fresh traversal covering post-restart writes")
     quiet = record["quiet"]
     expected = {HOT: {"objects": written, "size": written * len(BODY)}, COLD: {"objects": 1, "size": len(CONTROL)}}
@@ -221,7 +240,7 @@ def churn(s3, address, frames, checkpoint, prior=None):
             require(HOT not in view["measured"], "fixture already certified under writes")
             observed = view["observed"]
             if prior or frames or (observed and full(view) and HOT in view["pending"]):
-                if not frames or any(frame[k] != frames[-1][k] for k in ("before", "account", "progress")):
+                if not frames or any(frame[k] != frames[-1][k] for k in ("before", "account", "progress", "progress_after")):
                     frames.append(frame)
                     checkpoint()
                 if len(frames) >= 2 and full(view):
