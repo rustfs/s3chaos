@@ -195,7 +195,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(delivery.delivery_error(traced, 'origin', 'dest', ['put']), event)
             self.assertIsNone(delivery.delivery_error(dict(traced, level='INFO'), 'origin', 'dest', ['put']))
 
-    def test_delivery_after_recovery_cannot_replace_outage_diagnostics(self):
+    def outage_evidence(self):
         replay = LogReplay()
         with self.assertRaisesRegex(SmokeFailure, 'missing correlated RustFS'):
             delivery.logs(replay)
@@ -208,9 +208,12 @@ class DeliveryTests(unittest.TestCase):
             directory = Path(path)
             (directory / 'rustfs.log').write_text(json.dumps(error) + '\n')
             proof = delivery.read_diagnostics(directory, {}, source, target, ids)
-        error, = proof['failures']
-        evidence = dict(proof, source=source, target=target, requests=ids,
-                        observed_ns=replay.deleted_at + 30_000_000_000)
+        return dict(proof, source=source, target=target, requests=ids, observed_ns=replay.deleted_at + 30_000_000_000)
+
+    def test_delivery_after_recovery_cannot_replace_outage_diagnostics(self):
+        evidence = self.outage_evidence()
+        ids = evidence['requests']
+        error, = evidence['failures']
         self.assertEqual(delivery.logs(LogReplay(evidence)), [])
         for change in (dict(requests=ids[::-1]), dict(events=0), dict(files=0),
                        dict(observed_ns=evidence['observed_ns'] - 1), dict(observed_ns=evidence['observed_ns'] + 1),
@@ -220,14 +223,52 @@ class DeliveryTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(SmokeFailure):
                 delivery.logs(LogReplay(evidence | change))
 
+    def test_all_destinations_are_checked_again_after_delayed_delivery(self):
+        class Delayed(LogReplay):
+            def call(self, index, action, **kwargs):
+                result = super().call(index, action, **kwargs)
+                if action == 'get_object' and kwargs.get('Bucket') == self.bucket + '-b' and len(self.listed) == 2:
+                    result['records'] = []
+                return result
+
+        evidence = self.outage_evidence()
+        flow = Delayed(evidence)
+        self.assertEqual(delivery.logs(flow), [])
+        self.assertEqual(flow.listed, [flow.bucket + suffix for suffix in ('-a', '-b', '-outage')] * 3)
+        early = LogReplay(evidence)
+        early.delay_ns -= 1
+        with self.assertRaisesRegex(SmokeFailure, 'inventory started too early'):
+            delivery.logs(early)
+
+    def test_late_logs_cannot_reach_an_old_destination(self):
+        class Late(LogReplay):
+            def call(self, index, action, **kwargs):
+                result = super().call(index, action, **kwargs)
+                if action == 'list_objects_v2' and kwargs['Bucket'] == self.bucket + '-b':
+                    # The first destination has already returned all its expected records.
+                    for rid, (key, _, _) in self.log_requests.items():
+                        if key == self.late_key:
+                            self.destination[rid] = self.bucket + '-a'
+                return result
+
+        evidence = self.outage_evidence()
+        for key in ('disabled', 'native-disabled', 'unavailable'):
+            with self.subTest(key=key), self.assertRaisesRegex(SmokeFailure, 'stale target'):
+                flow = Late(evidence)
+                flow.late_key = key
+                delivery.logs(flow)
+
 
 class LogReplay(Replay):
+    delay_ns = 30_000_000_000
+
     def __init__(self, proof=None, *, deliver=True):
         super().__init__()
         self.row['outage'] = proof
         self.previous = 0
         self.deliver = deliver
         self.destination = {}
+        self.listed = []
 
     def call(self, index, action, **kwargs):
         self.calls += 1
@@ -239,6 +280,10 @@ class LogReplay(Replay):
         if action == 'get_bucket_logging':
             return self.config
         if action == 'list_objects_v2':
+            if self.listed and kwargs['Bucket'] == self.listed[0]:
+                self.last_sent += self.delay_ns
+                self.previous += self.delay_ns
+            self.listed.append(kwargs['Bucket'])
             contents = [{'Key': 'access/log'}] if self.deliver else []
             return dict(IsTruncated=False, KeyCount=len(contents), Contents=contents)
         if action == 'get_object' and kwargs.get('Key') == 'access/log':

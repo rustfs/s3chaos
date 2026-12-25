@@ -633,8 +633,13 @@ is unchanged. All four hosts read the original snapshots and rows.
   window. Allow at least 25 minutes. It ages one detached Parquet file,
   queues a DELETE and temporarily moves the table's current metadata off
   the four stopped private drives. Two conditional attempts must fail on
-  the same job. The case queries running and failed states, checks retry
-  backoff and inspects the scheduler's quarantine count. After restoring
+  the same job. Each attempt must have matching `WORKER_STARTED` and
+  `WORKER_FAILED` audit events. If the observer reads `RUNNING`, the worker
+  and start event must match the final report. If the worker has already
+  failed, the observer must read the same `FAILED` report as the worker
+  endpoint. Replay checks the observed summary digest, state transitions
+  and timestamps. The case also checks retry backoff and the scheduler's
+  quarantine count. After restoring
   the metadata it checks the candidate bytes, pre-decision rejection and
   the operator's RETRY. The original job must enter quarantine, retain its
   audit history and reject a third claim even after release. The scheduler

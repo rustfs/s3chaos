@@ -28,7 +28,8 @@ class AccountCatalog(ControlsCatalog):
         self.data["processes"].append(dict(phase=label, pid=48, request_start=0, start_ns=now-1, ready_ns=now))
 
     def stop(self):
-        self.data["processes"][-1].update(returncode=0, stopped_ns=time.time_ns())
+        now = time.time_ns()
+        self.data["processes"][-1].update(returncode=0, signal="SIGTERM", stop_requested_ns=now-1, stopped_ns=now)
 
     def client(self, service, **kwargs):
         node = boto3.Session().client(service, **kwargs)

@@ -14,7 +14,7 @@ from protocol.s3 import restart as private_server
 from . import catalog, commits, discovery, heartbeat, quarantine, records, restart, scheduler, worker_takeover
 from .buckets import finish_mutation
 from .catalog import rest
-from .evidence import http_receipts, two_snapshot_history
+from .evidence import checksum, http_receipts, two_snapshot_history
 from .smoke import SmokeFailure, step
 
 POLICY = {'quarantine-enabled': True, 'quarantine-retention-seconds': 3600,
@@ -36,9 +36,13 @@ def summary(data, report):
             and job['quarantine-enabled'] and job['max-retry-attempts'] == POLICY['max-retry-attempts']
             and job['deleted_metadata_file_count'] == 0 and report['deletable-object-locations'] == [data['key']]
             and not report['deletable_metadata_locations'], 'maintenance policy, identity or file scope changed')
-    return {k: job[k] for k in ('job_id', 'worker_id', 'attempt', 'status', 'started_at', 'finished_at',
+    events = report['audit-events']
+    row = {k: job[k] for k in ('job_id', 'worker_id', 'attempt', 'status', 'started_at', 'finished_at',
             'failure_reason', 'quarantined_object_count', 'next-retry-after', 'deleted_object_count')} | {
-        'actions': [e['action'] for e in report['audit-events']], 'event': report['audit-events'][-1]}
+        'actions': [e['action'] for e in events], 'event': events[-1]}
+    if events[-1]['action'] == 'WORKER_FAILED':
+        row['started_event'] = events[-2]
+    return row
 
 
 def prepare(node, data, path):
@@ -88,26 +92,36 @@ def fail_attempt(node, observer, data, path, previous, number):
     request = claim(identifier, number)
     attempt = dict(polls=[])
     data['attempts'].append(attempt)
+    observed = previous
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(rest, node, path + 'worker/run', 'POST', request, status=404)
-        for _ in range(heartbeat.MAX_POLLS):
-            report = rest(observer, named)
-            job = report['job']
-            if report == previous:
-                attempt['polls'].append('PREVIOUS')
-                if call.done():
-                    break
-                continue
-            attempt['polls'].append(job['status'])
-            if job['status'] == 'RUNNING':
-                attempt['running'] = summary(data, report)
-                require(job['attempt'] == number and job['worker_id'] == request['worker-id']
-                        and report['audit-events'][:-1] == previous['audit-events'], 'foreign active attempt')
-            break
+        # Reserve one GET for a poll that read the old report just as the worker finished.
+        for _ in range(heartbeat.MAX_POLLS - 1):
+            observed = rest(observer, named)
+            if observed != previous:
+                break
+            attempt['polls'].append('PREVIOUS')
+            if call.done():
+                break
         require(call.result()['error']['type'] == 'NoSuchResourceException', 'expected a missing metadata error')
+    if observed == previous:
+        observed = rest(observer, named)
+        require(observed['job']['status'] == 'FAILED', 'observer missed the terminal report after worker failure')
+    job = observed['job']
+    attempt['polls'].append(job['status'])
     failed = rest(node, named)
     attempt['failed'] = row = summary(data, failed)
+    if job['status'] == 'RUNNING':
+        attempt['running'] = summary(data, observed)
+        require(job['attempt'] == number and job['worker_id'] == request['worker-id']
+                and observed['audit-events'] == failed['audit-events'][:-1], 'foreign active attempt')
+    else:
+        # A conditional worker can hold the table lock through failure, blocking the observer's GET.
+        require(job['status'] == 'FAILED' and observed == failed, 'observer missed the current failed attempt')
+        attempt['failed_poll_sha256'] = checksum(summary(data, observed))
     require(row['attempt'] == number and row['worker_id'] == request['worker-id'] and row['status'] == 'FAILED'
+            and isinstance(job['lease_id'], str) and job['lease_id'].strip()
+            and job['lease_id'] == failed['job']['lease_id'] != previous['job']['lease_id']
             and row['failure_reason'] == reason(data) and failed['audit-events'][:-2] == previous['audit-events']
             and row['actions'][-2:] == ['WORKER_STARTED', 'WORKER_FAILED']
             and rest(node, path + 'worker/run', 'POST', request) == failed
@@ -253,34 +267,54 @@ def verify(data):
     actions = ['PLANNED', 'SCHEDULER_QUEUED']
     require(re.fullmatch('[a-zA-Z0-9_-]+', identifier) and all(data['policy'][k] == v for k, v in POLICY.items())
             and queued['job_id'] == identifier and queued['status'] == 'QUEUED' and queued['actions'] == actions
+            and queued['event']['actor'] == 'SCHEDULER' and queued['event']['action'] == 'SCHEDULER_QUEUED'
             and queued['attempt'] == queued['quarantined_object_count'] == queued['deleted_object_count'] == 0
             and data['backoff'] == 'RETRY_DEFERRED' and data['before_decision'] == 409
             and not data.get('retry_rejection'), 'incomplete queue, retry delay or pre-release rejection')
     attempts = data['attempts']
-    require(len(attempts) == 2 and any('running' in attempt for attempt in attempts), 'missing running job observation')
+    require(len(attempts) == 2, 'expected two failed worker attempts')
     for i, attempt in enumerate(attempts, 1):
         row = attempt['failed']
+        started, finished = row['started_event'], row['event']
         polls = attempt['polls']
         require(1 <= len(polls) <= heartbeat.MAX_POLLS and polls[:-1] == ['PREVIOUS'] * (len(polls) - 1)
-                and polls[-1] in ('PREVIOUS', 'RUNNING', 'FAILED') and (polls[-1] == 'RUNNING') == ('running' in attempt),
+                and polls[-1] in ('RUNNING', 'FAILED') and (polls[-1] == 'RUNNING') == ('running' in attempt)
+                and (polls[-1] == 'FAILED') == ('failed_poll_sha256' in attempt),
                 'invalid job polling history')
         if 'running' in attempt:
             running = attempt['running']
             require(running['status'] == 'RUNNING' and running['actions'] == actions + ['WORKER_STARTED']
+                    and type(running['attempt']) is int
                     and all(running[k] == row[k] for k in ('job_id', 'worker_id', 'attempt', 'started_at'))
-                    and not running['finished_at'] and not running['failure_reason'], 'not the same active worker')
+                    and checksum(running['event']) == checksum(started)
+                    and not running['finished_at'] and not running['failure_reason'],
+                    'not the same active worker')
+        else:
+            require(attempt['failed_poll_sha256'] == checksum(row), 'failed poll differs from the persisted attempt')
         actions += ['WORKER_STARTED', 'WORKER_FAILED']
-        require(row['status'] == 'FAILED' and row['attempt'] == i and row['worker_id'] == claim(identifier, i)['worker-id']
+        require(type(row['deleted_object_count']) is int and type(row['quarantined_object_count']) is int
+                and all(type(event[key]) is int for event in (started, finished)
+                        for key in ('before-quarantined-object-count', 'after-quarantined-object-count')),
+                'worker object counts must be integers')
+        require(started['actor'] == 'WORKER' and started['action'] == 'WORKER_STARTED'
+                and started['timestamp'] == row['started_at'] and started['reason'] is None
+                and started['before-status'] == ('QUEUED' if i == 1 else 'FAILED') and started['after-status'] == 'RUNNING'
+                and started['before-quarantined-object-count'] == started['after-quarantined-object-count'] == 0,
+                'missing start audit for the failed attempt')
+        require(row['status'] == 'FAILED' and type(row['attempt']) is int and row['attempt'] == i
+                and row['worker_id'] == claim(identifier, i)['worker-id']
                 and row['job_id'] == identifier and row['actions'] == actions and row['failure_reason'] == reason(data)
                 and row['deleted_object_count'] == 0 and row['quarantined_object_count'] == i - 1
-                and row['event']['actor'] == 'WORKER' and row['event']['action'] == 'WORKER_FAILED'
-                and row['event']['timestamp'] == row['finished_at']
-                and row['event']['after-quarantined-object-count'] == i - 1
+                and finished['actor'] == 'WORKER' and finished['action'] == 'WORKER_FAILED'
+                and finished['timestamp'] == row['finished_at'] and finished['reason'] == row['failure_reason']
+                and finished['before-status'] == 'RUNNING' and finished['after-status'] == 'FAILED'
+                and finished['before-quarantined-object-count'] == 0 and finished['after-quarantined-object-count'] == i - 1
                 and heartbeat.timestamp(row['started_at']) <= heartbeat.timestamp(row['finished_at']),
                 'wrong failure or missing quarantine audit')
     first, last = (a['failed'] for a in attempts)
     finished, nano = heartbeat.timestamp(first['finished_at'])
-    require((finished + timedelta(seconds=2), nano) == heartbeat.timestamp(first['next-retry-after'])
+    require(heartbeat.timestamp(queued['event']['timestamp']) <= heartbeat.timestamp(first['started_at'])
+            and (finished + timedelta(seconds=2), nano) == heartbeat.timestamp(first['next-retry-after'])
             <= heartbeat.timestamp(last['started_at']) and not last['next-retry-after']
             and data['isolation'] == dict(active=True, status='QUARANTINED', enabled=True, source_job_id=identifier,
                                           retention_seconds=3600, quarantined_object_count=1), 'missing automatic quarantine')

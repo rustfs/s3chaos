@@ -21,7 +21,9 @@ SIZE = 4000
 PAGE = 1000
 VERSIONS = 20
 SURVIVORS = 8
-SESSION_AGE = 902
+SESSION_TTL = 900
+PRE_EXPIRY_AGE = SESSION_TTL - 10
+SESSION_AGE = SESSION_TTL + 2
 RETENTION_AGE = 3665
 POLL_SECONDS = 15
 POLL_LIMIT = 65
@@ -164,7 +166,7 @@ def collect(a, host, target, latest, sample, root, old_files, sessions):
                 require(len(first) == active["maxResults"], "Incomplete refreshed listing")
             tail = a.call(label+"-tail", 0, "ListVectors", active, resume=cursor)
             check_vectors("Live listing during retirement", first+tail["vectors"], saved)
-            require(receipt(a, label+"-tail")["end_ns"] - receipt(a, cursor)["start_ns"] < 900*10**9,
+            require(receipt(a, label+"-tail")["end_ns"] - receipt(a, cursor)["start_ns"] < SESSION_TTL*10**9,
                     "Retained listing exceeded the session lifetime")
             observed, files, remaining = inspect(a, host, label+"-files", physical=physical, dataset=dataset)
             require(observed == {root} and files-old_files, "Live dataset disappeared during retirement")
@@ -226,11 +228,20 @@ def exercise(a, host=None, *, watch=False):
             label = f"alive-{page}"
             tail = a.call(label, 0, "ListVectors", listing, resume=previous,
                           issue=label if (page+1)*PAGE < SIZE else None)
+            require(len(tail["vectors"]) == PAGE, "Incomplete retained page", phase=label)
             result.extend(tail["vectors"])
             previous = label
         check_vectors("Retained snapshot", result, {r["key"]: r for r in original})
-        require(receipt(a, previous)["end_ns"] - receipt(a, "open")["start_ns"] < 900*10**9,
+        opened = receipt(a, "open")["start_ns"]
+        require(receipt(a, previous)["end_ns"] - opened < SESSION_TTL*10**9,
                 "Initial read exceeded the session lifetime")
+        # The server issues the session during open. Bound its age using both ends of that request.
+        wait(a, host, "open", PRE_EXPIRY_AGE)
+        retained = a.call("before-expiry", 0, "ListVectors", listing, resume="open", expect_next="alive-1")
+        age(a, "open", "before-expiry", PRE_EXPIRY_AGE)
+        require(receipt(a, "before-expiry")["end_ns"] - opened < SESSION_TTL*10**9,
+                "Retained page was not observed before session expiry")
+        check_vectors("Page before expiry", retained["vectors"], {r["key"]: r for r in result[PAGE:2*PAGE]})
         wait(a, host, "open", SESSION_AGE)
         a.call("expired", 0, "ListVectors", listing, 400, resume="open")
         age(a, "open", "expired", SESSION_AGE)

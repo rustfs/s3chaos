@@ -80,7 +80,8 @@ class IndexReleaseTests(unittest.TestCase):
         self.assertFalse(quota.complete(data))
         self.assertEqual([p["phase"] for p in data["processes"]], list(index_release.PHASES))
         changed = deepcopy(data)
-        changed["processes"][0]["stopped_ns"] -= 120 * 10**9
+        for key in ("stop_requested_ns", "stopped_ns"):
+            changed["processes"][0][key] -= 120 * 10**9
         for key in ("start_ns", "ready_ns"):
             changed["processes"][1][key] -= 120 * 10**9
         self.assertTrue(index_release.recovery.windows(changed, index_release.PHASES))

@@ -113,8 +113,9 @@ build in progress. Each later process reuses the same four directories.
 
 The report records the executable SHA-256, process IDs, stop results, request boundaries, control reads and
 temporary directory removal. `requests` counts Vectors calls. Separate S3, Tables and Iceberg receipts are stored
-with the corresponding control check. The offline inspector rejects missing stages and requests outside the
-recorded process windows.
+with the corresponding control check. For each process, the inspector requires `signal` and
+`stop_requested_ns`. Every request must start after readiness and finish by the stop request.
+The initial process must exit from SIGKILL. Each later process must exit cleanly after SIGTERM.
 
 ## Named IAM users and bucket policy grants
 
@@ -268,8 +269,11 @@ maintenance enabled throughout so that early deletion is observable. The second 
 maintenance until the collection phase to identify the merge and its new files.
 Each opens a snapshot over 4,000 rows, deletes
 those rows in batches and writes 20 revisions plus eight surviving keys. The original continuation must
-return all 4,000 rows before expiry. After 902 seconds the old token must return HTTP 400 while all
-original data and session files remain present on four disks. New reads must return the live records.
+return all 4,000 rows before expiry. At least 890 seconds after the opening response, the worker
+reuses the first token. The same 1,000 rows, metadata and next token must return before 900 seconds
+have elapsed since the opening request started. At 902 seconds the same first token must return
+HTTP 400 while all original data and session files remain present on four disks. New reads must
+return the live records. Reports without the pre-expiry read lack the evidence required to pass.
 
 At least 3,665 seconds after the final revision, `vectors-expiration` opens another snapshot, updates an unread row
 and enables maintenance on restart. Each poll verifies the retained listing and current rows while writing

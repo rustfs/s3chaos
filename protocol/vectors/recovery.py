@@ -462,13 +462,14 @@ def windows(data, phases):
             verify(type(start) is int and type(stop) is int and 0 <= start < stop <= len(data["requests"])
                    and (i != 0 or start == 0))
             calls = data["requests"][start:stop]
-            verify(type(record["pid"]) is int and record["pid"] > 0
+            verify(record["phase"] == phase and type(record["pid"]) is int and record["pid"] > 0
                    and type(record["returncode"]) is int and record["returncode"] == (-signal.SIGKILL if phase == "initial" else 0)
-                   and previous < record["start_ns"] < record["ready_ns"] <= calls[0]["start_ns"]
-                   and calls[-1]["end_ns"] < record["stopped_ns"] and record["phase"] == phase)
-            if "stop_requested_ns" in record or "signal" in record:
-                verify(record["signal"] == ("SIGKILL" if phase == "initial" else "SIGTERM")
-                       and calls[-1]["end_ns"] <= record["stop_requested_ns"] < record["stopped_ns"])
+                   and record["signal"] == ("SIGKILL" if phase == "initial" else "SIGTERM"))
+            verify(all(type(record[key]) is int for key in ("start_ns", "ready_ns", "stop_requested_ns", "stopped_ns"))
+                   and previous < record["start_ns"] < record["ready_ns"]
+                   and record["stop_requested_ns"] < record["stopped_ns"]
+                   and all(record["ready_ns"] <= call["start_ns"] < call["end_ns"] <= record["stop_requested_ns"]
+                           for call in calls))
             verify("shutdown_errors" not in record and "fallback" not in record)
             previous = record["stopped_ns"]
     except (ValueError, TypeError, KeyError, IndexError):

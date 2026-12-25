@@ -54,6 +54,9 @@ def run(args):
             yield row
             require(result['requests'] > row['request_start'], 'missing request evidence')
             row['status'] = 'passed'
+        except KeyboardInterrupt:
+            row['status'] = 'interrupted'
+            raise
         except Exception as exc:
             row.update(status='timeout' if isinstance(exc, TimeoutError) else 'failed', reason=describe(exc))
         finally:

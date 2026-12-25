@@ -2,7 +2,7 @@
 
 from contextlib import ExitStack
 
-from protocol.cross_node import OWNER, require
+from protocol.cross_node import OWNER, SmokeFailure, require
 from protocol.s3.fixture import checksum, etag, version
 
 
@@ -28,22 +28,47 @@ def bucket_pages(flow, prefix, expected, between=None):
 def buckets(flow):
     prefix = flow.bucket + '-page-'
     owner = [{'Key': OWNER, 'Value': flow.bucket.removeprefix('qualification-')}]
-    owned = set()
+    pending, attempted = {}, set()
+    if flow.calls is None:
+        flow.row['pending_buckets'] = pending
+    else:
+        # Older reports rely on the full ownership, delete and cross-node absence receipts below.
+        require(flow.row.get('pending_buckets', {}) == {}, 'unresolved page bucket cleanup')
 
     def remove(i, bucket):
-        if bucket in owned:
-            require(flow.call(i, 'get_bucket_tagging', Bucket=bucket)['TagSet'] == owner, 'bucket owner changed')
+        # The between-page deletion also has an exit callback. Never retry an ambiguous deletion.
+        if bucket in attempted:
+            return
+        attempted.add(bucket)
+        require(flow.call(i, 'get_bucket_tagging', Bucket=bucket)['TagSet'] == owner, 'bucket owner changed')
+        try:
             flow.call(i, 'delete_bucket', Bucket=bucket, expected=204)
-            owned.remove(bucket)
-            flow.call((i + 1) % 4, 'head_bucket', Bucket=bucket, error=(404, '404'))
+        except SmokeFailure:
+            if flow.calls is None and flow.nodes[i].local.record['outcome'] == 'rejected':
+                pending[bucket] = 'failed'
+            raise
+        reply = flow.call((i + 1) % 4, 'head_bucket', Bucket=bucket, allow=(404,))
+        if reply['http'] == 200:
+            pending[bucket] = 'failed'
+        require((reply['http'], reply['code']) == (404, '404'), 'page bucket deletion unconfirmed')
+        del pending[bucket]
 
     with ExitStack() as cleanup:
         def create(i, bucket):
             flow.call(i, 'head_bucket', Bucket=bucket, error=(404, '404'))
             region = {} if flow.region == 'us-east-1' else {'CreateBucketConfiguration': {'LocationConstraint': flow.region}}
+            pending[bucket] = 'unresolved'
             flow.call(i, 'create_bucket', Bucket=bucket, **region)
-            owned.add(bucket)
-            cleanup.callback(remove, i, bucket)
+
+            @cleanup.push
+            def release(exc_type, exc, traceback):
+                try:
+                    remove(i, bucket)
+                except Exception:
+                    # Preserve an earlier error or cancellation while recording every outstanding bucket.
+                    if exc is None:
+                        raise
+
             flow.call(i, 'put_bucket_tagging', Bucket=bucket, Tagging={'TagSet': owner})
 
         keys = [prefix + f'{i:03d}' for i in range(41)]
@@ -58,8 +83,9 @@ def buckets(flow):
         current = keys[:-2] + [keys[-1], prefix + '100']
         bucket_pages(flow, prefix, current, mutate)
         bucket_pages(flow, prefix, current)
-    require(not owned, 'page buckets left behind')
-    bucket_pages(flow, prefix, [])
+    final = flow.call(0, 'list_buckets', Prefix=prefix, MaxBuckets=5)
+    pending.update(dict.fromkeys(attempted.intersection(final['names']), 'unresolved'))
+    require(not pending and final['names'] == [] and not final.get('cursor_sha256'), 'page buckets left behind')
     return []
 
 

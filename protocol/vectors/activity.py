@@ -78,9 +78,11 @@ class Activity:
             self.resources = iter(data["resources"])
             self.trace = Trace(data["requests"], self.endpoints[0], self.name)
 
-    def group(self, label, *requests, issue=None, resume=None):
+    def group(self, label, *requests, issue=None, resume=None, expect_next=None):
         """Preserve caller order in results and actual HTTP start order in the trace."""
         require(label not in self.checks, "Repeated phase", phase=label)
+        require(not expect_next or (resume and not issue and len(requests) == 1 and expect_next in self.cursors),
+                "Expected a previously issued continuation for a repeated page", phase=label)
         if self.nodes is not None:
             calls = [(self.nodes[i], op, params) for i, op, params, *_ in requests]
             if resume:
@@ -92,11 +94,14 @@ class Activity:
             results = []
             for reply in replies:
                 evidence = response_evidence(reply)
-                if issue:
+                if issue or expect_next:
                     token = reply.get("nextToken")
-                    require(isinstance(token, str) and token and token not in self.cursors.values(),
-                            "Missing or repeated continuation", phase=label)
-                    self.cursors[issue] = token
+                    if expect_next:
+                        require(token == self.cursors[expect_next], "Continuation changed on repeated page", phase=label)
+                    else:
+                        require(isinstance(token, str) and token and token not in self.cursors.values(),
+                                "Missing or repeated continuation", phase=label)
+                        self.cursors[issue] = token
                     evidence["next_request_sha256"] = digest(**requests[0][2], nextToken=token)
                 else:
                     require("nextToken" not in reply, "Unexpected continuation", phase=label)
@@ -127,12 +132,15 @@ class Activity:
                     verify(re.fullmatch("[a-f0-9]{64}", continuation) and issue not in self.cursors
                            and continuation not in self.cursors.values())
                     self.cursors[issue] = continuation
+                elif expect_next:
+                    verify(results[0]["next_request_sha256"] == self.cursors[expect_next])
                 verify(next(r["http_status"] for r in results if r["request_id"] == event["request_id"])
                        == event["http_status"])
         for result, spec in zip(results, requests, strict=True):
             allowed = spec[3] if len(spec) == 4 else (200,)
             status = result["http_status"]
             require(type(status) is int and status in allowed and result.get("error_code") == ERRORS.get(status)
+                    and ("next_request_sha256" in result) == bool(issue or expect_next)
                     and isinstance(result["response"], dict) and "nextToken" not in result["response"]
                     and (status == 200 or not result["response"]), "Unexpected vector response", phase=label,
                     operation=spec[1], http_status=status)
@@ -141,8 +149,8 @@ class Activity:
             self.data["checks"][label] = self.checks[label]
         return results
 
-    def call(self, label, node, operation, args, status=200, *, issue=None, resume=None):
-        results = self.group(label, (node, operation, args, (status,)), issue=issue, resume=resume)
+    def call(self, label, node, operation, args, status=200, *, issue=None, resume=None, expect_next=None):
+        results = self.group(label, (node, operation, args, (status,)), issue=issue, resume=resume, expect_next=expect_next)
         return results[0]["response"]
 
     def create_pair(self, op, node, peer, params):

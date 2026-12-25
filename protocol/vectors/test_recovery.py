@@ -40,7 +40,10 @@ class RecoveryCatalog(Catalog):
                                              ready_ns=now, request_start=len(self.report["requests"])))
 
     def stop(self):
-        self.report["processes"][-1].update(stopped_ns=time.time_ns(), returncode=-9 if self.phase == "initial" else 0)
+        now = time.time_ns()
+        initial = self.phase == "initial"
+        self.report["processes"][-1].update(stop_requested_ns=now-1, stopped_ns=now,
+                                            signal="SIGKILL" if initial else "SIGTERM", returncode=-9 if initial else 0)
 
     def __call__(self, model, params, **kwargs):
         body = json.loads(params["body"] or b"{}")
@@ -179,6 +182,26 @@ class RecoveryTests(unittest.TestCase):
             row = report["processes"][0]
             self.assertEqual((row["signal"], row["returncode"], row["shutdown_errors"]), ("SIGTERM", 1, []))
             self.assertTrue(row["fallback"])
+
+    def test_every_process_requires_a_stop_request_after_its_last_response(self):
+        report = archive()
+        self.assertTrue(recovery.complete(report))
+        for i, record in enumerate(report["processes"]):
+            for fields in (("signal",), ("stop_requested_ns",), ("signal", "stop_requested_ns")):
+                with self.subTest(phase=record["phase"], missing=fields), patch.dict(record):
+                    for field in fields:
+                        del record[field]
+                    self.assertFalse(recovery.complete(report))
+            wrong = "SIGTERM" if i == 0 else "SIGKILL"
+            for change in (dict(signal=wrong), dict(stop_requested_ns=record["ready_ns"]),
+                           dict(stop_requested_ns=record["stopped_ns"]), dict(stop_requested_ns=0.5),
+                           dict(stopped_ns=float("inf"))):
+                with self.subTest(phase=record["phase"], change=change), patch.dict(record, change):
+                    self.assertFalse(recovery.complete(report))
+        # An earlier request in a parallel group can finish after the last entry.
+        stop = report["processes"][-1]["stop_requested_ns"]
+        with patch.dict(report["requests"][-2], end_ns=stop+1):
+            self.assertFalse(recovery.windows(report, recovery.PHASES))
 
     def test_restart_control_data_and_failure_windows(self):
         report = archive()

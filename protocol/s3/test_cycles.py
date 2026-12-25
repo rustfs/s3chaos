@@ -5,10 +5,13 @@ from copy import deepcopy
 from io import BytesIO
 import json
 import os
+from pathlib import Path
 import signal
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from botocore.awsrequest import AWSResponse
@@ -287,6 +290,136 @@ class CycleTests(unittest.TestCase):
         for page in (['one'], ['unrelated'], [], ['one', 'two']):
             with self.assertRaises(SmokeFailure):
                 pages.bucket_pages(Script(page), '', ['one', 'two'])
+
+    def page_buckets(self, faults):
+        from . import __main__ as cli
+
+        buckets, deleted = {}, []
+        intents = []
+
+        def send(request):
+            url = urlsplit(request.url)
+            name = url.path.lstrip('/')
+            fault = faults.get(name.partition('-page-')[2])
+            method = request.method
+            status, body = 200, b''
+            if not name:
+                params = parse_qs(url.query)
+                prefix = params['prefix'][0]
+                start = int(params.get('continuation-token', [0])[0])
+                end = start + int(params['max-buckets'][0])
+                names = sorted(k for k in buckets if k.startswith(prefix))
+                if not names and faults.get('000') == 'stale-list':
+                    names = [prefix + '000']
+                contents = ''.join(f'<Bucket><Name>{k}</Name></Bucket>' for k in names[start:end])
+                cursor = f'<ContinuationToken>{end}</ContinuationToken>' if end < len(names) else ''
+                body = (f'<ListAllMyBucketsResult><Buckets>{contents}</Buckets>{cursor}</ListAllMyBucketsResult>').encode()
+            elif method == 'HEAD':
+                if name in deleted and fault == 'lost-head':
+                    raise TimeoutError
+                if name in deleted and fault == 'cancel-head':
+                    raise KeyboardInterrupt
+                status = 200 if name in buckets else 404
+            elif method == 'PUT' and 'tagging' not in url.query:
+                buckets[name] = None
+                if fault in ('lost-create', 'cancel-create'):
+                    events = next(Path(tmp).glob('*/events.jsonl'))
+                    intents.append(json.loads(events.read_text().splitlines()[-1]))
+                    raise TimeoutError if fault == 'lost-create' else KeyboardInterrupt
+            elif method == 'PUT':
+                if fault == 'no-tag':
+                    status, body = 403, b'<Error><Code>AccessDenied</Code></Error>'
+                else:
+                    buckets[name] = request.body
+                    if fault == 'lost-tag':
+                        raise TimeoutError
+            elif method == 'DELETE':
+                deleted.append(name)
+                if fault == 'rejected':
+                    status, body = 409, b'<Error><Code>BucketNotEmpty</Code></Error>'
+                else:
+                    status = 204
+                    if fault != 'remains':
+                        del buckets[name]
+                    if fault == 'lost-delete':
+                        raise TimeoutError
+            elif 'tagging' in url.query:
+                body = buckets[name]
+                if body is None:
+                    status, body = 404, b'<Error><Code>NoSuchTagSet</Code></Error>'
+                elif fault == 'foreign':
+                    body = body.replace(b's3chaos-owner', b'other')
+            else:
+                tag = 'ListMultipartUploadsResult' if 'uploads' in url.query else 'ListVersionsResult'
+                body = f'<{tag}><IsTruncated>false</IsTruncated></{tag}>'.encode()
+            return AWSResponse(request.url, status, {'x-amz-request-id': uuid4().hex}, Raw(body))
+
+        with TemporaryDirectory() as tmp, patch.dict(cycles.CHECKS, {'page-cycle': 'buckets'}), \
+                patch('botocore.httpsession.URLLib3Session.send', side_effect=send):
+            endpoints = [f'http://node{i}.test:9000' for i in range(4)]
+            result = cli.run(SimpleNamespace(case='page-cycle', endpoint=endpoints, region='us-east-1',
+                                             output=Path(tmp), seed=17, rounds=1))
+            path = Path(result['evidence_path'])
+            self.assertEqual(json.loads((path / 'summary.json').read_text()), result)
+            history = [json.loads(line) for line in (path / 'requests.jsonl').read_text().splitlines()]
+        self.assertEqual(deleted[-1], result['bucket'])
+        self.assertEqual(len(deleted), len(set(deleted)))
+        planned = {i['params']['Bucket'] for i in intents if i['event'] == 'intent' and i['operation'] == 'create_bucket'}
+        self.assertEqual(planned, {result['bucket'] + '-page-' + k for k, v in faults.items()
+                                   if v in ('lost-create', 'cancel-create')})
+        return result, history, set(buckets), deleted
+
+    def test_page_bucket_cleanup_requires_ownership_and_verified_absence_on_replay(self):
+        from .evidence import check_nodes, cleanup_receipts
+
+        data, history, remaining, deleted = self.page_buckets({})
+        row, = data['checks']
+        self.assertEqual((data['status'], data['cleanup'], row['pending_buckets']), ('passed', 'passed', {}))
+        self.assertEqual((remaining, len(deleted)), (set(), 43))
+        self.assertTrue(cleanup_receipts(data, history))
+        calls = history[row['request_start']:row['request_end']]
+        self.assertTrue(check_nodes(data, row, calls))
+        with patch.dict(row, pending_buckets={deleted[0]: 'unresolved'}), self.assertRaises(SmokeFailure):
+            check_nodes(data, row, calls)
+        legacy = dict(row)
+        del legacy['pending_buckets']
+        self.assertTrue(check_nodes(data, legacy, calls))
+        for index, edit in [(-4, dict(response={'TagSet': []})), (-3, dict(http_status=409)), (-2, dict(http_status=200))]:
+            with self.subTest(index=index), patch.dict(calls[index], edit), self.assertRaises(SmokeFailure):
+                check_nodes(data, row, calls)
+            with self.subTest(missing=index), self.assertRaises(SmokeFailure):
+                check_nodes(data, legacy, calls[:index] + calls[index+1:])
+
+    def test_page_bucket_unknown_ownership_blocks_deletion_and_preserves_cancellation(self):
+        for fault, status in [('lost-create', 'failed'), ('no-tag', 'failed'), ('cancel-create', 'interrupted')]:
+            with self.subTest(fault=fault):
+                data, _, remaining, deleted = self.page_buckets({'000': 'foreign', '002': fault})
+                prefix = data['bucket'] + '-page-'
+                self.assertEqual((data['status'], data['cleanup']), (status, 'unresolved'))
+                self.assertEqual(remaining, {prefix + '000', prefix + '002'})
+                self.assertEqual(data['checks'][0]['pending_buckets'], dict.fromkeys(remaining, 'unresolved'))
+                self.assertEqual(deleted, [prefix + '001', data['bucket']])
+        data, _, remaining, _ = self.page_buckets({'001': 'lost-tag'})
+        self.assertEqual((data['status'], data['cleanup'], remaining), ('failed', 'passed', set()))
+
+    def test_page_bucket_cleanup_retains_all_failures_after_primary_cleanup(self):
+        faults = {'000': 'lost-delete', '001': 'lost-head', '002': 'rejected', '039': 'cancel-head'}
+        data, _, remaining, _ = self.page_buckets(faults)
+        prefix = data['bucket'] + '-page-'
+        self.assertEqual((data['status'], data['checks'][0]['status'], data['cleanup']),
+                         ('interrupted', 'interrupted', 'failed'))
+        self.assertEqual(remaining, {prefix + '002'})
+        self.assertEqual(data['checks'][0]['pending_buckets'],
+                         {prefix + k: 'failed' if k == '002' else 'unresolved' for k in faults})
+        for fault, cleanup in [('lost-head', 'unresolved'), ('remains', 'failed'), ('stale-list', 'unresolved')]:
+            with self.subTest(fault=fault):
+                data, _, _, _ = self.page_buckets({'000': fault})
+                self.assertEqual((data['status'], data['cleanup']), ('failed', cleanup))
+                self.assertEqual(data['checks'][0]['pending_buckets'], {data['bucket'] + '-page-000': cleanup})
+        data, _, _, _ = self.page_buckets({'': 'rejected', '000': 'lost-create'})
+        self.assertEqual(data['cleanup'], 'failed')
+        self.assertIn('409', data['cleanup_error'])
+        self.assertEqual(data['checks'][0]['pending_buckets'], {data['bucket'] + '-page-000': 'unresolved'})
 
 
 if __name__ == '__main__':

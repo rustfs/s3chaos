@@ -92,10 +92,21 @@ def discarded(host, params):
 
 class SessionCatalog(StorageCatalog):
     offset = 0
+    ttl = 900
+
+    def __init__(self, directory, report):
+        super().__init__(directory, report)
+        self.pages = {}
 
     def execute(self, op, body, url):
-        if op == "ListVectors" and "nextToken" in body and body["maxResults"] == expiration.PAGE and self.offset >= expiration.SESSION_AGE:
-            return 400
+        if op == "ListVectors" and "nextToken" in body and body["maxResults"] == expiration.PAGE:
+            if self.offset >= self.ttl:
+                return 400
+            # RustFS returns the same continuation for the same snapshot and position.
+            token = body["nextToken"]
+            if token not in self.pages:
+                self.pages[token] = super().execute(op, body, url)
+            return self.pages[token]
         return super().execute(op, body, url)
 
 
@@ -171,15 +182,100 @@ class InterruptionTests(unittest.TestCase):
                 change["processes"][stage]["returncode"] = 0
                 self.assertFalse(interruptions.complete(change))
 
+    def assert_session_expiry(self, case, report):
+        def request(data, label):
+            rid = data["checks"][label]["result"][0]["request_id"]
+            return next(r for r in data["requests"] if r["request_id"] == rid)
+
+        opened = request(report, "open")
+        cursor = report["checks"]["open"]["result"][0]["next_request_sha256"]
+        self.assertEqual(request(report, "alive-1")["body_sha256"], cursor)
+        for label in ("alive-3", "expired"):
+            with self.subTest(phase=label, unexpected_continuation=True):
+                changed = deepcopy(report)
+                changed["checks"][label]["result"][0]["next_request_sha256"] = cursor
+                self.assertFalse(case.complete(changed))
+        for label, status, minimum in (("before-expiry", 200, 890), ("expired", 400, 902)):
+            event = request(report, label)
+            age = label+"-age-ns"
+            self.assertEqual((event["body_sha256"], event["http_status"]), (cursor, status))
+            self.assertEqual(report["checks"][age]["result"], event["start_ns"] - opened["end_ns"])
+            self.assertGreaterEqual(report["checks"][age]["result"], minimum*10**9)
+            for key in (label, age):
+                changed = deepcopy(report)
+                del changed["checks"][key]
+                self.assertFalse(case.complete(changed))
+            changed = deepcopy(report)
+            request(changed, label)["body_sha256"] = request(report, "alive-2")["body_sha256"]
+            self.assertFalse(case.complete(changed))
+            changed = deepcopy(report)
+            changed["checks"][age]["result"] += 1
+            self.assertFalse(case.complete(changed))
+            # A consistent timestamp and age must still fail if the request was too early.
+            elapsed = minimum*10**9 - 1
+            changed["checks"][age]["result"] = elapsed
+            request(changed, label)["start_ns"] = opened["end_ns"] + elapsed
+            self.assertFalse(case.complete(changed))
+
+        deadline = opened["start_ns"] + 900*10**9
+        self.assertLess(request(report, "before-expiry")["end_ns"], deadline)
+        changed = deepcopy(report)
+        request(changed, "before-expiry")["end_ns"] = deadline
+        self.assertFalse(case.complete(changed))
+        repeated = report["checks"]["before-expiry"]["result"][0]
+        self.assertEqual(repeated["next_request_sha256"], request(report, "alive-2")["body_sha256"])
+        for field, value in (("next_request_sha256", cursor), ("http_status", 400),
+                             ("response", report["checks"]["alive-2"]["result"][0]["response"])):
+            changed = deepcopy(report)
+            changed["checks"]["before-expiry"]["result"][0][field] = value
+            self.assertFalse(case.complete(changed))
+        for field in ("data", "metadata"):
+            changed = deepcopy(report)
+            changed["checks"]["before-expiry"]["result"][0]["response"]["vectors"][-1][field] = {}
+            self.assertFalse(case.complete(changed))
+
+    @patch.object(expiration, "SIZE", 16)
+    @patch.object(expiration, "PAGE", 4)
+    def test_early_and_late_cursor_expiry(self):
+        for case in (session_retention, expiration):
+            for ttl, label in ((600, "before-expiry"), (1200, "expired")):
+                with self.subTest(case=case.CASE, ttl=ttl), patch.object(SessionCatalog, "ttl", ttl):
+                    report = archive(case)
+                    self.assertEqual(report["status"], "failed")
+                    self.assertEqual(report["failure"]["phase"], label)
+                    self.assertEqual(report["cleanup"], "passed")
+
+    @patch.object(expiration, "SIZE", 16)
+    @patch.object(expiration, "PAGE", 4)
+    def test_repeated_page_requires_the_original_successor(self):
+        execute = SessionCatalog.execute
+
+        def wrong_cursor(host, op, body, url):
+            page = execute(host, op, body, url)
+            if (op == "ListVectors" and "nextToken" in body and host.offset >= threshold
+                    and isinstance(page, dict) and "nextToken" in page):
+                return dict(page, nextToken=body["nextToken"])
+            return page
+
+        for threshold, label in ((0, "alive-1"), (890, "before-expiry")):
+            with self.subTest(label=label), patch.object(SessionCatalog, "execute", wrong_cursor):
+                report = archive(session_retention)
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["failure"]["phase"], label)
+
     @patch.object(expiration, "SIZE", 16)
     @patch.object(expiration, "PAGE", 4)
     def test_active_maintenance_preserves_files_after_cursor_expiry(self):
         report = archive(session_retention)
         self.assertEqual(report["status"], "passed", report.get("failure"))
         self.assertTrue(session_retention.complete(report))
+        self.assert_session_expiry(session_retention, report)
         self.assertFalse(expiration.complete(report))
         changed = deepcopy(report)
         changed["processes"][0]["maintenance"] = "off"
+        self.assertFalse(session_retention.complete(changed))
+        changed = deepcopy(report)
+        del changed["processes"][0]["signal"], changed["processes"][0]["stop_requested_ns"]
         self.assertFalse(session_retention.complete(changed))
         for i in (0, 4, 8):
             changed = deepcopy(report)
@@ -210,6 +306,7 @@ class InterruptionTests(unittest.TestCase):
         report = archive(expiration)
         self.assertEqual(report["status"], "passed", (report.get("failure"), list(report["checks"])[-3:]))
         self.assertTrue(expiration.complete(report))
+        self.assert_session_expiry(expiration, report)
         change = deepcopy(report)
         rid = change["checks"]["active"]["result"][0]["request_id"]
         active = next(r for r in change["requests"] if r["request_id"] == rid)

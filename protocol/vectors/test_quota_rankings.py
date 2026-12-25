@@ -58,7 +58,8 @@ class QuotaCatalog(ConcurrentCatalog):
         self.report["processes"].append(dict(phase=phase, ready_ns=now, start_ns=now-1, request_start=0, pid=46))
 
     def stop(self):
-        self.report["processes"][0].update(returncode=0, stopped_ns=time.time_ns())
+        now = time.time_ns()
+        self.report["processes"][0].update(returncode=0, signal="SIGTERM", stop_requested_ns=now-1, stopped_ns=now)
 
     def __call__(self, model, params, **kwargs):
         if model.name == "PutVectors" and self.limits.get(OLD) == 1:

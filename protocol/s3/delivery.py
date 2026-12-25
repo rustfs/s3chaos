@@ -18,6 +18,7 @@ from protocol.s3.fixture import version
 
 CHECKS = {'notification-batch': 'versions', 'notification-delivery': 'events', 'log-delivery': 'access'}
 EVENTS = ['s3:ObjectCreated:*', 's3:ObjectRemoved:*']
+LOG_WINDOW_SECONDS = 30
 
 
 class Receiver(BaseHTTPRequestHandler):
@@ -328,7 +329,7 @@ def outage(flow, target, access):
     deleted = flow.previous
     if flow.nodes:
         # Keep the destination absent for a full delivery observation window before recreating it.
-        sleep(30)
+        sleep(LOG_WINDOW_SECONDS)
         proof = read_diagnostics(directory, offsets, flow.bucket, target, requests)
         flow.row['outage'] = dict(proof, source=flow.bucket, target=target, requests=requests,
                                   pid=flow.host.child.pid, observed_ns=monotonic_ns())
@@ -338,7 +339,7 @@ def outage(flow, target, access):
         return False
     require(proof['source'] == flow.bucket and proof['target'] == target and proof['requests'] == requests
             and proof['files'] > 0 and proof['events'] >= len(proof['failures'])
-            and deleted + 30_000_000_000 <= proof['observed_ns'] <= flow.last_sent,
+            and deleted + LOG_WINDOW_SECONDS * 10**9 <= proof['observed_ns'] <= flow.last_sent,
             'invalid log outage observation')
     for error in proof['failures']:
         require(re.fullmatch('[0-9a-f]{64}', error['line_sha256'])
@@ -374,8 +375,9 @@ def logs(flow):
         flow.call(0, 'delete_object', Key=key, expected=204)
         remember('REST.DELETE.OBJECT', 204)
 
-    def collect(target):
+    def collect(target, earliest):
         listing = flow.call(0, 'list_objects_v2', Bucket=target, Prefix='access/')
+        require(flow.last_sent >= earliest, 'final log inventory started too early')
         keys = [entry['Key'] for entry in listing.get('Contents', [])]
         require(listing['IsTruncated'] is False and listing['KeyCount'] == len(keys) == len(set(keys))
                 and all(key.startswith('access/') and key != 'access/' for key in keys), 'invalid log inventory')
@@ -414,20 +416,32 @@ def logs(flow):
             {'TargetBucket': temporary, 'TargetPrefix': 'access/'}, 'lost log target after recovery')
     access('restored')
     configure(None)
-    pending = set()
+    expected = {}
     for target, keys in ((first, ('first', 'reenabled')), (second, ('second', 'retargeted')), (temporary, ('restored',))):
-        expected = {k for k, v in flow.log_requests.items() if v[0] in keys}
-        require(len(expected) == 3 * len(keys), 'missing log request identities')
-        for _ in range(60):
-            records = collect(target)
-            optional = {k for k, v in flow.log_requests.items() if v[0] == 'unavailable' and target == temporary}
-            require(records <= expected | optional, 'logs delivered after disable or to a stale target')
-            if expected <= records:
-                break
+        expected[target] = {rid for rid, v in flow.log_requests.items() if v[0] in keys}
+        require(len(expected[target]) == 3 * len(keys), 'missing log request identities')
+    delayed = {rid for rid, v in flow.log_requests.items() if v[0] == 'unavailable'}
+
+    def scan(earliest=0):
+        missing = set()
+        for target, required in expected.items():
+            records = collect(target, earliest)
+            allowed = required | delayed if target == temporary else required
+            require(records <= allowed, 'logs delivered after disable or to a stale target')
+            missing.update(flow.log_requests[rid][0] for rid in required - records)
+        return missing
+
+    for _ in range(60):
+        pending = scan()
+        if not pending:
+            # An old destination may still receive a queued write after all expected logs arrive.
+            earliest = flow.previous + LOG_WINDOW_SECONDS * 10**9
             if flow.nodes:
-                sleep(.5)
-        else:
-            pending.update(flow.log_requests[rid][0] for rid in expected - records)
+                sleep(LOG_WINDOW_SECONDS)
+            pending = scan(earliest)
+            break
+        if flow.nodes:
+            sleep(.5)
     failures = []
     if not traced:
         failures.append('missing correlated RustFS log delivery error for unavailable target (NoSuchBucket)')

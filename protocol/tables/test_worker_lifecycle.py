@@ -141,7 +141,7 @@ def takeover_fixture():
     return data
 
 
-def automatic_fixture():
+def automatic_fixture(*, fast_attempts=()):
     data = fixture('auto-quarantine', ['http://127.0.0.1:9000'])
     bucket, ns = data['warehouse'], data['namespace']
     call, _, _, table = receipts(data)
@@ -161,6 +161,7 @@ def automatic_fixture():
                                  for i, action in enumerate(('create', 'get', 'get'))])
     actions = ['PLANNED', 'SCHEDULER_QUEUED']
     data['queued'] = dict(job_id='job', status='QUEUED', attempt=0, actions=actions,
+                          event=dict(actor='SCHEDULER', action='SCHEDULER_QUEUED', timestamp=stamp(1)),
                           quarantined_object_count=0, deleted_object_count=0)
     call(0, 'GET', table + '/metadata-location')
     call(0, 'GET', table)
@@ -177,17 +178,27 @@ def automatic_fixture():
     call(0, 'GET', job)
     for number in (1, 2):
         request = automatic.claim('job', number)
+        started = {'actor': 'WORKER', 'action': 'WORKER_STARTED', 'timestamp': stamp(3 * number), 'reason': None,
+                   'before-status': 'QUEUED' if number == 1 else 'FAILED', 'after-status': 'RUNNING',
+                   'before-quarantined-object-count': 0, 'after-quarantined-object-count': 0}
         active = dict(status='RUNNING', attempt=number, job_id='job', worker_id=request['worker-id'],
-                      started_at=stamp(3 * number), finished_at=None, failure_reason=None, actions=actions + ['WORKER_STARTED'])
+                      started_at=stamp(3 * number), finished_at=None, failure_reason=None,
+                      actions=actions + ['WORKER_STARTED'], event=started)
         actions = active['actions'] + ['WORKER_FAILED']
         failed = dict(active, status='FAILED', failure_reason=automatic.reason(data), finished_at=stamp(3 * number + 1),
-                      actions=actions, quarantined_object_count=number - 1, deleted_object_count=0,
-                      event={'after-quarantined-object-count': number - 1, 'actor': 'WORKER',
-                             'action': 'WORKER_FAILED', 'timestamp': stamp(3 * number + 1)},
+                      actions=actions, quarantined_object_count=number - 1, deleted_object_count=0, started_event=started.copy(),
+                      event={'before-quarantined-object-count': 0, 'after-quarantined-object-count': number - 1,
+                             'before-status': 'RUNNING', 'after-status': 'FAILED', 'reason': automatic.reason(data),
+                             'actor': 'WORKER', 'action': 'WORKER_FAILED', 'timestamp': stamp(3 * number + 1)},
                       **{'next-retry-after': stamp(6) if number == 1 else None})
-        data['attempts'].append(dict(polls=['RUNNING'], running=active, failed=failed))
-        call(0, 'GET', job)
-        call(0, 'POST', worker_path, request, 404)
+        if number in fast_attempts:
+            data['attempts'].append(dict(polls=['FAILED'], failed_poll_sha256=automatic.checksum(failed), failed=failed))
+            call(0, 'POST', worker_path, request, 404)
+            call(0, 'GET', job)
+        else:
+            data['attempts'].append(dict(polls=['RUNNING'], running=active, failed=failed))
+            call(0, 'GET', job)
+            call(0, 'POST', worker_path, request, 404)
         call(0, 'GET', job)
         call(0, 'POST', worker_path, request)
         call(0, 'GET', path + 'jobs/current')
@@ -398,7 +409,10 @@ class WorkerLifecycleTests(TestCase):
         self.assertTrue(automatic.complete(data, calls))
         first, last = data['attempts']
         for row, edit in [(first['failed'], {'next-retry-after': stamp(7)}), (last['failed'], dict(quarantined_object_count=0)),
-                          (last['running'], dict(attempt=1)), (data['completed'], dict(job_id='new')),
+                          (first['running'], dict(attempt=True)),
+                          (first['running']['event'], {'before-quarantined-object-count': False}),
+                          (last['running'], dict(attempt=1)), (last['running']['event'], dict(timestamp=stamp(5))),
+                          (last, dict(polls=['FAILED'])), (data['completed'], dict(job_id='new')),
                           (data[automatic.RESCHEDULE], dict(job_id='job')), (data[automatic.RESCHEDULE], dict(objects=['other'])),
                           (data['completed'], dict(attempt=3)), (data['completed'], dict(deleted=['other'])),
                           (data[automatic.RESCHEDULE], dict(worker_id='already-running')),
@@ -416,6 +430,69 @@ class WorkerLifecycleTests(TestCase):
             with self.subTest(edit=edit), patch.dict(row, edit):
                 self.assertFalse(automatic.complete(data, calls))
         self.assertFalse(automatic.complete(dict(data, requests=calls[:-1]), calls[:-1]))
+
+    def test_fast_failures_require_matching_polls_and_ordered_worker_audits(self):
+        mixed = automatic_fixture(fast_attempts=(1,))
+        self.assertTrue(automatic.complete(mixed, mixed['requests']))
+        data = automatic_fixture(fast_attempts=(1, 2))
+        calls = data['requests']
+        self.assertTrue(automatic.complete(data, calls))
+        first, last = data['attempts']
+        row = last['failed']
+        started = row['started_event']
+        for target, change in [(row, dict(attempt=1)), (row, dict(worker_id='attempt-1')), (row, dict(job_id='other')),
+                               (row, dict(actions=row['actions'][:-2] + ['WORKER_FAILED', 'WORKER_STARTED'])),
+                               (row, dict(started_event=first['failed']['started_event'])),
+                               (started, dict(actor='OPERATOR')), (started, dict(action='WORKER_FAILED')),
+                               (started, {'before-status': 'QUEUED'}), (started, {'after-status': 'FAILED'}),
+                               (started, {'before-quarantined-object-count': False}),
+                               (started, {'after-quarantined-object-count': 0.0}),
+                               (row['event'], {'before-status': 'QUEUED'}), (row['event'], dict(reason='other')),
+                               (row['event'], {'before-quarantined-object-count': False}),
+                               (row['event'], {'after-quarantined-object-count': True}),
+                               (row, dict(quarantined_object_count=True)), (row, dict(deleted_object_count=False)),
+                               (row['event'], {'after-quarantined-object-count': 0})]:
+            with self.subTest(change=change), patch.dict(target, change):
+                with patch.dict(last, failed_poll_sha256=automatic.checksum(row)):
+                    self.assertFalse(automatic.complete(data, calls))
+        for target, change in [(first, dict(polls=['PREVIOUS'])), (data['queued']['event'], dict(timestamp=stamp(4))),
+                               (last, dict(failed_poll_sha256=first['failed_poll_sha256'])),
+                               (data['isolation'], dict(active=False)), (data, dict(backoff='READY')),
+                               (data['completed'], dict(status='FAILED'))]:
+            with self.subTest(change=change), patch.dict(target, change):
+                self.assertFalse(automatic.complete(data, calls))
+        del row['started_event']
+        last['failed_poll_sha256'] = automatic.checksum(row)
+        self.assertFalse(automatic.complete(data, calls))
+
+    def test_poll_rechecks_a_stale_job_and_rejects_a_different_failed_claim(self):
+        data = automatic_fixture()
+        row = data['attempts'][0]['failed']
+        previous = {'job': dict(data['queued'], lease_id=''),
+                    'audit-events': [dict(action=a) for a in data['queued']['actions']]}
+        job = dict(row, table_bucket=data['warehouse'], namespace=data['namespace'], table='events',
+                   operation='DELETE', lease_id='lease', deleted_metadata_file_count=0,
+                   **{'quarantine-enabled': True, 'max-retry-attempts': 2})
+        failed = {'job': job, 'deletable-object-locations': [data['key']], 'deletable_metadata_locations': [],
+                  'audit-events': previous['audit-events'] + [row['started_event'], row['event']]}
+
+        def rest(node, path, *args, status=200):
+            if status == 404:
+                return {'error': {'type': 'NoSuchResourceException'}}
+            if node == 'observer' and path == 'jobs/job':
+                return next(polls)
+            return failed
+
+        with patch.object(automatic, 'rest', side_effect=rest), patch.object(heartbeat, 'MAX_POLLS', 2):
+            polls = iter([previous, failed])
+            self.assertEqual(automatic.fail_attempt('node', 'observer', data, '', previous, 1), failed)
+            self.assertEqual(data['attempts'][-1], dict(polls=['PREVIOUS', 'FAILED'], failed=row,
+                                                       failed_poll_sha256=automatic.checksum(row)))
+            for observed in (previous, dict(failed, job=dict(job, worker_id='other')),
+                             dict(failed, job=dict(job, lease_id='other'))):
+                polls = iter([previous, observed])
+                with self.assertRaises(SmokeFailure):
+                    automatic.fail_attempt('node', 'observer', data, '', previous, 1)
 
     def test_quarantine_object_checks_bracket_the_actual_retry_and_replay(self):
         data = automatic_fixture()

@@ -263,9 +263,13 @@ def owned_bucket(node, result, region, *, lock=False, reused=False):
         node.call('put_bucket_tagging', Tagging={'TagSet': [{'Key': OWNER, 'Value': result['run_id']}]})
         yield node
     finally:
+        pending = {status for row in result.get('checks', ()) for status in row.get('pending_buckets', {}).values()}
+        if 'failed' in pending:
+            result['cleanup'] = 'failed'
         try:
             cleanup(node, result['run_id'])
-            result['cleanup'] = 'passed'
+            if not pending:
+                result['cleanup'] = 'passed'
         except Exception as exc:
             result['cleanup'] = 'failed'
             result['cleanup_error'] = describe(exc)
