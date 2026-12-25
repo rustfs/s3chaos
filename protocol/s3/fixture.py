@@ -3,6 +3,7 @@
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
@@ -15,6 +16,19 @@ from uuid import uuid4
 from protocol.cross_node import OWNER, require
 from protocol.data_smoke import now
 from protocol.tables.smoke import SmokeFailure
+
+
+def json_safe(value):
+    """Normalize datetime objects inside logged S3 params/responses into RFC3339 strings."""
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
 
 
 REQUEST_FIELDS = ('Bucket', 'Key', 'VersionId', 'IfMatch', 'IfNoneMatch', 'Range', 'UploadId',
@@ -134,10 +148,11 @@ class Node:
         from botocore.exceptions import ClientError
         if operation != 'list_buckets':
             args.setdefault('Bucket', self.bucket)
+        expected_codes = expected if isinstance(expected, tuple) else (expected,)
         record = self.local.record = {
             'operation_id': uuid4().hex, 'operation': operation, 'endpoint': self.endpoint,
-            'params': {k: args[k] for k in REQUEST_FIELDS if k in args},
-            'expected_status': [expected, *allow], 'started_at': now(), 'outcome': 'unknown',
+            'params': {k: json_safe(args[k]) for k in REQUEST_FIELDS if k in args},
+            'expected_status': [*expected_codes, *allow], 'started_at': now(), 'outcome': 'unknown',
         }
         if capture is not None:
             record['input_sha256'] = capture.fingerprint(args)
@@ -156,8 +171,19 @@ class Node:
             code = reply.get('Error', {}).get('Code')
             record.update(http_status=http, code=code, request_id=meta.get('RequestId'),
                           retries=meta.get('RetryAttempts'),
-                          response={k: reply[k] for k in ('VersionId', 'ETag', 'DeleteMarker', 'UploadId',
-                                                          'ChecksumSHA256', 'ObjectSize', 'Checksum', 'ContentLength', 'LoggingEnabled') if k in reply})
+                          response={k: json_safe(reply[k]) for k in ('VersionId', 'ETag', 'DeleteMarker', 'UploadId',
+                                                                      'ChecksumSHA256', 'ObjectSize', 'Checksum',
+                                                                      'ContentLength', 'ContentRange', 'PartsCount',
+                                                                      'LastModified', 'LoggingEnabled') if k in reply})
+            if operation == 'delete_objects' and 'Error' not in reply:
+                record['response']['Deleted'] = [
+                    {k: json_safe(row[k]) for k in ('Key', 'VersionId') if k in row}
+                    for row in reply.get('Deleted', [])
+                ]
+                record['response']['Errors'] = [
+                    {k: json_safe(row[k]) for k in ('Key', 'VersionId', 'Code') if k in row}
+                    for row in reply.get('Errors', [])
+                ]
             if operation == 'get_bucket_versioning':
                 record['response']['configured'] = 'Status' in reply
             if operation == 'list_objects_v2' and args.get('MaxKeys') == 1:
@@ -170,11 +196,11 @@ class Node:
                 kinds = ('Versions', 'DeleteMarkers') if operation == 'list_object_versions' else ('Uploads',)
                 record['response'].update(IsTruncated=reply.get('IsTruncated'),
                                           entries=sum(len(reply.get(k, [])) for k in kinds))
-            if (http == expected and 'Error' not in reply) or (http == 304 and http in allow):
+            if (http in expected_codes and 'Error' not in reply) or (http == 304 and http in allow):
                 record['outcome'] = 'acknowledged'
             elif isinstance(http, int) and ((400 <= http < 500 and http != 408) or (http in allow and http in (500, 503, 507))):
                 record['outcome'] = 'rejected'
-            require((http == expected and 'Error' not in reply) or (http in allow and 'Error' in reply),
+            require((http in expected_codes and 'Error' not in reply) or (http in allow and 'Error' in reply),
                     f'{operation} unexpected HTTP {http} ({code})')
             require(record['retries'] == 0 and record['request_id'] and 'sent_ns' in record,
                     f'{operation} missing request evidence or retried')
@@ -284,7 +310,7 @@ def fixture(result, directory, endpoints, *, lock=False, bucket_factory=None):
     def log(record):
         event = 'event' in record
         with guard, (directory / ('events.jsonl' if event else 'requests.jsonl')).open('a') as output:
-            output.write(json.dumps({**record, 'run_id': result['run_id'], 'case': result['case']}) + '\n')
+            output.write(json.dumps(json_safe({**record, 'run_id': result['run_id'], 'case': result['case']})) + '\n')
             output.flush()
             os.fsync(output.fileno())
             if not event:

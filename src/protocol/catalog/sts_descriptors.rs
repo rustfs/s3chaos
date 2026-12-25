@@ -16,7 +16,24 @@ const fn console_case(id: &'static str) -> ProtocolCase {
     }
 }
 
+const fn oidc_config_preservation_case() -> ProtocolCase {
+    ProtocolCase {
+        id: ProtocolCaseId::new(OIDC_CONFIG_UPDATE_PRESERVATION),
+        group: "oidc-config",
+        capabilities: &[
+            ProtocolCapability::S3,
+            ProtocolCapability::AdminApi,
+            ProtocolCapability::Iam,
+            ProtocolCapability::Oidc,
+            ProtocolCapability::ExternalIdp,
+        ],
+        variants: DEFAULT_SUCCESS_VARIANTS,
+        ..oidc_web_identity_case()
+    }
+}
+
 pub(super) const OIDC_CASES: &[ProtocolCase] = &[
+    oidc_config_preservation_case(),
     console_case(OIDC_CONSOLE_DISTRIBUTED),
     console_case(OIDC_CONSOLE_ISOLATION),
     console_case(OIDC_CONSOLE_LOGIN),

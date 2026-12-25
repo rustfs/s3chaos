@@ -26,8 +26,8 @@ use crate::protocol::{
         authz::{expect_access_denied, expect_eventual_value, expect_ok},
     },
     catalog::{
-        OIDC_CONSOLE_DISTRIBUTED, OIDC_CONSOLE_ISOLATION, OIDC_CONSOLE_LOGIN,
-        OIDC_WEB_IDENTITY_BASIC,
+        OIDC_CONFIG_UPDATE_PRESERVATION, OIDC_CONSOLE_DISTRIBUTED, OIDC_CONSOLE_ISOLATION,
+        OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC,
     },
     clients::{console_login, web_identity::oidc_parent},
     credentials::{ActorCredential, ExternalIdentityCredential, WebIdentityToken},
@@ -38,9 +38,11 @@ use crate::protocol::{
     },
     ports::{
         ActorS3ClientFactory, ProtocolBucketPort, ProtocolExternalIdentityPort,
-        ProtocolListingPort, ProtocolObjectPort, ProtocolPolicyAdminPort,
-        ProtocolWebIdentityRequest, ProtocolWebIdentityStsPort,
+        ProtocolListingPort, ProtocolObjectPort, ProtocolOidcConfigAdminPort,
+        ProtocolOidcProviderConfigUpdate, ProtocolPolicyAdminPort, ProtocolWebIdentityRequest,
+        ProtocolWebIdentityStsPort,
     },
+    reporting::{ProtocolAssertion, ProtocolAssertionClass, ProtocolExchangeSummary},
 };
 
 pub(crate) struct OidcCaseServices<'a, A, S, F> {
@@ -58,12 +60,14 @@ pub(crate) async fn run_oidc_case<A, S, F>(
     services: OidcCaseServices<'_, A, S, F>,
 ) -> ProtocolCaseExecution
 where
-    A: ProtocolPolicyAdminPort,
+    A: ProtocolPolicyAdminPort + ProtocolOidcConfigAdminPort,
     S: ProtocolBucketPort + ProtocolObjectPort,
     F: ActorS3ClientFactory,
 {
     let mut context = oidc_context(case_id);
-    let result = if matches!(
+    let result = if case_id == OIDC_CONFIG_UPDATE_PRESERVATION {
+        run_config_update_preservation(case_id, registry, &services, &mut context).await
+    } else if matches!(
         case_id,
         OIDC_WEB_IDENTITY_BASIC
             | OIDC_CONSOLE_LOGIN
@@ -75,6 +79,263 @@ where
         Err(anyhow!("unsupported OIDC case {case_id}"))
     };
     context.finish(result)
+}
+
+fn record_oidc_admin_ok(
+    context: &mut CaseContext,
+    method: &str,
+    operation: &str,
+    provider_id: &str,
+) {
+    let resource = if method == "GET" {
+        "/rustfs/admin/v3/oidc/config".to_string()
+    } else {
+        format!("/rustfs/admin/v3/oidc/config/{provider_id}")
+    };
+    context.assertions.push(ProtocolAssertion {
+        actor_id: "admin".to_string(),
+        actor_source: ProtocolActorSource::Admin,
+        grant_source: ProtocolGrantSource::AdminCredential,
+        policy_effect: ProtocolPolicyEffect::Allow,
+        operation: operation.to_string(),
+        bucket: provider_id.to_string(),
+        object_key: None,
+        expected: ProtocolAssertionClass::Ok,
+        actual: ProtocolAssertionClass::Ok,
+        raw_error_code: None,
+        expected_http_status: None,
+        http_status: None,
+        request_id: None,
+        retry_count: 0,
+        elapsed_millis: 0,
+        phase: context.current_phase.clone(),
+        eventual_consistency: None,
+        exchange: ProtocolExchangeSummary {
+            method: method.to_string(),
+            resource,
+            allowed_response_headers: BTreeMap::new(),
+            status: None,
+            s3_error_code: None,
+            request_id: None,
+            duration_millis: 0,
+        },
+    });
+}
+
+/// Verifies that updating an OIDC provider config without specifying `allowed_groups`,
+/// `allowed_groups_claim`, `issuer`, or `hide_from_ui` preserves all four fields intact.
+async fn run_config_update_preservation<A, S, F>(
+    case_id: &str,
+    registry: &mut ResourceRegistry,
+    services: &OidcCaseServices<'_, A, S, F>,
+    context: &mut CaseContext,
+) -> Result<()>
+where
+    A: ProtocolOidcConfigAdminPort,
+{
+    let provider_id = services.namer.oidc_provider(case_id, 0)?;
+    let provider_handle = registry.plan(
+        ResourceKind::OidcProvider,
+        &provider_id,
+        case_id,
+        Vec::new(),
+    )?;
+    let base_issuer = services
+        .external_identity
+        .coordinates()
+        .issuer
+        .trim_end_matches('/')
+        .to_string();
+    let config_url = format!("{base_issuer}/.well-known/openid-configuration");
+    let expected_groups = vec!["platform-admins".to_string(), "storage-ops".to_string()];
+    let expected_groups_claim = Some("groups".to_string());
+    let expected_issuer = Some(format!("{base_issuer}/preservation-check"));
+    let expected_hide_from_ui = Some(true);
+
+    let initial = ProtocolOidcProviderConfigUpdate {
+        enabled: true,
+        display_name: "S3Chaos OIDC Preservation Initial".to_string(),
+        config_url: config_url.clone(),
+        client_id: "s3chaos-oidc-preservation-client".to_string(),
+        scopes: vec!["openid".to_string(), "profile".to_string()],
+        allowed_groups: Some(expected_groups.clone()),
+        allowed_groups_claim: expected_groups_claim.clone(),
+        issuer: expected_issuer.clone(),
+        hide_from_ui: expected_hide_from_ui,
+    };
+
+    context.current_phase = "assertion".to_string();
+    transition_external(
+        registry,
+        &provider_handle,
+        &format!("create disposable OIDC provider {provider_id}"),
+        services
+            .admin
+            .put_oidc_provider_config(&provider_id, &initial),
+    )
+    .await?;
+    record_oidc_admin_ok(context, "PUT", "put-oidc-config-create", &provider_id);
+
+    let check_result: Result<()> = async {
+        let before = services
+            .admin
+            .get_oidc_config()
+            .await
+            .map_err(|err| anyhow!("get OIDC config before update failed: {err}"))?;
+        let created = before
+            .iter()
+            .find(|entry| entry.provider_id == provider_id)
+            .ok_or_else(|| {
+                anyhow!("created OIDC provider {provider_id} missing from GET /oidc/config")
+            })?;
+        ensure!(
+            created.allowed_groups == expected_groups
+                && created.allowed_groups_claim == expected_groups_claim
+                && created.issuer == expected_issuer
+                && created.hide_from_ui == expected_hide_from_ui,
+            "initial OIDC provider {provider_id} did not store expected fields: {created:?}"
+        );
+        record_oidc_admin_ok(
+            context,
+            "GET",
+            "get-oidc-config-before-update",
+            &provider_id,
+        );
+
+        let partial_update = ProtocolOidcProviderConfigUpdate {
+            enabled: true,
+            display_name: "S3Chaos OIDC Preservation Updated".to_string(),
+            config_url,
+            client_id: "s3chaos-oidc-preservation-client".to_string(),
+            scopes: vec!["openid".to_string(), "profile".to_string()],
+            allowed_groups: None,
+            allowed_groups_claim: None,
+            issuer: None,
+            hide_from_ui: None,
+        };
+        services
+            .admin
+            .put_oidc_provider_config(&provider_id, &partial_update)
+            .await
+            .map_err(|err| {
+                anyhow!("partial update of OIDC provider {provider_id} failed: {err}")
+            })?;
+        record_oidc_admin_ok(
+            context,
+            "PUT",
+            "put-oidc-config-partial-update",
+            &provider_id,
+        );
+
+        let after = services
+            .admin
+            .get_oidc_config()
+            .await
+            .map_err(|err| anyhow!("get OIDC config after update failed: {err}"))?;
+        let updated = after
+            .iter()
+            .find(|entry| entry.provider_id == provider_id)
+            .ok_or_else(|| {
+                anyhow!("updated OIDC provider {provider_id} missing from GET /oidc/config")
+            })?;
+        ensure!(
+            updated.display_name == "S3Chaos OIDC Preservation Updated",
+            "OIDC partial update did not persist display_name: {:?}",
+            updated.display_name
+        );
+        ensure!(
+            updated.allowed_groups == expected_groups,
+            "OIDC partial update dropped or altered allowed_groups: expected {:?}, got {:?}",
+            expected_groups,
+            updated.allowed_groups
+        );
+        ensure!(
+            updated.allowed_groups_claim == expected_groups_claim,
+            "OIDC partial update dropped or altered allowed_groups_claim: expected {:?}, got {:?}",
+            expected_groups_claim,
+            updated.allowed_groups_claim
+        );
+        ensure!(
+            updated.issuer == expected_issuer,
+            "OIDC partial update dropped or altered issuer: expected {:?}, got {:?}",
+            expected_issuer,
+            updated.issuer
+        );
+        ensure!(
+            updated.hide_from_ui == expected_hide_from_ui,
+            "OIDC partial update dropped or altered hide_from_ui: expected {:?}, got {:?}",
+            expected_hide_from_ui,
+            updated.hide_from_ui
+        );
+        record_oidc_admin_ok(context, "GET", "get-oidc-config-after-update", &provider_id);
+        Ok(())
+    }
+    .await;
+
+    registry.transition(&provider_handle.id, ResourceState::CleanupAttempted, None)?;
+    let cleanup_result = match services
+        .admin
+        .delete_oidc_provider_config(&provider_id)
+        .await
+    {
+        Ok(()) => {
+            record_oidc_admin_ok(
+                context,
+                "DELETE",
+                "delete-oidc-config-cleanup",
+                &provider_id,
+            );
+            match services.admin.get_oidc_config().await {
+                Ok(remaining)
+                    if !remaining
+                        .iter()
+                        .any(|entry| entry.provider_id == provider_id) =>
+                {
+                    registry.transition(&provider_handle.id, ResourceState::Cleaned, None)?;
+                    record_oidc_admin_ok(
+                        context,
+                        "GET",
+                        "get-oidc-config-after-cleanup",
+                        &provider_id,
+                    );
+                    Ok(())
+                }
+                Ok(_) => {
+                    let message = format!(
+                        "disposable OIDC provider {provider_id} remained visible after DELETE /oidc/config"
+                    );
+                    registry.transition(
+                        &provider_handle.id,
+                        ResourceState::Failed,
+                        Some(message.clone()),
+                    )?;
+                    Err(anyhow!(message))
+                }
+                Err(err) => {
+                    let message = format!(
+                        "verify absence of disposable OIDC provider {provider_id} failed: {err}"
+                    );
+                    registry.transition(
+                        &provider_handle.id,
+                        ResourceState::Failed,
+                        Some(message.clone()),
+                    )?;
+                    Err(anyhow!(message))
+                }
+            }
+        }
+        Err(err) => {
+            let message = format!("cleanup disposable OIDC provider {provider_id} failed: {err}");
+            registry.transition(
+                &provider_handle.id,
+                ResourceState::Failed,
+                Some(message.clone()),
+            )?;
+            Err(anyhow!(message))
+        }
+    };
+    check_result?;
+    cleanup_result
 }
 
 fn oidc_context(case_id: &str) -> CaseContext {
@@ -664,18 +925,21 @@ fn readonly_policy(bucket: &str) -> Result<String> {
 mod tests {
     use super::{OidcCaseServices, run_oidc_case};
     use crate::protocol::{
-        catalog::{OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC},
+        catalog::{OIDC_CONFIG_UPDATE_PRESERVATION, OIDC_CONSOLE_LOGIN, OIDC_WEB_IDENTITY_BASIC},
         credentials::{ActorCredential, ExternalIdentityCredential, WebIdentityToken},
         fixture::{
+            cleanup::cleanup_registered_resources,
             naming::ProtocolResourceNamer,
-            registry::{ResourceKind, ResourceRegistry},
+            registry::{ResourceKind, ResourceRegistry, ResourceState},
         },
         ports::{
-            ActorS3ClientFactory, ProtocolAdminError, ProtocolBucketPort,
-            ProtocolExternalIdentityCoordinates, ProtocolExternalIdentityError,
-            ProtocolExternalIdentityPort, ProtocolExternalIdentityProviderInfo,
-            ProtocolListObjectsResult, ProtocolListingPort, ProtocolObjectPort,
-            ProtocolPolicyAdminPort, ProtocolS3Error, ProtocolStsError, ProtocolWebIdentityRequest,
+            ActorS3ClientFactory, ExclusiveBucketOwnership, ProtocolAdminCleanupPort,
+            ProtocolAdminError, ProtocolBucketPort, ProtocolExternalIdentityCoordinates,
+            ProtocolExternalIdentityError, ProtocolExternalIdentityPort,
+            ProtocolExternalIdentityProviderInfo, ProtocolListObjectsResult, ProtocolListingPort,
+            ProtocolObjectPort, ProtocolOidcConfigAdminPort, ProtocolOidcProviderConfig,
+            ProtocolOidcProviderConfigUpdate, ProtocolPolicyAdminPort, ProtocolS3CleanupPort,
+            ProtocolS3Error, ProtocolStsError, ProtocolWebIdentityRequest,
             ProtocolWebIdentityStsPort,
         },
         reporting::ProtocolCaseStatus,
@@ -694,6 +958,11 @@ mod tests {
         allow_peer_read: bool,
         policies: BTreeSet<String>,
         subjects: BTreeSet<String>,
+        oidc_providers: BTreeMap<String, ProtocolOidcProviderConfig>,
+        drop_oidc_preserved_field: Option<&'static str>,
+        fail_oidc_delete_once: bool,
+        keep_oidc_provider_after_delete_once: bool,
+        fail_oidc_create_after_persist: bool,
     }
 
     #[derive(Clone, Default)]
@@ -778,6 +1047,261 @@ mod tests {
             _is_group: bool,
         ) -> Result<bool, ProtocolAdminError> {
             Ok(false)
+        }
+    }
+
+    #[async_trait]
+    impl ProtocolOidcConfigAdminPort for FakeAdmin {
+        async fn get_oidc_config(
+            &self,
+        ) -> std::result::Result<Vec<ProtocolOidcProviderConfig>, ProtocolAdminError> {
+            Ok(self
+                .state
+                .lock()
+                .expect("state")
+                .oidc_providers
+                .values()
+                .cloned()
+                .collect())
+        }
+
+        async fn put_oidc_provider_config(
+            &self,
+            provider_id: &str,
+            update: &ProtocolOidcProviderConfigUpdate,
+        ) -> std::result::Result<(), ProtocolAdminError> {
+            let mut state = self.state.lock().expect("state");
+            let existing = state.oidc_providers.get(provider_id).cloned();
+            let drop_field = state.drop_oidc_preserved_field;
+            let allowed_groups = match (&update.allowed_groups, existing.as_ref()) {
+                (Some(groups), _) => groups.clone(),
+                (None, Some(prev)) if drop_field != Some("allowed_groups") => {
+                    prev.allowed_groups.clone()
+                }
+                _ => Vec::new(),
+            };
+            let allowed_groups_claim = match (&update.allowed_groups_claim, existing.as_ref()) {
+                (Some(claim), _) => Some(claim.clone()),
+                (None, Some(prev)) if drop_field != Some("allowed_groups_claim") => {
+                    prev.allowed_groups_claim.clone()
+                }
+                _ => None,
+            };
+            let issuer = match (&update.issuer, existing.as_ref()) {
+                (Some(issuer), _) => Some(issuer.clone()),
+                (None, Some(prev)) if drop_field != Some("issuer") => prev.issuer.clone(),
+                _ => None,
+            };
+            let hide_from_ui = match (update.hide_from_ui, existing.as_ref()) {
+                (Some(hide), _) => Some(hide),
+                (None, Some(prev)) if drop_field != Some("hide_from_ui") => prev.hide_from_ui,
+                _ => None,
+            };
+            state.oidc_providers.insert(
+                provider_id.to_string(),
+                ProtocolOidcProviderConfig {
+                    provider_id: provider_id.to_string(),
+                    enabled: update.enabled,
+                    display_name: update.display_name.clone(),
+                    config_url: update.config_url.clone(),
+                    client_id: update.client_id.clone(),
+                    allowed_groups,
+                    allowed_groups_claim,
+                    issuer,
+                    hide_from_ui,
+                },
+            );
+            if state.fail_oidc_create_after_persist {
+                state.fail_oidc_create_after_persist = false;
+                return Err(ProtocolAdminError::transport("Timeout"));
+            }
+            Ok(())
+        }
+
+        async fn delete_oidc_provider_config(
+            &self,
+            provider_id: &str,
+        ) -> std::result::Result<(), ProtocolAdminError> {
+            let mut state = self.state.lock().expect("state");
+            if state.fail_oidc_delete_once {
+                state.fail_oidc_delete_once = false;
+                return Err(ProtocolAdminError::service("InternalError", 500, None));
+            }
+            if state.keep_oidc_provider_after_delete_once {
+                state.keep_oidc_provider_after_delete_once = false;
+                return Ok(());
+            }
+            state.oidc_providers.remove(provider_id);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl ProtocolAdminCleanupPort for FakeAdmin {
+        async fn users_with_prefix(
+            &self,
+            _prefix: &str,
+        ) -> std::result::Result<Vec<String>, ProtocolAdminError> {
+            Ok(Vec::new())
+        }
+        async fn remove_user(
+            &self,
+            _access_key: &str,
+        ) -> std::result::Result<(), ProtocolAdminError> {
+            Ok(())
+        }
+        async fn groups_with_prefix(
+            &self,
+            _prefix: &str,
+        ) -> std::result::Result<Vec<String>, ProtocolAdminError> {
+            Ok(Vec::new())
+        }
+        async fn group_contains_member(
+            &self,
+            _group: &str,
+            _member: &str,
+        ) -> std::result::Result<bool, ProtocolAdminError> {
+            Ok(false)
+        }
+        async fn update_group_members(
+            &self,
+            _group: &str,
+            _members: &[String],
+            _remove: bool,
+        ) -> std::result::Result<(), ProtocolAdminError> {
+            Ok(())
+        }
+        async fn remove_group(&self, _group: &str) -> std::result::Result<(), ProtocolAdminError> {
+            Ok(())
+        }
+        async fn policies_with_prefix(
+            &self,
+            prefix: &str,
+        ) -> std::result::Result<Vec<String>, ProtocolAdminError> {
+            ProtocolPolicyAdminPort::policies_with_prefix(self, prefix).await
+        }
+        async fn remove_policy(&self, name: &str) -> std::result::Result<(), ProtocolAdminError> {
+            ProtocolPolicyAdminPort::remove_policy(self, name).await
+        }
+        async fn detach_policy(
+            &self,
+            policy: &str,
+            principal: &str,
+            is_group: bool,
+        ) -> std::result::Result<(), ProtocolAdminError> {
+            ProtocolPolicyAdminPort::detach_policy(self, policy, principal, is_group).await
+        }
+        async fn policy_attached(
+            &self,
+            policy: &str,
+            principal: &str,
+            is_group: bool,
+        ) -> std::result::Result<bool, ProtocolAdminError> {
+            ProtocolPolicyAdminPort::policy_attached(self, policy, principal, is_group).await
+        }
+        async fn revoke_sts_sessions_for_provider(
+            &self,
+            _parent_access_key: &str,
+            _provider: &str,
+        ) -> std::result::Result<(), ProtocolAdminError> {
+            Ok(())
+        }
+        async fn sts_sessions_with_parent_for_provider(
+            &self,
+            _parent_access_key: &str,
+            _provider: &str,
+        ) -> std::result::Result<Vec<String>, ProtocolAdminError> {
+            Ok(Vec::new())
+        }
+        async fn oidc_provider_exists(
+            &self,
+            provider_id: &str,
+        ) -> std::result::Result<bool, ProtocolAdminError> {
+            Ok(self
+                .state
+                .lock()
+                .expect("state")
+                .oidc_providers
+                .contains_key(provider_id))
+        }
+        async fn delete_oidc_provider_config(
+            &self,
+            provider_id: &str,
+        ) -> std::result::Result<(), ProtocolAdminError> {
+            ProtocolOidcConfigAdminPort::delete_oidc_provider_config(self, provider_id).await
+        }
+    }
+
+    #[async_trait]
+    impl ProtocolS3CleanupPort for FakeS3 {
+        async fn cleanup_head_bucket(&self, _bucket: &str) -> Result<(), ProtocolS3Error> {
+            unreachable!()
+        }
+        async fn cleanup_bucket_names(
+            &self,
+            _prefix: &str,
+        ) -> Result<Vec<String>, ProtocolS3Error> {
+            unreachable!()
+        }
+        async fn cleanup_exclusive_bucket(
+            &self,
+            _ownership: ExclusiveBucketOwnership<'_>,
+            _include_versions: bool,
+        ) -> Result<(), ProtocolS3Error> {
+            unreachable!()
+        }
+        async fn cleanup_object_prefix(
+            &self,
+            _bucket: &str,
+            _prefix: &str,
+            _include_versions: bool,
+        ) -> Result<(), ProtocolS3Error> {
+            unreachable!()
+        }
+        async fn cleanup_object_prefix_exists(
+            &self,
+            _bucket: &str,
+            _prefix: &str,
+            _include_versions: bool,
+        ) -> Result<bool, ProtocolS3Error> {
+            unreachable!()
+        }
+        async fn cleanup_abort_multipart_upload(
+            &self,
+            _bucket: &str,
+            _key: &str,
+            _upload_id: &str,
+        ) -> Result<(), ProtocolS3Error> {
+            unreachable!()
+        }
+        async fn cleanup_multipart_upload_exists(
+            &self,
+            _bucket: &str,
+            _key: &str,
+            _upload_id: &str,
+        ) -> Result<bool, ProtocolS3Error> {
+            unreachable!()
+        }
+        async fn cleanup_delete_bucket_policy(&self, _bucket: &str) -> Result<(), ProtocolS3Error> {
+            unreachable!()
+        }
+        async fn cleanup_bucket_policy_exists(
+            &self,
+            _bucket: &str,
+        ) -> Result<bool, ProtocolS3Error> {
+            unreachable!()
+        }
+        async fn cleanup_delete_public_access_block(
+            &self,
+            _bucket: &str,
+        ) -> Result<(), ProtocolS3Error> {
+            unreachable!()
+        }
+        async fn cleanup_public_access_block_exists(
+            &self,
+            _bucket: &str,
+        ) -> Result<bool, ProtocolS3Error> {
+            unreachable!()
         }
     }
 
@@ -1513,5 +2037,297 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn oidc_config_update_preservation_passes_and_detects_each_dropped_field() {
+        for drop_field in [
+            None,
+            Some("allowed_groups"),
+            Some("allowed_groups_claim"),
+            Some("issuer"),
+            Some("hide_from_ui"),
+        ] {
+            let state = Arc::new(Mutex::new(State {
+                drop_oidc_preserved_field: drop_field,
+                ..State::default()
+            }));
+            let admin = FakeAdmin {
+                state: state.clone(),
+            };
+            let admin_s3 = FakeS3 {
+                state: state.clone(),
+                actor: None,
+            };
+            let external_identity = FakeExternalIdentity {
+                issuer: "https://idp.example/realms/ci".to_string(),
+                state: state.clone(),
+            };
+            let actor_clients = FakeActorClients {
+                state: state.clone(),
+            };
+            let namer = ProtocolResourceNamer::new("s3c", "s3chaos", "run").expect("namer");
+            let fingerprint = TargetFingerprint::new(
+                "http://127.0.0.1:9000",
+                "us-east-1",
+                "deployment",
+                None,
+                None,
+            )
+            .expect("fingerprint");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut registry =
+                ResourceRegistry::create(dir.path(), "run", fingerprint).expect("registry");
+            registry
+                .bind_case(OIDC_CONFIG_UPDATE_PRESERVATION, "default")
+                .expect("bind OIDC preservation contract");
+
+            let execution = run_oidc_case(
+                OIDC_CONFIG_UPDATE_PRESERVATION,
+                &mut registry,
+                OidcCaseServices {
+                    namer: &namer,
+                    admin: &admin,
+                    admin_s3: &admin_s3,
+                    external_identity: &external_identity,
+                    web_identity_sts: &FakeWebIdentitySts,
+                    actor_clients: &actor_clients,
+                },
+            )
+            .await;
+
+            assert_eq!(
+                registry.resources.len(),
+                1,
+                "disposable OIDC provider must be registered in ResourceRegistry"
+            );
+            assert_eq!(registry.resources[0].kind, ResourceKind::OidcProvider);
+            assert_eq!(registry.resources[0].state, ResourceState::Cleaned);
+            assert!(
+                registry.pending_cleanup().next().is_none(),
+                "successful inline cleanup must mark registered OIDC provider cleaned"
+            );
+
+            assert!(
+                state.lock().expect("state").oidc_providers.is_empty(),
+                "disposable OIDC provider must always be deleted even after failure ({drop_field:?})"
+            );
+            match drop_field {
+                None => {
+                    assert_eq!(
+                        execution.report.status,
+                        ProtocolCaseStatus::Passed,
+                        "{:?}",
+                        execution.report.failure
+                    );
+                    assert_eq!(execution.report.assertions.len(), 6);
+                    for assertion in &execution.report.assertions {
+                        assert_eq!(
+                            assertion.expected_http_status, None,
+                            "admin port does not observe wire status; must not invent expected_http_status for {}",
+                            assertion.operation
+                        );
+                        assert_eq!(
+                            assertion.http_status, None,
+                            "admin port does not observe wire status; must not invent http_status for {}",
+                            assertion.operation
+                        );
+                        assert_eq!(
+                            assertion.exchange.status, None,
+                            "admin port does not observe wire status; must not invent exchange.status for {}",
+                            assertion.operation
+                        );
+                        if assertion.exchange.method == "GET" {
+                            assert_eq!(assertion.exchange.resource, "/rustfs/admin/v3/oidc/config");
+                        } else {
+                            assert_eq!(
+                                assertion.exchange.resource,
+                                format!("/rustfs/admin/v3/oidc/config/{}", assertion.bucket)
+                            );
+                        }
+                    }
+                }
+                Some(field) => {
+                    assert_eq!(
+                        execution.report.status,
+                        ProtocolCaseStatus::Failed,
+                        "dropping {field} must fail OIDC preservation case"
+                    );
+                    assert!(
+                        execution
+                            .report
+                            .failure
+                            .as_deref()
+                            .is_some_and(|message| message.contains(field)),
+                        "failure for dropped {field} should name field: {:?}",
+                        execution.report.failure
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_config_update_preservation_recovers_via_durable_registry_cleanup() {
+        for (fail_delete_once, fail_create_after_persist) in [(true, false), (false, true)] {
+            let state = Arc::new(Mutex::new(State {
+                fail_oidc_delete_once: fail_delete_once,
+                fail_oidc_create_after_persist: fail_create_after_persist,
+                ..State::default()
+            }));
+            let admin = FakeAdmin {
+                state: state.clone(),
+            };
+            let admin_s3 = FakeS3 {
+                state: state.clone(),
+                actor: None,
+            };
+            let external_identity = FakeExternalIdentity {
+                issuer: "https://idp.example/realms/ci".to_string(),
+                state: state.clone(),
+            };
+            let actor_clients = FakeActorClients {
+                state: state.clone(),
+            };
+            let namer = ProtocolResourceNamer::new("s3c", "s3chaos", "run").expect("namer");
+            let fingerprint = TargetFingerprint::new(
+                "http://127.0.0.1:9000",
+                "us-east-1",
+                "deployment",
+                None,
+                None,
+            )
+            .expect("fingerprint");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut registry =
+                ResourceRegistry::create(dir.path(), "run", fingerprint).expect("registry");
+            registry
+                .bind_case(OIDC_CONFIG_UPDATE_PRESERVATION, "default")
+                .expect("bind OIDC preservation contract");
+
+            let execution = run_oidc_case(
+                OIDC_CONFIG_UPDATE_PRESERVATION,
+                &mut registry,
+                OidcCaseServices {
+                    namer: &namer,
+                    admin: &admin,
+                    admin_s3: &admin_s3,
+                    external_identity: &external_identity,
+                    web_identity_sts: &FakeWebIdentitySts,
+                    actor_clients: &actor_clients,
+                },
+            )
+            .await;
+
+            assert_eq!(execution.report.status, ProtocolCaseStatus::Failed);
+            assert!(
+                !state.lock().expect("state").oidc_providers.is_empty(),
+                "simulated inline failure should leave the disposable provider on the target"
+            );
+
+            let mut reloaded = ResourceRegistry::load(dir.path()).expect("reload registry");
+            assert_eq!(reloaded.resources.len(), 1);
+            assert_eq!(reloaded.resources[0].kind, ResourceKind::OidcProvider);
+            assert_eq!(reloaded.resources[0].state, ResourceState::Failed);
+            assert_eq!(reloaded.pending_cleanup().count(), 1);
+
+            let cleanup_report =
+                cleanup_registered_resources(&mut reloaded, &admin, &admin_s3).await;
+            assert!(cleanup_report.succeeded, "{cleanup_report:?}");
+            assert!(
+                state.lock().expect("state").oidc_providers.is_empty(),
+                "durable registry cleanup must delete leftover disposable OIDC provider"
+            );
+            assert!(reloaded.pending_cleanup().next().is_none());
+            assert_eq!(reloaded.resources[0].state, ResourceState::Cleaned);
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_config_update_preservation_rejects_unverified_delete_and_leaves_cleanup_pending()
+    {
+        let state = Arc::new(Mutex::new(State {
+            keep_oidc_provider_after_delete_once: true,
+            ..State::default()
+        }));
+        let admin = FakeAdmin {
+            state: state.clone(),
+        };
+        let admin_s3 = FakeS3 {
+            state: state.clone(),
+            actor: None,
+        };
+        let external_identity = FakeExternalIdentity {
+            issuer: "https://idp.example/realms/ci".to_string(),
+            state: state.clone(),
+        };
+        let actor_clients = FakeActorClients {
+            state: state.clone(),
+        };
+        let namer = ProtocolResourceNamer::new("s3c", "qa.team", "run").expect("namer");
+        let fingerprint = TargetFingerprint::new(
+            "http://127.0.0.1:9000",
+            "us-east-1",
+            "deployment",
+            None,
+            None,
+        )
+        .expect("fingerprint");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            ResourceRegistry::create(dir.path(), "run", fingerprint).expect("registry");
+        registry
+            .bind_case(OIDC_CONFIG_UPDATE_PRESERVATION, "default")
+            .expect("bind OIDC preservation contract");
+
+        let execution = run_oidc_case(
+            OIDC_CONFIG_UPDATE_PRESERVATION,
+            &mut registry,
+            OidcCaseServices {
+                namer: &namer,
+                admin: &admin,
+                admin_s3: &admin_s3,
+                external_identity: &external_identity,
+                web_identity_sts: &FakeWebIdentitySts,
+                actor_clients: &actor_clients,
+            },
+        )
+        .await;
+
+        assert_eq!(execution.report.status, ProtocolCaseStatus::Failed);
+        assert!(
+            execution
+                .report
+                .failure
+                .as_deref()
+                .is_some_and(|message| message.contains("remained visible after DELETE")),
+            "expected post-delete visibility failure, got: {:?}",
+            execution.report.failure
+        );
+        let provider_id = &registry.resources[0].name;
+        assert!(
+            provider_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
+            "OIDC provider ID from dotted identity prefix must only use [A-Za-z0-9_-]: {provider_id}"
+        );
+        assert!(
+            state
+                .lock()
+                .expect("state")
+                .oidc_providers
+                .contains_key(provider_id),
+            "provider should still exist after fake no-op delete"
+        );
+
+        let mut reloaded = ResourceRegistry::load(dir.path()).expect("reload registry");
+        assert_eq!(reloaded.resources[0].state, ResourceState::Failed);
+        assert_eq!(reloaded.pending_cleanup().count(), 1);
+
+        let cleanup_report = cleanup_registered_resources(&mut reloaded, &admin, &admin_s3).await;
+        assert!(cleanup_report.succeeded, "{cleanup_report:?}");
+        assert!(state.lock().expect("state").oidc_providers.is_empty());
+        assert!(reloaded.pending_cleanup().next().is_none());
+        assert_eq!(reloaded.resources[0].state, ResourceState::Cleaned);
     }
 }

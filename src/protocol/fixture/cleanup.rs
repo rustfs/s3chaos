@@ -524,6 +524,14 @@ async fn verify_resource_absent(
         ResourceKind::IamGroup => {
             verify_admin_absence(resource, admin.groups_with_prefix(&resource.name).await)
         }
+        ResourceKind::OidcProvider => match admin.oidc_provider_exists(&resource.name).await {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(CleanupError::NotConverged(format!(
+                "OIDC provider {} is still visible after deletion",
+                resource.name
+            ))),
+            Err(error) => Err(CleanupError::Admin(error)),
+        },
         ResourceKind::IamPolicyAttachment => {
             let policy = resource.policy.as_deref().ok_or_else(|| {
                 CleanupError::Contract("IAM policy attachment omitted policy".to_string())
@@ -697,6 +705,10 @@ async fn cleanup_resource(
             .remove_user(&resource.name)
             .await
             .map_err(CleanupError::Admin),
+        ResourceKind::OidcProvider => admin
+            .delete_oidc_provider_config(&resource.name)
+            .await
+            .map_err(CleanupError::Admin),
         ResourceKind::StsSession => {
             let parent = resource.principal.as_deref().ok_or_else(|| {
                 CleanupError::Contract("STS session omitted parent access key".to_string())
@@ -781,6 +793,9 @@ impl CleanupError {
             ),
             (ResourceKind::StsSession, Self::Admin(error)) => {
                 matches!(error.code.as_str(), "NoSuchUser" | "NoSuchEntity")
+            }
+            (ResourceKind::OidcProvider, Self::Admin(error)) => {
+                error.is_not_found() || error.status == Some(404)
             }
             _ => false,
         }
@@ -1012,6 +1027,20 @@ mod tests {
         ) -> std::result::Result<Vec<String>, ProtocolAdminError> {
             Ok(Vec::new())
         }
+
+        async fn oidc_provider_exists(
+            &self,
+            _provider_id: &str,
+        ) -> std::result::Result<bool, ProtocolAdminError> {
+            Ok(false)
+        }
+
+        async fn delete_oidc_provider_config(
+            &self,
+            _provider_id: &str,
+        ) -> std::result::Result<(), ProtocolAdminError> {
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -1120,6 +1149,20 @@ mod tests {
         }
 
         async fn remove_policy(&self, _name: &str) -> std::result::Result<(), ProtocolAdminError> {
+            Ok(())
+        }
+
+        async fn oidc_provider_exists(
+            &self,
+            _provider_id: &str,
+        ) -> std::result::Result<bool, ProtocolAdminError> {
+            Ok(false)
+        }
+
+        async fn delete_oidc_provider_config(
+            &self,
+            _provider_id: &str,
+        ) -> std::result::Result<(), ProtocolAdminError> {
             Ok(())
         }
     }
@@ -2120,6 +2163,316 @@ mod tests {
 
         assert!(!report.succeeded);
         assert!(subjects.lock().expect("subjects").contains("oidc-user"));
+    }
+
+    #[tokio::test]
+    async fn oidc_provider_cleanup_deletes_provider_and_settles_canceled_creation() {
+        #[derive(Clone, Default)]
+        struct OidcCleanupAdmin {
+            providers: Arc<Mutex<BTreeSet<String>>>,
+            delete_calls: Arc<AtomicUsize>,
+            visibility_remaining: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ProtocolAdminCleanupPort for OidcCleanupAdmin {
+            async fn users_with_prefix(
+                &self,
+                _prefix: &str,
+            ) -> std::result::Result<Vec<String>, ProtocolAdminError> {
+                Ok(Vec::new())
+            }
+            async fn remove_user(
+                &self,
+                _access_key: &str,
+            ) -> std::result::Result<(), ProtocolAdminError> {
+                Ok(())
+            }
+            async fn groups_with_prefix(
+                &self,
+                _prefix: &str,
+            ) -> std::result::Result<Vec<String>, ProtocolAdminError> {
+                Ok(Vec::new())
+            }
+            async fn group_contains_member(
+                &self,
+                _group: &str,
+                _member: &str,
+            ) -> std::result::Result<bool, ProtocolAdminError> {
+                Ok(false)
+            }
+            async fn update_group_members(
+                &self,
+                _group: &str,
+                _members: &[String],
+                _remove: bool,
+            ) -> std::result::Result<(), ProtocolAdminError> {
+                Ok(())
+            }
+            async fn remove_group(
+                &self,
+                _group: &str,
+            ) -> std::result::Result<(), ProtocolAdminError> {
+                Ok(())
+            }
+            async fn policies_with_prefix(
+                &self,
+                _prefix: &str,
+            ) -> std::result::Result<Vec<String>, ProtocolAdminError> {
+                Ok(Vec::new())
+            }
+            async fn remove_policy(
+                &self,
+                _name: &str,
+            ) -> std::result::Result<(), ProtocolAdminError> {
+                Ok(())
+            }
+            async fn detach_policy(
+                &self,
+                _policy: &str,
+                _principal: &str,
+                _is_group: bool,
+            ) -> std::result::Result<(), ProtocolAdminError> {
+                Ok(())
+            }
+            async fn policy_attached(
+                &self,
+                _policy: &str,
+                _principal: &str,
+                _is_group: bool,
+            ) -> std::result::Result<bool, ProtocolAdminError> {
+                Ok(false)
+            }
+            async fn revoke_sts_sessions_for_provider(
+                &self,
+                _parent_access_key: &str,
+                _provider: &str,
+            ) -> std::result::Result<(), ProtocolAdminError> {
+                Ok(())
+            }
+            async fn sts_sessions_with_parent_for_provider(
+                &self,
+                _parent_access_key: &str,
+                _provider: &str,
+            ) -> std::result::Result<Vec<String>, ProtocolAdminError> {
+                Ok(Vec::new())
+            }
+            async fn oidc_provider_exists(
+                &self,
+                provider_id: &str,
+            ) -> std::result::Result<bool, ProtocolAdminError> {
+                if self
+                    .providers
+                    .lock()
+                    .expect("providers")
+                    .contains(provider_id)
+                {
+                    return Ok(true);
+                }
+                Ok(self
+                    .visibility_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                        remaining.checked_sub(1)
+                    })
+                    .is_ok())
+            }
+            async fn delete_oidc_provider_config(
+                &self,
+                provider_id: &str,
+            ) -> std::result::Result<(), ProtocolAdminError> {
+                self.delete_calls.fetch_add(1, Ordering::SeqCst);
+                let removed = self
+                    .providers
+                    .lock()
+                    .expect("providers")
+                    .remove(provider_id);
+                if !removed {
+                    return Err(ProtocolAdminError::service("NotFound", 404, None));
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            ResourceRegistry::create(dir.path(), "run", fingerprint()).expect("registry");
+        let created = registry
+            .plan(
+                ResourceKind::OidcProvider,
+                "oidc-created-provider",
+                "case",
+                Vec::new(),
+            )
+            .expect("created provider");
+        registry
+            .transition(&created.id, ResourceState::Creating, None)
+            .expect("creating");
+        registry
+            .transition(&created.id, ResourceState::Created, None)
+            .expect("created");
+        let interrupted = registry
+            .plan(
+                ResourceKind::OidcProvider,
+                "oidc-interrupted-provider",
+                "case",
+                Vec::new(),
+            )
+            .expect("interrupted provider");
+        registry
+            .transition(&interrupted.id, ResourceState::Creating, None)
+            .expect("creating interrupted");
+
+        let admin = OidcCleanupAdmin {
+            providers: Arc::new(Mutex::new(BTreeSet::from([
+                "oidc-created-provider".to_string()
+            ]))),
+            delete_calls: Arc::new(AtomicUsize::new(0)),
+            visibility_remaining: Arc::new(AtomicUsize::new(1)),
+        };
+
+        let mut reloaded = ResourceRegistry::load(dir.path()).expect("reloaded registry");
+        let report = cleanup_registered_resources(&mut reloaded, &admin, &FakeS3::default()).await;
+
+        assert!(report.succeeded, "{report:?}");
+        assert!(admin.providers.lock().expect("providers").is_empty());
+        // 1 delete for the created provider + 1 initial delete + 3 creating-settlement replays.
+        assert_eq!(admin.delete_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(report.attempts.len(), 2);
+        assert!(
+            report
+                .attempts
+                .iter()
+                .all(|attempt| attempt.resource_kind == "oidc-provider")
+        );
+        assert!(reloaded.pending_cleanup().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn oidc_provider_cleanup_retries_and_settles_400_invalid_request_via_admin_client() {
+        use crate::protocol::{
+            clients::admin::RustfsAdminClient,
+            credentials::{AdminCredentials, SecretString},
+        };
+        use axum::{
+            Router,
+            extract::Path as AxumPath,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{delete, get},
+        };
+
+        let providers = Arc::new(Mutex::new(BTreeSet::from(["oidc-created-400".to_string()])));
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+
+        let delete_providers = providers.clone();
+        let delete_counter = delete_calls.clone();
+        let get_providers = providers.clone();
+        let app = Router::new()
+            .route(
+                "/rustfs/admin/v3/oidc/config/{id}",
+                delete(move |AxumPath(id): AxumPath<String>| {
+                    let delete_providers = delete_providers.clone();
+                    let delete_counter = delete_counter.clone();
+                    async move {
+                        delete_counter.fetch_add(1, Ordering::SeqCst);
+                        let removed = delete_providers.lock().expect("providers").remove(&id);
+                        if removed {
+                            (StatusCode::NO_CONTENT, "").into_response()
+                        } else {
+                            // Matches RustFS admin handler mapping ProviderNotFound to 400 InvalidRequest.
+                            (
+                                StatusCode::BAD_REQUEST,
+                                r#"{"code":"InvalidRequest","message":"Provider not found"}"#,
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/rustfs/admin/v3/oidc/config",
+                get(move || {
+                    let get_providers = get_providers.clone();
+                    async move {
+                        let rows: Vec<_> = get_providers
+                            .lock()
+                            .expect("providers")
+                            .iter()
+                            .map(|id| {
+                                serde_json::json!({
+                                    "provider_id": id,
+                                    "enabled": true,
+                                    "display_name": "Disposable",
+                                    "config_url": "https://idp.example/.well-known/openid-configuration",
+                                    "client_id": "cid",
+                                })
+                            })
+                            .collect();
+                        (
+                            StatusCode::OK,
+                            serde_json::json!({ "providers": rows }).to_string(),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve axum");
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            ResourceRegistry::create(dir.path(), "run", fingerprint()).expect("registry");
+        let created = registry
+            .plan(
+                ResourceKind::OidcProvider,
+                "oidc-created-400",
+                "case",
+                Vec::new(),
+            )
+            .expect("created provider");
+        registry
+            .transition(&created.id, ResourceState::Creating, None)
+            .expect("creating");
+        registry
+            .transition(&created.id, ResourceState::Created, None)
+            .expect("created");
+        let interrupted = registry
+            .plan(
+                ResourceKind::OidcProvider,
+                "oidc-interrupted-400",
+                "case",
+                Vec::new(),
+            )
+            .expect("interrupted provider");
+        registry
+            .transition(&interrupted.id, ResourceState::Creating, None)
+            .expect("creating interrupted");
+
+        let admin = RustfsAdminClient::new(
+            format!("http://{addr}"),
+            "us-east-1",
+            AdminCredentials {
+                access_key: SecretString::new("test-access").expect("ak"),
+                secret_key: SecretString::new("test-secret").expect("sk"),
+                session_token: None,
+            },
+        )
+        .expect("admin client");
+
+        let mut reloaded = ResourceRegistry::load(dir.path()).expect("reloaded registry");
+        let report = cleanup_registered_resources(&mut reloaded, &admin, &FakeS3::default()).await;
+        server.abort();
+
+        assert!(report.succeeded, "{report:?}");
+        assert!(providers.lock().expect("providers").is_empty());
+        // 1 delete for created + 1 initial delete + 3 creating-settlement replays (all 400 InvalidRequest).
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 5);
+        assert!(reloaded.pending_cleanup().next().is_none());
     }
 
     fn external_identity_coordinates() -> ProtocolExternalIdentityCoordinates {

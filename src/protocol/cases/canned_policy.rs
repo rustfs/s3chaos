@@ -1211,6 +1211,18 @@ mod tests {
         ) -> Result<Vec<String>, ProtocolAdminError> {
             Ok(Vec::new())
         }
+        async fn oidc_provider_exists(
+            &self,
+            _provider_id: &str,
+        ) -> Result<bool, ProtocolAdminError> {
+            Ok(false)
+        }
+        async fn delete_oidc_provider_config(
+            &self,
+            _provider_id: &str,
+        ) -> Result<(), ProtocolAdminError> {
+            Ok(())
+        }
     }
 
     fn access_denied() -> ProtocolS3Error {

@@ -15,7 +15,9 @@ from protocol.s3 import buckets, capacity, clients, conditional, cycles, deliver
 from protocol.s3.fixture import describe, fixture
 
 CASES = {
-    'conditional': conditional.run, 'multipart': multipart.multipart, 'multipart-race': multipart.complete_abort,
+    'conditional': conditional.run, 'delete-preconditions': conditional.delete_objects_preconditions,
+    'multipart': multipart.multipart, 'multipart-race': multipart.complete_abort,
+    'multipart-sparse': multipart.sparse_tail_part_read,
     'objects': objects.objects, 'versioning': objects.versioning, 'listing': objects.listing, 'listing-large': objects.listing,
     'bucket': buckets.bucket, 'bucket-race': buckets.bucket_race, 'retention': buckets.retention,
     'encryption': buckets.encryption, 'kms': buckets.encryption, 'sse-c': buckets.encryption, 'expiry': buckets.expiry,
