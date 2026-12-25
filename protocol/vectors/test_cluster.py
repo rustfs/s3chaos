@@ -171,6 +171,8 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(event["error_category"], "catalog")
         self.assertNotIn("Vector Catalog operation failed", json.dumps(event))
         checks = result["checks"]
+        self.assertEqual(checks["release-main-0"]["status"], "failed")
+        self.assertEqual(checks["release-main-1"]["status"], "passed")
         self.assertEqual(checks["release-main-0"]["result"][0]["http_status"], 503)
         self.assertEqual(checks["release-main-1"]["result"][0]["http_status"], 200)
         self.assertIn("release-main-1-owner", checks)
@@ -205,6 +207,21 @@ class ClusterTests(unittest.TestCase):
         altered["checks"]["text-tail-1"]["result"][0]["response"]["vectors"].pop()
         self.assertFalse(cluster.complete(altered))
 
+
+    @patch.object(cluster, "TEXT_SIZE", 17)
+    @patch.object(cluster, "PAGE", 5)
+    @patch.dict(cluster.os.environ, {cluster.EXTENDED: "0"})
+    def test_backfill_timeout_remains_failed_after_cleanup(self):
+        wait = cluster.wait_text
+        with patch.object(cluster, "wait_text", side_effect=lambda a, label, *args, **kw:
+                          False if label == "rebuilding" else wait(a, label, *args, **kw)):
+            result = archive()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["cleanup"], "passed")
+        self.assertEqual(result["checks"]["recovered-active"], {"status": "failed", "result": False})
+        self.assertEqual(result["checks"]["release-main-0"]["status"], "passed")
+        self.assertEqual(result["checks"]["shutdown"]["status"], "passed")
+        self.assertFalse(cluster.complete(result))
 
     @patch.object(cluster, "TEXT_SIZE", 17)
     @patch.object(cluster, "PAGE", 5)

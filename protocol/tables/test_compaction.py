@@ -1,11 +1,13 @@
 """Use local Parquet and Avro files to exercise the exact rewrite input fixtures."""
 
 from copy import deepcopy
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC
@@ -16,7 +18,7 @@ from pyiceberg.table.sorting import UNSORTED_SORT_ORDER
 from pyiceberg.table.update import update_table_metadata
 from pyiceberg.types import LongType, NestedField, StringType
 
-from . import compaction
+from . import catalog, compaction
 from .smoke import SmokeFailure
 
 
@@ -34,6 +36,75 @@ def local_table(root):
 
 
 class CompactionTests(TestCase):
+    def test_catalog_and_table_manifests_require_an_exact_metadata_directory(self):
+        location = 's3://bucket/test-owned/events'
+        managed = 's3://bucket/.rustfs-table/warehouses/default/namespaces/test/tables/events/metadata/'
+        metadata = managed + 'compaction.metadata.json'
+        identifier = ('test', 'events')
+        for directory in (managed.replace('/test/', '/other/'), managed.replace('/events/', '/other/'),
+                          's3://bucket/unrelated/', 's3://bucket/test-sibling/events/metadata/'):
+            with self.subTest(directory=directory):
+                self.assertFalse(catalog.manifest_file(directory + 'snap.avro', location, identifier, directory + 'other.json'))
+        for directory in (managed, location + '/metadata/'):
+            with self.subTest(directory=directory):
+                self.assertTrue(catalog.manifest_file(directory + 'snap-12.avro', location, identifier, metadata))
+                self.assertTrue(catalog.manifest_file(directory + 'manifest-1.avro', location, identifier, metadata))
+            for uri in (directory.removeprefix('s3://bucket/'), directory.replace('bucket/', 'other/'),
+                        directory.replace('events/', 'events2/'), directory.replace('metadata/', 'metadata-copy/'),
+                        directory + '../metadata/', directory + '%2e%2e/', directory + 'nested/',
+                        directory + 'id?', directory + 'id#', directory + '%2f', directory + 'id\\'):
+                with self.subTest(uri=uri):
+                    self.assertFalse(catalog.manifest_file(uri + 'snap-12.avro', location, identifier, metadata))
+
+    def test_implicit_avro_codec_scan_checks_rows_and_preserves_native_failure(self):
+        from pyiceberg.avro.file import AvroFileHeader, BinaryEncoder, META_SCHEMA, construct_reader, construct_writer, new_decoder
+        from pyiceberg.io.pyarrow import _dataframe_to_data_files
+        from pyiceberg.table import TableProperties
+
+        for value in ('writer-2', 'changed'):
+            with self.subTest(value=value), TemporaryDirectory() as root:
+                table = local_table(Path(root))
+                table.properties[TableProperties.WRITE_AVRO_COMPRESSION] = 'null'
+                trial = dict(kind='deletes')
+                compaction.prepare(table, trial)
+                # Replace only the two unpartitioned inputs, retaining the other spec's position delete.
+                table.metadata = table.metadata.model_copy(update={'default_spec_id': 0})
+                rows = catalog.row_table(table, [dict(id=2, value=value), compaction.row(3)])
+                file, = _dataframe_to_data_files(table.metadata, rows, table.io)
+                with table.transaction() as txn, txn.update_snapshot().overwrite() as rewrite:
+                    for task in table.scan().plan_files():
+                        if task.file.spec_id == 0:
+                            rewrite.delete_data_file(task.file)
+                    rewrite.append_data_file(file)
+                snap = table.current_snapshot()
+                snapshot = dict(id=snap.snapshot_id, parent=snap.parent_snapshot_id)
+                originals = {}
+                for uri in (snap.manifest_list, snap.manifests(table.io)[0].manifest_path):
+                    path = Path(urlsplit(uri).path)
+                    body = path.read_bytes()
+                    decoder = new_decoder(body)
+                    header = construct_reader(META_SCHEMA, {-1: AvroFileHeader}).read(decoder)
+                    # Retain the exact manifest_length recorded in the manifest list.
+                    header.meta['test.codec'] = header.meta.pop('avro.codec')
+                    output = BytesIO()
+                    construct_writer(META_SCHEMA).write(BinaryEncoder(output), header)
+                    originals[path] = output.getvalue() + body[decoder.tell():]
+                    self.assertEqual(len(originals[path]), len(body))
+                    path.write_bytes(originals[path])
+                with self.assertRaisesRegex(ValueError, 'Unsupported codec') as failure:
+                    compaction.inspect(table, snapshot, trial)
+                diagnostic = compaction.avro_diagnostic(table, snap.manifest_list, failure.exception,
+                                                        snapshot=snapshot, trial=trial)
+                changed = value == 'changed'
+                self.assertEqual(diagnostic['comparison'], dict(rows_match=not changed, row_count=3, file_count=2,
+                                 missing_or_changed_ids=[2] if changed else [], unexpected_rows=int(changed),
+                                 singleton_retained=True, singleton_delete_retained=True))
+                self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+                with self.assertRaisesRegex(ValueError, 'Unsupported codec'):
+                    compaction.inspect(table, snapshot, trial)
+                with self.assertRaisesRegex(SmokeFailure, 'manifest list changed'):
+                    compaction.compare_delete_rows(table, snapshot, trial, '0' * 64)
+
     def test_real_snapshot_inputs(self):
         for kind in compaction.CASES:
             with self.subTest(kind=kind), TemporaryDirectory() as root:
@@ -57,12 +128,14 @@ class CompactionTests(TestCase):
             trial.update(readbacks=[deepcopy(result), deepcopy(result)],
                          rewrite=dict(status=200, files=2, groups=1, base=last['id'], committed='revision'))
             compaction.verify(trial)
-            for change in ('unreadable', 'revived', 'forgotten', 'history'):
+            for change in ('unreadable', 'diagnostic', 'revived', 'forgotten', 'history'):
                 with self.subTest(change=change), self.assertRaises(SmokeFailure):
                     data = deepcopy(trial)
                     for report in data['readbacks']:
                         if change == 'unreadable':
                             report['unreadable'].append(dict(id=sid, scheme='relative'))
+                        elif change == 'diagnostic':
+                            report['avro'] = [dict(id=sid, codec='absent', comparison=dict(rows_match=True))]
                         elif change == 'revived':
                             report['snapshots'][-1]['rows'] = [compaction.row(1), *last['rows']]
                         elif change == 'forgotten':

@@ -339,6 +339,8 @@ def text_recovery(a, host, entry, pids):
     save(a, "recovered-active", completed)
     if completed:
         expected["after"] = recovery.NEW
+    else:
+        a.checks["recovered-active"]["status"] = "failed"
     for n in MEMBERS:
         params = dict(target, keys=recovery.KEYS+["uncommitted"], **READ)
         value = a.call(f"text-recovered-{n}", n, "GetVectors", params)
@@ -370,6 +372,8 @@ def release_bucket(a, target, owner):
         reply = a.group(label, (node, "DeleteVectorBucket", target, (200, 503)))[0]
         if reply["http_status"] == 200:
             return
+        # A peer can complete cleanup without changing the first DELETE outcome.
+        a.checks[label]["status"] = "failed"
     require(False, "The owned vector bucket could not be removed after the initial 503")
 
 

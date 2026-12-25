@@ -226,6 +226,9 @@ Concurrent commits can invalidate a pending rewrite. The worker takes a second f
 both client mutations and waits up to 390 seconds for publication with no further writes. A replacement
 rewrite must add a new file after this inventory, advance the highest version by at least two and leave
 a reference to that file in the latest manifest. The control requires the original observed file.
+The report records publication and shutdown separately. A continuation error is retained while the
+worker checks the other cursor and current data. After successful fixture cleanup the worker requests
+a normal shutdown, preserving member exit codes alongside the original error.
 
 ## Searches during a physical index rebuild
 
@@ -249,6 +252,8 @@ corresponding cold request. The before- and after-restart means each include one
 The inspector checks distances, ordering and metadata against the current rows.
 Mean recall@10 must reach 0.95 separately before each build, during discovery, while paused, after resume
 and after restart. Each phase keeps its score even when another phase misses the threshold.
+If no new index file appears by the deadline, the failed observation identifies the index kind and the
+number of searches completed during discovery.
 
 ## Session lifetime and physical cleanup
 
@@ -271,6 +276,9 @@ and enables maintenance on restart. Each poll verifies the retained listing and 
 and reading a separate index. The worker refreshes the live listing before its token expires. Evidence
 must show a new merged file referenced in the latest manifest, at least two new versions, retired manifest
 history and removal of the original data and session objects including any remaining parts on all disks.
+The inspector verifies the snapshot start time against the final revision. The last poll and the final
+four-disk inventory must both show that the original fragments are absent. A successful merge alone
+cannot satisfy `checks.retirement`.
 After collection the old token must still fail. Reports exclude raw session contents and tokens.
 
 ## Moving a dataset between storage pools
@@ -312,7 +320,8 @@ and verifies 4,000 rows and records the dataset, the current quota usage and a
 release the deleted dataset. Measured usage must fall and a second index must remain readable.
 After deleting the loaded bucket, the original physical directory and pending retirement records must
 disappear from every disk. The control bucket must retain its exact rows and measured usage. Each cleanup
-window allows up to 390 seconds after the initial 905-second wait. Quota statistics can require extra time.
+window allows up to 390 seconds after the initial 905-second wait. The inspector checks that both the
+collection process and its first live read started after that wait. Quota statistics can require extra time.
 Both selectors require a zero exit status for each private process. A nonzero exit after SIGTERM records
 the failed process phase, PID and return code alongside the data checks and cleanup evidence.
 Private shutdown diagnostics retain only recognized RustFS error categories in `shutdown_errors`.
@@ -356,14 +365,16 @@ samples. The report retains point reads for 25,000 rows at 16 dimensions.
 Set `S3CHAOS_VECTOR_EXTENDED_RETIREMENT=1` to allow up to 1,350 two-second retirement polls after the
 two optimization windows. This mode records the 210- and 660-poll outcomes, per-disk file counts by
 object type and pending retirement records under `checks.retirement-progress` and its source checks.
-It ends when both the old bucket directories and pending records are gone. A decline in file counts
-alone cannot satisfy the physical reclamation check.
+It ends when both the old bucket directories and pending records are gone. Incomplete reclamation
+fails both `retirement-progress` and `physical-reclamation`. The report distinguishes pending records
+from retained directories.
 
 `checks.trace` retains selected Lance events during GetVectors and QueryVectors. Each required cold read
 must match an index opening and a corresponding execution plan within one request. Every warm and cold
 recall sample must have one ANN plan, positive index comparisons and at least ten output rows.
 The UUID must match the metadata on all four disks. The first cold search must show IVF_FLAT. The second must show a new
-IVF_SQ index and the corresponding point read must show BTree. These observations alone cannot identify
+IVF_SQ index and the corresponding point read must show BTree. Each opening must match the request,
+file type and execution plan, including a positive count of loaded index parts. These observations alone cannot identify
 the committed catalog version or exclude every fallback. `checks.physical-reclamation` records whether
 the old bucket was removed before teardown. Low recall, missing index evidence, abnormal process exits
 and a retained old bucket fail the run after independent checks have collected their evidence.

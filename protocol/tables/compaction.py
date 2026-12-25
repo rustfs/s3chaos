@@ -98,7 +98,55 @@ def prepare(table, trial):
                 note(list(range(1, i+2)))
 
 
-def avro_diagnostic(table, uri, exc):
+def compare_delete_rows(table, snapshot, trial, checksum):
+    """Read the same files with Avro's implicit null codec, scoped to this diagnostic scan."""
+    from io import BytesIO
+    from pyiceberg.avro.codecs import AVRO_CODEC_KEY
+    from pyiceberg.avro.file import AvroFileHeader, BinaryEncoder, META_SCHEMA, construct_reader, construct_writer, new_decoder
+    from pyiceberg.table import Table
+
+    class AvroInput:
+        def __init__(self, source):
+            self.source = source
+
+        def __len__(self):
+            return len(self.source)
+
+        def open(self):
+            with self.source.open() as stream:
+                body = stream.read()
+            if self.source.location == manifest_list:
+                require(sha256(body).hexdigest() == checksum, 'manifest list changed during diagnosis')
+            decoder = new_decoder(body)
+            header = construct_reader(META_SCHEMA, {-1: AvroFileHeader}).read(decoder)
+            if AVRO_CODEC_KEY in header.meta:
+                return BytesIO(body)
+            # Only the in-memory header changes. File sizes and payload blocks come from storage.
+            header.meta[AVRO_CODEC_KEY] = 'null'
+            output = BytesIO()
+            construct_writer(META_SCHEMA).write(BinaryEncoder(output), header)
+            return BytesIO(output.getvalue() + body[decoder.tell():])
+
+    class Reader:
+        properties = table.io.properties
+
+        def new_input(self, location):
+            source = table.io.new_input(location)
+            return AvroInput(source) if location.endswith('.avro') else source
+
+    manifest_list = table.snapshot_by_id(snapshot['id']).manifest_list
+    reader = Table(table.name(), table.metadata, table.metadata_location, Reader(), table.catalog, table.config)
+    result = inspect(reader, snapshot, trial)
+    wanted = expected('deletes', trial['before'][-1]['ids'])
+    rows = result['rows']
+    missing = [row['id'] for row in wanted if row not in rows]
+    return dict(rows_match=rows == wanted, row_count=len(rows), missing_or_changed_ids=missing,
+                unexpected_rows=len(rows) - len(wanted) + len(missing), file_count=len(result['files']),
+                singleton_retained=result['files'].get(trial['singleton']) == 2,
+                singleton_delete_retained=trial['singleton_delete'] in result['delete_files'])
+
+
+def avro_diagnostic(table, uri, exc, *, snapshot=None, trial=None):
     """Keep only safe schema facts from the failed read, never arbitrary exception text."""
     signatures = ('Cannot convert field, missing field-id', 'Cannot convert array-type, missing element-id',
                   'Unsupported codec', 'No schema found in Avro file headers', 'Expected sync bytes',
@@ -126,12 +174,13 @@ def avro_diagnostic(table, uri, exc):
                       arrays=len(arrays), element_ids=[a['element-id'] for a in arrays
                                                        if type(a.get('element-id')) is int])
         if declared is None and report['reason'] == 'Unsupported codec':
-            # Avro's default is null. A separate reader counts the uncompressed records
-            # for diagnosis only. The original PyIceberg failure still fails the trial.
+            # Keep the native PyIceberg failure even if the independent read succeeds.
             with AvroFile(table.io.new_input(uri)) as reader:
                 require(reader.header.meta == header.meta, 'Avro header changed during diagnosis')
                 reader.header.meta[AVRO_CODEC_KEY] = 'null'
                 report['uncompressed_records'] = sum(1 for _ in reader)
+            if trial and trial['kind'] == 'deletes' and snapshot['parent'] == trial['before'][-1]['id']:
+                report['comparison'] = compare_delete_rows(table, snapshot, trial, report['sha256'])
     except Exception as diagnostic:
         # The primary decode failure must survive a second I/O or parsing failure.
         report['diagnostic_error'] = type(diagnostic).__name__
@@ -146,8 +195,7 @@ def inspect(table, snapshot, trial, progress=None):
     require(snap and snap.parent_snapshot_id == snapshot['parent'], 'snapshot parent changed')
     progress['stage'] = 'manifest-list-location'
     prefix = table.location().rstrip('/') + '/'
-    metadata = table.metadata_location.rsplit('/', 1)[0] + '/'
-    require(snap.manifest_list and snap.manifest_list.startswith((prefix, metadata)),
+    require(catalog.manifest_file(snap.manifest_list, prefix, table.name(), table.metadata_location),
             'missing or misplaced manifest list')
     progress['stage'] = 'manifest-list-read'
     require(len(table.io.new_input(snap.manifest_list)) > 0, 'empty manifest list')
@@ -156,7 +204,7 @@ def inspect(table, snapshot, trial, progress=None):
     require(manifests, 'no manifests')
     for manifest in manifests:
         progress['stage'] = 'manifest-location'
-        require(manifest.manifest_path.startswith((prefix, metadata)), 'misplaced manifest')
+        require(catalog.manifest_file(manifest.manifest_path, prefix, table.name(), table.metadata_location), 'misplaced manifest')
         progress['stage'] = 'manifest-read'
         require(len(table.io.new_input(manifest.manifest_path)) == manifest.manifest_length, 'truncated manifest')
         progress['stage'] = 'manifest-entries-decode'
@@ -238,6 +286,8 @@ def exercise(nodes, trial):
         if writer['status'] == 409 and rewrite['status'] == 200:
             try:
                 with commits.loaded(nodes[0], trial) as table:
+                    # Staging an append also opens the new base snapshot's Avro files.
+                    catalog.inventory(table, table.current_snapshot().snapshot_id)
                     retry = append_intent(table, trial)
                 trial['writer_retry'] = commits.submit(nodes[0], path, retry)
             except Exception as exc:
@@ -269,7 +319,8 @@ def exercise(nodes, trial):
                                                  trial['namespace'] + r'/tables/events/metadata/[\w.-]+\.avro', manifest):
                         failure['manifest'] = manifest
                     if progress['stage'] == 'manifest-list-decode':
-                        read.setdefault('avro', []).append(dict(id=s['id'], **avro_diagnostic(table, manifest, exc)))
+                        diagnostic = avro_diagnostic(table, manifest, exc, snapshot=s, trial=trial)
+                        read.setdefault('avro', []).append(dict(id=s['id'], **diagnostic))
                     read['unreadable'].append(failure)
     verify(trial)
 
@@ -319,7 +370,8 @@ def verify(trial):
     require(rewrite['status'] == 200 and rewrite['groups'] > 0 and rewrite['files'] >= 2 and rewrite['committed'],
             'no committed file rewrite')
     first, second = trial['readbacks']
-    require(first == second and not first['unreadable'], 'unreadable or inconsistent snapshots after rewrite')
+    require(first == second and not first['unreadable'] and not first.get('avro'),
+            'unreadable or inconsistent snapshots after rewrite')
     history = first['snapshots']
     n = len(trial['initial'])
     require(history[:n] == trial['initial'] and len(history) == n + 1 + (kind == 'append')
@@ -398,14 +450,13 @@ def check_inputs(trial):
 def check_inventory(trial, snapshot):
     prefix = trial['location'] + '/'
     files, parts = snapshot['files'], snapshot['partitions']
-    managed = (re.escape(f"s3://{trial['warehouse']}/.rustfs-table/warehouses/") + r"[\w-][\w.-]*/namespaces/"
-               + trial['namespace'] + "/tables/events/")
-    manifest = rf"({re.escape(prefix)}|{managed})metadata/[\w.-]+\.avro"
+
     def owned(path):
         return (path.startswith(prefix + 'data/') and path.endswith('.parquet')
                 and not set(path[len(prefix):].split('/')).intersection(('', '.', '..')))
 
-    require(re.fullmatch(manifest, snapshot['manifest']) and type(snapshot['id']) is int and snapshot['id'] > 0
+    require(catalog.manifest_file(snapshot['manifest'], prefix, (trial['namespace'], 'events'))
+            and type(snapshot['id']) is int and snapshot['id'] > 0
             and files and set(files) == set(parts)
             and all(owned(f) and type(size) is int and size > 0 for f, size in files.items())
             and all(owned(k) for k in snapshot['delete_files']), 'invalid file inventory')

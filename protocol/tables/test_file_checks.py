@@ -2,11 +2,16 @@
 
 from copy import deepcopy
 from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 from . import catalog, file_cleanup, heartbeat, missing_files, permissions
 from .smoke import SmokeFailure
+from .test_compaction import local_table
 
 
 def publication():
@@ -75,6 +80,41 @@ def publication():
 
 
 class FileChecks(TestCase):
+    def test_republication_checks_the_same_snapshot_and_physical_parquet(self):
+        with TemporaryDirectory() as root:
+            table = local_table(Path(root))
+            fixture = dict(namespace='test', warehouse='warehouse', history=[], table_uuid=str(table.metadata.table_uuid))
+            for i, row in enumerate(catalog.seed_rows(fixture), 1):
+                catalog.remember(fixture, catalog.append(table, row), catalog.seed_rows(fixture)[:i])
+            catalog.check_history(table, fixture)
+            first, current = fixture['history']
+            target, = set(current['files']) - set(first['files'])
+            node = MagicMock(uri='http://localhost/iceberg')
+            reply = node._session.request.return_value.__enter__.return_value
+            reply.headers = {'x-request-id': 'request'}
+            reply.status_code = 200
+            before = {'metadata-location': table.metadata_location, 'generation': 5}
+            state = dict(checks={}, violations=[], requests=[{}])
+
+            def check(after):
+                with patch.object(catalog, 'rest', return_value=after), patch.object(catalog, 'load', return_value=table):
+                    missing_files.check(node, state, fixture, 'parquet', 'PUT', {}, before)
+
+            with self.assertRaisesRegex(SmokeFailure, 'still present'):
+                check(before)
+            Path(urlsplit(target).path).unlink()
+            with self.assertRaisesRegex(SmokeFailure, 'pointer'):
+                check({'metadata-location': 'another'})
+            check(dict(before, generation=6))
+            self.assertEqual(state['violations'], ['parquet'])
+            self.assertEqual(state['checks']['parquet']['scan'], 'FileNotFoundError')
+            self.assertEqual(state['checks']['parquet']['missing_file'], target)
+            state['violations'].clear()
+            reply.status_code = 400
+            reply.json.return_value = {'error': {'type': 'BadRequestException'}}
+            check(before)
+            self.assertEqual(state['violations'], [])
+
     def test_rejected_publications_need_matching_retries_after_both_restarts(self):
         recorded = publication()
         missing_files.verify_publications(recorded, recorded['requests'])

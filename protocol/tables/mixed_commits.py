@@ -238,7 +238,8 @@ def verify(data):
         require(receipt['parent'] == previous['id'] and len(current['files']) < len(previous['files'])
                 and receipt['metadata'] == root + receipt['committed'].removeprefix(root)
                 and re.fullmatch(re.escape(metadata) + r'[\w.-]+\.metadata\.json', receipt['metadata'])
-                and re.fullmatch(re.escape(metadata) + r'[\w.-]+\.avro', receipt['manifest']), 'unverified rewrite')
+                and catalog.manifest_file(receipt['manifest'], data['location'], (data['namespace'], 'events'),
+                                          receipt['metadata']), 'unverified rewrite')
         rewrite(model, receipt, receipt['snapshot_id'])
 
     for i in range(4):

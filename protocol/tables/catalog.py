@@ -188,15 +188,35 @@ def append(table, row):
     return table.current_snapshot().snapshot_id
 
 
+def manifest_file(uri, location, identifier, metadata_location=None):
+    """Accept a direct Avro child of this table's own or managed metadata directory."""
+    if not isinstance(uri, str) or any(char in uri for char in ('%', '?', '#', '\\')):
+        return False
+    directory, _, name = uri.rpartition('/')
+    if not re.fullmatch(r'[\w.-]+\.avro', name) or {'.', '..'}.intersection(directory.split('/')):
+        return False
+    root = urlsplit(location)
+    if not root.path.startswith('/') or root.scheme not in ('', 'file', 's3') or (root.scheme == 's3') != bool(root.netloc):
+        return False
+    if directory == location.rstrip('/') + '/metadata':
+        return True
+    if root.scheme != 's3' or not isinstance(identifier, tuple) or len(identifier) != 2:
+        return False
+    namespace, table = identifier
+    managed = (re.escape(f's3://{root.netloc}/.rustfs-table/warehouses/') + r'[\w-][\w.-]*/namespaces/'
+               + re.escape(f'{namespace}/tables/{table}/metadata'))
+    return (re.fullmatch(managed, directory) is not None
+            and (metadata_location is None or metadata_location.rpartition('/')[0] == directory))
+
+
 def inventory(table, snapshot_id):
     """Traverse the snapshot's manifest list and independently verify each planned data file."""
     snapshot = table.snapshot_by_id(snapshot_id)
     prefix = table.location().rstrip('/') + '/'
-    metadata_prefix = table.metadata_location.rsplit('/', 1)[0] + '/'
-    require(snapshot and snapshot.manifest_list and snapshot.manifest_list.startswith((prefix, metadata_prefix)),
+    require(snapshot and manifest_file(snapshot.manifest_list, prefix, table.name(), table.metadata_location),
             'missing or misplaced manifest list')
     manifests = snapshot.manifests(table.io)
-    require(manifests and all(m.manifest_path.startswith((prefix, metadata_prefix)) and
+    require(manifests and all(manifest_file(m.manifest_path, prefix, table.name(), table.metadata_location) and
                               len(table.io.new_input(m.manifest_path)) == m.manifest_length for m in manifests),
             'missing, misplaced or truncated manifest')
     files = {}

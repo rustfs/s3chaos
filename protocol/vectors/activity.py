@@ -101,7 +101,7 @@ class Activity:
                 else:
                     require("nextToken" not in reply, "Unexpected continuation", phase=label)
                 results.append(dict(evidence, response=payload(reply)))
-            self.data["checks"][label] = dict(status="passed", result=results)
+            self.data["checks"][label] = dict(status="failed", result=results)
         else:
             results = self.data["checks"][label]["result"]
             verify(isinstance(results, list) and len(requests) == len(results))
@@ -137,6 +137,8 @@ class Activity:
                     and (status == 200 or not result["response"]), "Unexpected vector response", phase=label,
                     operation=spec[1], http_status=status)
         self.checks[label] = dict(status="passed", result=results)
+        if self.nodes is not None:
+            self.data["checks"][label] = self.checks[label]
         return results
 
     def call(self, label, node, operation, args, status=200, *, issue=None, resume=None):

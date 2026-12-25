@@ -151,6 +151,27 @@ class DeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(SmokeFailure, 'missing log records'):
             delivery.logs(LogReplay(deliver=False))
 
+    def test_log_inventory_and_partial_delivery(self):
+        class Partial(LogReplay):
+            def call(self, index, action, **kwargs):
+                response = super().call(index, action, **kwargs)
+                if action == 'list_objects_v2':
+                    response.update(self.edit)
+                if response and 'records' in response:
+                    response['records'] = [row for row in response['records'] if row[3] != 'reenabled']
+                return response
+
+        for edit in (dict(KeyCount=0), dict(Contents=[dict(Key='elsewhere/log')]), dict(IsTruncated=True),
+                     dict(KeyCount=2, Contents=[dict(Key='access/log')] * 2)):
+            replay = Partial()
+            replay.edit = edit
+            with self.subTest(edit=edit), self.assertRaisesRegex(SmokeFailure, 'invalid log inventory'):
+                delivery.logs(replay)
+        replay = Partial()
+        replay.edit = {}
+        with self.assertRaisesRegex(SmokeFailure, 'missing log records for reenabled$'):
+            delivery.logs(replay)
+
     def test_correlated_diagnostics_exclude_target_probe_and_previous_errors(self):
         event = dict(level='ERROR', operation='AccessLogDelivery', source_request_id='put',
                      source_bucket='origin', target_bucket='dest', error_code='NoSuchBucket')
@@ -219,7 +240,7 @@ class LogReplay(Replay):
             return self.config
         if action == 'list_objects_v2':
             contents = [{'Key': 'access/log'}] if self.deliver else []
-            return dict(IsTruncated=False, Contents=contents)
+            return dict(IsTruncated=False, KeyCount=len(contents), Contents=contents)
         if action == 'get_object' and kwargs.get('Key') == 'access/log':
             records = [[rid, self.bucket, op, key, status]
                        for rid, (key, op, status) in self.log_requests.items()

@@ -4,7 +4,7 @@ from random import Random
 from urllib.parse import quote, urlsplit
 
 from protocol.cross_node import SmokeFailure, origins
-from protocol.s3 import capacity, cycles, delivery, engine_recovery, kv_cache, lifecycle_evidence, member, protection, recreate, remote, restart
+from protocol.s3 import buckets, capacity, cycles, delivery, engine_recovery, kv_cache, lifecycle_evidence, member, protection, recreate, remote, restart
 from protocol.s3.clients import CLIENTS
 from protocol.s3.extensions import ENGINE
 from protocol.s3.conditional_evidence import MODES, conditional_receipts
@@ -214,7 +214,12 @@ def cleanup_receipts(report, requests, remove=None):
         return True
     elif case == 'logging-target':
         prefix = 'access/' + report['run_id'] + '/'
-        return any(k == 'sentinel' for k, _ in entries) and all(k == 'sentinel' or k.startswith(prefix) for k, _ in entries)
+        keys = [k for k, _ in entries]
+        owner = [checksum(report['run_id'].encode())]
+        return (requests[tag_index]['owner_sha256'] == tail[0]['owner_sha256'] == owner
+                and len(set(keys)) == len(keys) and 'sentinel' in keys
+                and set(report['observed_keys']).issubset(keys)
+                and all(k == 'sentinel' or (k.startswith(prefix) and k != prefix) for k in keys))
     else:
         keys = {
             's3-bucket': ['logging-sentinel'], 's3-bucket-race': ['sentinel'],
@@ -277,6 +282,72 @@ def object_round_trip(data, row, calls):
             and all(receipt(r, n, 'GET', body, tag) for r, n in zip(calls[2:], nodes)))
 
 
+def bucket_logging_receipts(data, row, calls):
+    nodes, source, dst = data['endpoints'], data['bucket'], row['destination']
+    if (dst['cleanup'] != 'passed' or dst['bucket'] != 'qualification-logs-' + dst['run_id']
+            or row['configuration'] != {'TargetBucket': dst['bucket'], 'TargetPrefix': 'access/' + dst['run_id'] + '/'}
+            or type(row['observed_log_objects']) is not int):
+        return False
+    target = dst['bucket']
+    objects = [(target, 'sentinel', b'destination'), (source, 'logging-sentinel', b'source')]
+    config = [r for r in calls if r['operation'] in ('get_bucket_logging', 'put_bucket_logging')]
+    begin = 5 + len(config)
+    if calls[5:begin] != config:
+        return False
+    reads = calls[begin:begin + 2 * len(nodes)]
+    for index, (bucket, key, payload) in enumerate(objects):
+        write = calls[3 + index]
+        params = {'Bucket': bucket, 'Key': key}
+        path = '/' + bucket + '/' + key
+        tag = write['response']['ETag']
+        if (not tag or write['operation'] != 'put_object' or write['http_status'] != 200
+                or write['method'] != 'PUT' or write['params'] != params or write['path'] != path
+                or write['endpoint'] != nodes[0] or write['body_sha256'] != checksum(payload)):
+            return False
+        for node, read in zip(nodes, reads[1-index::2], strict=True):
+            if (read['operation'] != 'get_object' or read['http_status'] != 200 or read['method'] != 'GET'
+                    or read['params'] != params or read['path'] != path or read['endpoint'] != node
+                    or read['response']['ContentLength'] != len(payload) or read['response']['ETag'] != tag):
+                return False
+    offset = begin + len(reads)
+    inventory = cycles.Flow(nodes, target, row, calls=[calls[offset]]).call(0, 'list_objects_v2')
+    keys = [item['Key'] for item in inventory['Contents']]
+    if (inventory['IsTruncated'] is not False or inventory['KeyCount'] != len(keys)
+            or len(set(keys)) != len(keys) or 'sentinel' not in keys
+            or row['observed_log_objects'] != len(keys) - 1 or calls[offset+1]['operation'] != 'get_bucket_tagging'
+            or not cleanup_receipts(dict(dst, case='logging-target', endpoints=nodes, observed_keys=keys), calls)):
+        return False
+    if any(r['http_status'] != 200 or r['path'] != '/' + source or r['retries'] != 0 or r['sent_ns'] > r['finished_ns']
+           or (r['operation'] == 'get_bucket_logging' and (r['method'] != 'GET' or r['params'] != {'Bucket': source}))
+           for r in config):
+        return False
+    enabled, disabled = [i for i, r in enumerate(config) if r['operation'] == 'put_bucket_logging']
+    before = config[:enabled]
+    if ([r['endpoint'] for r in before] != nodes or any('LoggingEnabled' in r['response']
+            or r['finished_ns'] > config[enabled]['sent_ns'] for r in before)):
+        return False
+    active = {'LoggingEnabled': row['configuration']}
+    for phase, suffix, start, end, expected, previous in (
+            ('enabled', '', enabled, disabled, active, {}), ('disabled', '_deleted', disabled, len(config), {}, active)):
+        update = config[start]
+        if (update['endpoint'] != nodes[0] or update['method'] != 'PUT'
+                or update['params'] != {'Bucket': source, 'BucketLoggingStatus': expected}
+                or [r['endpoint'] for r in row[phase]] != nodes):
+            return False
+        for reader in row[phase]:
+            reads = [r for r in config[start + 1:end] if r['endpoint'] == reader['endpoint']]
+            stats = reader['get_bucket_logging' + suffix]
+            if (reader['status'] != 'passed' or 'reason' in reader
+                    or not reads or type(stats['attempts']) is not int or len(reads) != stats['attempts']
+                    or reads[0]['sent_ns'] < update['finished_ns']
+                    or any(a['finished_ns'] > b['sent_ns'] for a, b in zip(reads, reads[1:]))
+                    or (end < len(config) and reads[-1]['finished_ns'] > config[end]['sent_ns'])
+                    or not buckets.within_window(stats['seconds'], reads[-1]['finished_ns'] - reads[0]['sent_ns'])
+                    or any(r['response'] != previous for r in reads[:-1]) or reads[-1]['response'] != expected):
+                return False
+    return True
+
+
 def check_nodes(data, row, calls):
     nodes, name = data['endpoints'], row['name']
     first, last = nodes[0], nodes[-1]
@@ -286,6 +357,14 @@ def check_nodes(data, row, calls):
 
     if name == 'space-cycle/full':
         return capacity.validate(data, row, calls)
+    if name == 'bucket/logging':
+        return bucket_logging_receipts(data, row, calls)
+    if name.startswith('bucket/') and name.removeprefix('bucket/') in buckets.SETTINGS:
+        if any('input_sha256' not in r or 'signed' not in r for r in calls):
+            return False
+        flow = cycles.Flow(nodes, data['bucket'], row, calls=calls)
+        buckets.bucket_setting(flow, name.removeprefix('bucket/'))
+        return next(flow.calls, None) is None
     if name.split('/')[0] in delivery.CHECKS:
         return delivery.validate(data, row, calls)
     if name.split('/')[0] in remote.CASES:
@@ -437,7 +516,7 @@ def check_nodes(data, row, calls):
                 and any(pages == cycle[:i] + cycle[:len(pages)-i] for i in range(first_min, len(pages)-last_min+1)))
     if name.startswith('encryption/') or name in ('objects/copy', 'retention/batch', 'expiry/current'):
         return set(endpoints('get_object')) == set(nodes)
-    if name in ('bucket/logging', 'bucket/lifecycle', 'expiry/noncurrent-and-incomplete'):
+    if name in ('bucket/lifecycle', 'expiry/noncurrent-and-incomplete'):
         return {r['endpoint'] for r in calls} == set(nodes)
     return {first, last} <= {r['endpoint'] for r in calls}
 
@@ -537,31 +616,4 @@ def _complete_checks(data, history):
             return False
         if data['case'] == 's3-clients' and not client_readback(data, row, calls):
             return False
-        if row['name'] == 'bucket/logging':
-            dst = row['destination']
-            if (dst['cleanup'] != 'passed' or dst['bucket'] != 'qualification-logs-' + dst['run_id']
-                    or row['configuration'] != {'TargetBucket': dst['bucket'], 'TargetPrefix': 'access/' + dst['run_id'] + '/'}
-                    or row['observed_log_objects'] < 0
-                    or not cleanup_receipts(dict(dst, case='logging-target', endpoints=data['endpoints']), calls)):
-                return False
-            updates = [i for i, r in enumerate(calls) if r['operation'] == 'put_bucket_logging']
-            if len(updates) != 2:
-                return False
-            for i, (phase, suffix) in enumerate([('enabled', ''), ('disabled', '_deleted')]):
-                expected = {'LoggingEnabled': row['configuration']} if not i else {}
-                update = calls[updates[i]]
-                if (not data['endpoints'] or update['endpoint'] != data['endpoints'][0] or update['http_status'] != 200
-                        or update['params'] != {'Bucket': data['bucket'], 'BucketLoggingStatus': expected}
-                        or [r['endpoint'] for r in row[phase]] != data['endpoints']):
-                    return False
-                after = calls[updates[i]+1:updates[1] if not i else None]
-                for r in row[phase]:
-                    reads = [op for op in after if op['operation'] == 'get_bucket_logging'
-                             and op['endpoint'] == r['endpoint'] and op['params']['Bucket'] == data['bucket']]
-                    stats = r['get_bucket_logging' + suffix]
-                    if (r['status'] != 'passed' or 'reason' in r or not 0 <= stats['seconds'] <= 5
-                            or not reads or len(reads) != stats['attempts']
-                            or any(op['http_status'] != 200 for op in reads)
-                            or reads[-1]['response'].get('LoggingEnabled') != expected.get('LoggingEnabled')):
-                        return False
     return True

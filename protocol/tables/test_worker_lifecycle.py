@@ -182,7 +182,8 @@ def automatic_fixture():
         actions = active['actions'] + ['WORKER_FAILED']
         failed = dict(active, status='FAILED', failure_reason=automatic.reason(data), finished_at=stamp(3 * number + 1),
                       actions=actions, quarantined_object_count=number - 1, deleted_object_count=0,
-                      event={'after-quarantined-object-count': number - 1},
+                      event={'after-quarantined-object-count': number - 1, 'actor': 'WORKER',
+                             'action': 'WORKER_FAILED', 'timestamp': stamp(3 * number + 1)},
                       **{'next-retry-after': stamp(6) if number == 1 else None})
         data['attempts'].append(dict(polls=['RUNNING'], running=active, failed=failed))
         call(0, 'GET', job)
@@ -206,23 +207,34 @@ def automatic_fixture():
     call(0, 'GET', job)
     call(0, 'POST', job + '/quarantine', automatic.RETRY)
     call(0, 'GET', job)
-    data['released'] = dict(job_id='job', actions=actions + ['QUARANTINE_RETRY'], attempt=2, status='FAILED',
-                            quarantined_object_count=0, event={'actor': 'OPERATOR', 'reason': automatic.RETRY['reason'],
+    data['released'] = dict(failed, actions=actions + ['QUARANTINE_RETRY'], quarantined_object_count=0,
+                            failure_reason='maintenance quarantine released for retry by operator: exercise-retry',
+                            event={'actor': 'OPERATOR', 'action': 'QUARANTINE_RETRY', 'reason': automatic.RETRY['reason'],
                             'before-quarantined-object-count': 1, 'after-quarantined-object-count': 0, 'timestamp': stamp(8)})
-    data['completed'] = dict(job_id='job', status='SUCCESSFUL', worker_id='attempt-3', attempt=3, deleted_object_count=1,
-                             quarantined_object_count=0, event={'after-quarantined-object-count': 0},
-                             actions=data['released']['actions'] + ['WORKER_STARTED', 'WORKER_SUCCEEDED'],
-                             started_at=stamp(9), finished_at=stamp(10), failure_reason=None)
+    call(0, 'POST', worker_path, automatic.claim('job', 3), 409)
+    call(0, 'GET', job)
+    phase = automatic.RESCHEDULE
+    queued = data[phase] = dict(job_id='replacement', status='QUEUED', attempt=0, deleted_object_count=0,
+                                worker_id=None, started_at=None, finished_at=None, failure_reason=None,
+                                actions=['PLANNED', 'SCHEDULER_QUEUED'], deleted=[], objects=[key],
+                                **{'scheduler-id': phase, 'scheduled-at': stamp(9)})
+    call(0, 'POST', path + 'scheduler/run', {'scheduler-id': phase})
+    call(0, 'GET', path + 'jobs/replacement')
+    data['completed'] = dict(queued, status='SUCCESSFUL', worker_id=phase, attempt=1, deleted_object_count=1,
+                             deleted=[key], quarantined_object_count=0, event={'after-quarantined-object-count': 0,
+                             'actor': 'WORKER', 'action': 'WORKER_SUCCEEDED', 'timestamp': stamp(11)},
+                             actions=queued['actions'] + ['WORKER_STARTED', 'WORKER_SUCCEEDED'],
+                             started_at=stamp(10), finished_at=stamp(11), failure_reason=None)
     for _ in range(2):
-        call(0, 'POST', worker_path, automatic.claim('job', 3))
-    for label in ('job', 'current', 'latest'):
+        call(0, 'POST', worker_path, scheduler.condition(phase, 'replacement'))
+    for label in ('replacement', 'current', 'latest', 'job'):
         call(0, 'GET', path + 'jobs/' + label)
     call(0, 'GET', table)
     later = 901 * 10**9
     data['processes'] = [dict(pid=2, request_start=0, start_ns=1, ready_ns=2, stopped_ns=later, returncode=-9),
                          dict(pid=3, request_start=removal, start_ns=later+2, ready_ns=later+3, stopped_ns=later+100, returncode=-9),
                          dict(pid=4, request_start=restoration, start_ns=later+102, ready_ns=later+103,
-                              stopped_ns=later+200, returncode=0)]
+                              stopped_ns=later+250, returncode=0)]
     for i, row in enumerate(data['requests']):
         if i < removal:
             row['monotonic_end_ns'] = (i + 1) * 10 + (900 * 10**9 if i >= after_plan else 0)
@@ -233,7 +245,7 @@ def automatic_fixture():
     data['moves'] = [dict(key=pointer[5:], action=operation, drives=4, at_ns=later + 1 + i * 100)
                      for i, operation in enumerate(('remove', 'restore'))]
     objects(data, [(0, 'get_object', source, 200, 91), (0, 'put_object', key, 200, 92),
-                   (0, 'get_object', key, 200, later + 120), (0, 'get_object', key, 404, later + 165)])
+                   (0, 'get_object', key, 200, later + 120), (0, 'get_object', key, 404, later + 192)])
     return data
 
 
@@ -338,14 +350,65 @@ class WorkerLifecycleTests(TestCase):
             with self.subTest(changes=changes), patch.dict(row, changes), self.assertRaises(SmokeFailure):
                 quarantine.verify_administrators(data, pair, 'RELEASE')
 
-    def test_automatic_quarantine_requires_the_same_job_without_an_import(self):
+    def test_released_delete_rejects_an_exhausted_claim_and_only_runs_the_original_candidate(self):
+        data = automatic_fixture()
+        path = 'maintenance/'
+        phase, key = automatic.RESCHEDULE, data['key']
+        fresh = data.pop(phase)
+        done = data.pop('completed')
+
+        def report(record):
+            job = dict(record, table_bucket=data['warehouse'], namespace=data['namespace'], table='events',
+                       config_source='TABLE_OVERRIDE', operation='DELETE', deleted_metadata_file_count=0)
+            return {'job': job, 'deletable_metadata_locations': [], 'deletable-object-locations': record['objects'],
+                    'audit-events': [dict(action=action) for action in record['actions']],
+                    'object-cleanup-reports': [dict(object_location=k, state='DELETED', reasons=['DELETED_BY_MAINTENANCE'])
+                                               for k in record['deleted']]}
+
+        released = data['released']
+        stale = {'error': {'type': 'CommitFailedException'}}
+        queued = report(fresh)
+        scheduled = dict(scheduler=dict(status='QUEUED'), report=queued)
+        completed = report(done)
+        completed['audit-events'][-1].update(done['event'])
+        replies = [stale, released, scheduled, queued] + [completed] * 5 + [released]
+        with patch.object(automatic, 'rest', side_effect=replies) as invoke, patch.object(takeover, 'rest', invoke):
+            automatic.retry_released(None, data, path, released)
+        claims = [args.args[3] for args in invoke.call_args_list if args.args[1] == path + 'worker/run']
+        self.assertEqual(claims, [automatic.claim('job', 3)] + [scheduler.condition(phase, 'replacement')] * 2)
+        self.assertEqual(data['completed']['deleted'], [key])
+        self.assertEqual(invoke.call_args_list[-1].args[1], path + 'jobs/job')
+        for reasons in ([], ['DELETED_BY_MAINTENANCE']):
+            wrong = report(done)
+            wrong['object-cleanup-reports'].append(dict(object_location='unrelated.parquet', state='DELETED', reasons=reasons))
+            with self.subTest(reasons=reasons), self.assertRaises(SmokeFailure):
+                takeover.capture(wrong, data)
+        for change in ({'job_id': 'job'}, {'objects': [key, 'unrelated.parquet']}, {'worker_id': 'already-running'},
+                       {'started_at': stamp(1)}, {'finished_at': stamp(2)}, {'failure_reason': 'failed'}):
+            wrong = report(dict(fresh, **change))
+            with self.subTest(change=change), patch.object(automatic, 'rest', side_effect=[
+                    stale, released, dict(scheduled, report=wrong), wrong]) as invoke, patch.object(takeover, 'rest', invoke):
+                with self.assertRaises(SmokeFailure):
+                    automatic.retry_released(None, data, path, released)
+                self.assertEqual(invoke.call_count, 4)
+
+    def test_automatic_quarantine_preserves_the_exhausted_job_and_requires_a_fresh_claim(self):
         data = automatic_fixture()
         calls = data['requests']
         self.assertTrue(automatic.complete(data, calls))
         first, last = data['attempts']
         for row, edit in [(first['failed'], {'next-retry-after': stamp(7)}), (last['failed'], dict(quarantined_object_count=0)),
                           (last['running'], dict(attempt=1)), (data['completed'], dict(job_id='new')),
+                          (data[automatic.RESCHEDULE], dict(job_id='job')), (data[automatic.RESCHEDULE], dict(objects=['other'])),
+                          (data['completed'], dict(attempt=3)), (data['completed'], dict(deleted=['other'])),
+                          (data[automatic.RESCHEDULE], dict(worker_id='already-running')),
+                          (data['released'], dict(started_at=stamp(1))), (data['released'], dict(worker_id='other')),
+                          (data['released']['event'], dict(action='QUARANTINE_RELEASE')),
+                          (data['completed']['event'], dict(actor='OPERATOR', action='WORKER_FAILED')),
                           (data['completed'], dict(quarantined_object_count=7)),
+                          (calls[-2], dict(path=calls[-3]['path'])),
+                          (calls[-7], dict(request_sha256=heartbeat.digest(automatic.claim('job', 3)))),
+                          (calls[-11], dict(status=200, error_type=None)),
                           (data['completed']['event'], {'after-quarantined-object-count': 1}),
                           (data['released'], dict(attempt=1)), (data, dict(fixture=dict(injected_digest='abc'))),
                           (data['isolation'], dict(active=False)), (data['moves'][0], dict(drives=3)),

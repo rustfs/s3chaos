@@ -115,6 +115,23 @@ class RebuildTests(unittest.TestCase):
             report = archive(BuildCatalog, case=compaction.BUILD)
         self.assertTrue(compaction.complete(report), (report.get("failure"), list(report["checks"])[-5:]))
 
+        def no_btree(host, cancelled, old, scalar):
+            return None if scalar else detect(host, cancelled, old, scalar)
+
+        with patch.object(rebuild, "detect", no_btree), patch.object(rebuild.time, "sleep", side_effect=lambda _: sleep(.001)):
+            failed = archive(BuildCatalog, case=compaction.BUILD)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["failure"]["kind"], "BTree")
+        self.assertEqual(failed["checks"]["sq-btree-in-progress"]["status"], "failed")
+        self.assertGreater(failed["checks"]["sq-btree-in-progress"]["result"]["samples"], 0)
+
+        with patch.object(storage, "log_events", return_value=[]), patch.object(
+                rebuild.time, "sleep", side_effect=lambda _: sleep(.001)):
+            failed = archive(BuildCatalog, case=compaction.BUILD)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["checks"]["initial-trace"]["status"], "failed")
+        self.assertEqual(failed["checks"]["shutdown"]["status"], "passed")
+
         class EarlyFailure(BuildCatalog):
             def stop(self, members, abrupt):
                 record = super().stop(members, abrupt)

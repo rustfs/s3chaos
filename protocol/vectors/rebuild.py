@@ -85,7 +85,7 @@ def detect(host, cancelled, old, scalar):
             return dict(pid=pid, observed_ns=observed, paused_ns=time.time_ns(), uuid=marker.parent.parent.name,
                         files=storage.inventory(host), pending=compaction.inventory(host))
         cancelled.wait(.002)
-    require(False, "No new index file appeared during maintenance", kind="BTree" if scalar else "ANN")
+    return None
 
 
 def during(a, host, stage, target, rows, previous, pids, scalar):
@@ -112,6 +112,10 @@ def during(a, host, stage, target, rows, previous, pids, scalar):
                     require(False, "Missing physical index activity")
             finally:
                 cancelled.set()
+        if record is None:
+            kind = "BTree" if scalar else "ANN"
+            a.data["checks"][key] = dict(status="failed", result=dict(kind=kind, samples=len(watched)))
+            require(False, "No new index file appeared during maintenance", kind=kind)
         record["samples"] = len(watched)
     else:
         record = a.data["checks"][key]["result"]
@@ -235,6 +239,7 @@ def cold_trace(a, host, label, *, scalar=False):
     else:
         events = a.data["checks"][key]["result"]
     save(a, key, events)
+    a.checks[key]["status"] = "failed"
     marker = a.checks[label+"-generation"]["result"]["btree" if scalar else "vector"]
     kind = "BTree" if scalar else ("IVF_SQ" if label in BTREE_PHASES else "IVF_FLAT")
     require(len(events) == 2, "Expected one cold index opening and one execution plan", phase=label, kind=kind)
@@ -247,6 +252,7 @@ def cold_trace(a, host, label, *, scalar=False):
     execution = lance_evidence.plan_event(plan, 1, end)
     require(execution["scalar" if scalar else "ann"] and execution["indices_loaded"] == 1
             and execution["parts_loaded"] > 0, "No matching physical index in the cold request", phase=label, kind=kind)
+    a.checks[key]["status"] = "passed"
 
 
 def exercise(a, host=None):

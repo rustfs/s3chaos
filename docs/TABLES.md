@@ -90,7 +90,10 @@ Use the four-node `heartbeat` case to renew a lease during a maintenance run.
   records any deletion failure separately from the original race failure.
 * `maintenance` expires the older snapshot and reads the shared files through
   the retained snapshot. Committed compaction must produce fewer files with
-  unchanged contents, usable manifest URIs and preserved history.
+  unchanged contents, usable manifest URIs and preserved history. This case,
+  `compaction` and `mixed-commits` accept absolute S3 manifest locations in
+  the table's metadata directory or the catalog metadata directory for that
+  table. Relative object keys fail before PyIceberg can open a local file.
 
 ## Four-node catalog administration
 
@@ -242,6 +245,12 @@ done
   partition specifications, and race a rewrite against an append. Check
   each resulting manifest path, retained snapshots and visible rows from
   independent clients. A successful maintenance response alone cannot pass.
+  When PyIceberg 0.12 rejects an absent Avro codec, a separate read uses
+  Avro's default `null` codec for missing declarations only. For a rewritten
+  snapshot with position deletes, the report compares all visible rows,
+  records missing or changed IDs and extra row counts, and checks the
+  untouched file and its delete file. The diagnostic leaves stored bytes
+  unchanged and the native reader failure still fails the case.
 * `namespace-races` stages a table without committing it. Other clients
   must see only the original table. Two concurrent creates then compete for
   that name. The test writes to the winning table, checks failed attempts
@@ -471,6 +480,10 @@ done
   Each publication referencing a missing file must fail
   without advancing the pointer. The worker restores each file and checks
   the retry against the original request body and the new process lifetime.
+  The metadata-only update retains the existing snapshot. Check its planned
+  files and the missing object's absence independently of the failed scan.
+  RustFS 23bb12f validates changed snapshots and can publish this update
+  while an unchanged snapshot has an unreadable data file.
 * `file-cleanup` and `staged-cleanup` wait for the server's actual safety
   interval before running a delete worker. Allow at least 16 minutes each
   with a 900-second interval. The cases verify files that became referenced
@@ -540,9 +553,17 @@ Allow at least 1,200 seconds each for `tables-catalog-retirement` and `tables-un
 Use a disposable deployment for `tables-fresh-bucket`. It checks 204 and
 404 responses from competing deletes on a separate empty bucket. While a
 custom warehouse still has protected table and view metadata, both deletes
-must return nonempty conflicts. After confirming an empty catalog, the
-worker requests catalog cleanup, re-enables a successfully retired bucket
-and verifies native deletion. A retained warehouse fails the cleanup check.
+must return nonempty conflicts. After removing registrations, the worker
+requests `cleanup=true`, records recognized refusal reasons and checks the
+bucket identity and enabled state on successful disablement and re-enablement.
+Final cleanup requires native deletion (204) and confirmed absence (404).
+
+[RustFS 23bb12f catalog cleanup](https://github.com/rustfs/rustfs/blob/23bb12f5ab4af57800b001cf167566be94ef99a9/docs/operations/s3-tables-catalog-lifecycle.md#clean-up-deleted-empty-tables)
+requires publication fences across the deployment and only accepts metadata
+from empty tables in the default warehouse. The custom location, snapshots
+and views in this case exceed that scope. A retained bucket fails cleanup.
+`tables-catalog-retirement` verifies successful removal in a default warehouse
+after reclaiming retired metadata and removing the owned data files.
 
 ### Maintenance across dedicated hosts
 
@@ -615,8 +636,10 @@ is unchanged. All four hosts read the original snapshots and rows.
   the same job. The case queries running and failed states, checks retry
   backoff and inspects the scheduler's quarantine count. After restoring
   the metadata it checks the candidate bytes, pre-decision rejection and
-  the operator's RETRY. Success requires automatic quarantine, audit
-  continuity, a successful retry on that job and exactly one deletion.
+  the operator's RETRY. The original job must enter quarantine, retain its
+  audit history and reject a third claim even after release. The scheduler
+  must queue a new job for the same Parquet file. Its first claim deletes
+  only that file. Replaying the claim must leave both job reports unchanged.
   RustFS `23bb12f` supports [operator actions on an existing quarantine](https://github.com/rustfs/rustfs/blob/23bb12f5ab4af57800b001cf167566be94ef99a9/docs/architecture/s3-tables-support-matrix.md#L157-L159).
   [Exhausting a retry budget](https://github.com/rustfs/rustfs/blob/23bb12f5ab4af57800b001cf167566be94ef99a9/crates/table-catalog/src/maintenance/worker.rs#L207-L225)
   clears the next retry time and leaves the quarantine count at zero.

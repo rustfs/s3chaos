@@ -50,10 +50,18 @@ def check(node, state, f, label, method, body, before):
     if after == before and label in ('manifest', 'new_parquet'):
         catalog.check_history(catalog.load(node, f), f)
     if label == 'parquet':
+        table = catalog.load(node, f)
+        outcome['snapshot_id'] = table.current_snapshot().snapshot_id
+        previous, current = f['history']
+        target, = set(current['files']) - set(previous['files'])
+        planned = list(table.scan().plan_files())
+        require(outcome['snapshot_id'] == current['id'] and table.metadata_location == after['metadata-location']
+                and len(planned) == len(current['files'])
+                and {t.file.file_path: t.file.record_count for t in planned} == current['files'],
+                'Unexpected snapshot, pointer or file references')
+        require(not table.io.new_input(target).exists(), 'The referenced Parquet file is still present')
+        outcome['missing_file'] = target
         try:
-            table = catalog.load(node, f)
-            outcome['snapshot_id'] = table.current_snapshot().snapshot_id
-            require(outcome['snapshot_id'] == f['history'][-1]['id'], 'Unexpected snapshot changed')
             table.scan().to_arrow()
         except OSError as exc:
             outcome['scan'] = type(exc).__name__
@@ -99,8 +107,10 @@ def republish(node, host, state, f):
     base = f['namespace'] + '/tables/events/'
     # Only a metadata-only change can be rolled back online.
     metadata = catalog.owned_metadata(table, f)
+    snapshots = table.snapshots()
     with table.transaction() as tx:
         tx.set_properties({'s3chaos-revision': f['run_id']})
+    require(table.snapshots() == snapshots, 'Property update changed an existing snapshot')
     original = catalog.rest(node, base + 'metadata-location')
     f['revision'] = original['metadata-location']
     catalog.rest(node, base + 'catalog/rollback', 'POST',
@@ -258,6 +268,7 @@ def complete(data, history):
                 'Missing unchanged snapshot evidence')
         verify_publications(data, history)
         item, = set(b['history'][1]['files']) - set(b['history'][0]['files'])
+        require(data['checks']['parquet']['missing_file'] == item, 'Wrong missing file on the retained snapshot')
         targets = (data['staged'],)*2 + (data['new_parquet'],)*2 + (item,)*2
         for i, (move, uri) in enumerate(zip(data['moves'], targets, strict=True)):
             if (move['action'] != ('restore' if i % 2 else 'remove') or move['key'] != uri[5:] or move['drives'] != 4

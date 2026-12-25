@@ -152,12 +152,46 @@ class StorageTests(unittest.TestCase):
             events = list(cold_events(host))
             yield from events[:-1]
 
+        def swapped_openings(host):
+            for event in cold_events(host):
+                if event.get("index_type") in ("IVF_SQ", "BTree"):
+                    event["index_type"] = "IVF_SQ" if event["index_type"] == "BTree" else "BTree"
+                yield event
+
+        failed = archive(logs=swapped_openings)
+        self.assertEqual(failed["failure"]["observations"],
+                         ["missing cold IVF_SQ observation", "missing cold BTree observation"])
+        self.assertEqual(failed["checks"]["trace"]["status"], "failed")
+        self.assertFalse(storage.complete(failed))
+
+        def missing_scalar_parts(host):
+            for event in cold_events(host):
+                if event.get("plan_summary") == "ScalarIndex":
+                    event["parts_loaded"] = 0
+                yield event
+
+        failed = archive(logs=missing_scalar_parts)
+        self.assertEqual(failed["failure"]["observations"], ["missing cold BTree observation"])
         failed = archive(logs=lost_plan)
         self.assertEqual(failed["failure"]["observations"], ["missing or ambiguous ANN plan for sq-cold recall samples"])
+        self.assertEqual(failed["checks"]["trace"]["status"], "failed")
         failed = archive(logs=stale)
         self.assertEqual(failed["failure"]["observations"], ["missing cold IVF_SQ observation"])
         self.assertEqual(failed["checks"]["physical-reclamation"]["result"], True)
         self.assertEqual(failed["checks"]["after-retirement-0-query"]["status"], "passed")
+        inventory = storage.inventory
+
+        def changed_files(host):
+            files = inventory(host)
+            if host.phase == "read-sq":
+                files[0]["sha256"] = "e"*64
+            return files
+
+        with patch.object(storage, "inventory", changed_files):
+            failed = archive()
+        self.assertEqual(failed["failure"]["observations"], ["sq four-disk metadata"])
+        self.assertEqual(failed["checks"]["sq-persistent-files"], dict(status="failed", result=False))
+        self.assertEqual(failed["checks"]["trace"]["status"], "passed")
         real_score = storage.score
 
         def low_recall(*args):
@@ -222,6 +256,14 @@ class StorageTests(unittest.TestCase):
         self.assertTrue(result["fewer_objects_on_all_disks"])
         self.assertEqual(len(result["samples"]), 3)
         self.assertTrue(result["complete"])
+        self.assertEqual(data["checks"]["retirement-progress"]["status"], "passed")
+        with patch.object(storage, "remaining", return_value=dict(object_types={}, pending_records=1)):
+            failed = archive()
+        self.assertEqual(failed["failure"]["observations"], ["old bucket retirement records still pending"])
+        self.assertEqual(failed["checks"]["physical-reclamation"], dict(status="failed", result=False))
+        self.assertEqual(failed["checks"]["retirement-progress"]["status"], "failed")
+        self.assertFalse(failed["checks"]["retirement-progress"]["result"]["complete"])
+        self.assertEqual(failed["checks"]["trace"]["status"], "passed")
         changed = deepcopy(data)
         changed["checks"]["retirement-2-objects"]["result"][0]["pending_records"] = 1
         self.assertFalse(storage.complete(changed))

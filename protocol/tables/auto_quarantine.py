@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from protocol.cross_node import OWNER, client, require
 from protocol.s3 import restart as private_server
-from . import catalog, commits, discovery, heartbeat, quarantine, records, restart, scheduler
+from . import catalog, commits, discovery, heartbeat, quarantine, records, restart, scheduler, worker_takeover
 from .buckets import finish_mutation
 from .catalog import rest
 from .evidence import http_receipts, two_snapshot_history
@@ -22,6 +22,7 @@ POLICY = {'quarantine-enabled': True, 'quarantine-retention-seconds': 3600,
           'delete-enabled': True, 'retain-recent-metadata-files': 0, 'background-enabled': True, 'worker-paused': False}
 QUEUE = {'scheduler-id': 'exhaust'}
 RETRY = quarantine.command('RETRY')
+RESCHEDULE = 'operator-retry'
 
 
 def claim(identifier, number):
@@ -141,6 +142,36 @@ def exhaust(node, peer, data, path, queued):
     return last
 
 
+def check_replacement(data):
+    fresh = data[RESCHEDULE]
+    require(re.fullmatch('[a-zA-Z0-9_-]+', fresh['job_id']) and fresh['job_id'] != data['job_id']
+            and fresh['scheduler-id'] == RESCHEDULE and fresh['status'] == 'QUEUED' and fresh['attempt'] == 0
+            and all(fresh[k] is None for k in ('worker_id', 'started_at', 'finished_at', 'failure_reason'))
+            and fresh['actions'] == ['PLANNED', 'SCHEDULER_QUEUED'] and fresh['deleted'] == []
+            and fresh['deleted_object_count'] == 0 and fresh['objects'] == [data['key']],
+            'replacement DELETE changed job identity, initial state or file scope')
+
+
+def retry_released(node, data, path, released):
+    identifier = data['job_id']
+    named = path + 'jobs/' + identifier
+    # RETRY clears quarantine, but it does not replenish the original job's attempt budget.
+    stale = rest(node, path + 'worker/run', 'POST', claim(identifier, 3), status=409)
+    require(stale['error']['type'] == 'CommitFailedException' and rest(node, named) == released,
+            'exhausted attempt was accepted after release')
+    successor = worker_takeover.queue(node, data, path, RESCHEDULE)
+    check_replacement(data)
+    request = scheduler.condition(RESCHEDULE, successor)
+    completed = rest(node, path + 'worker/run', 'POST', request)
+    data['completed'] = worker_takeover.capture(completed, data)
+    job = completed['job']
+    data['completed'].update(quarantined_object_count=job['quarantined_object_count'],
+                             event=completed['audit-events'][-1])
+    require(rest(node, path + 'worker/run', 'POST', request) == completed
+            and all(rest(node, path + 'jobs/' + k) == completed for k in (successor, 'current', 'latest'))
+            and rest(node, named) == released, 'operator retry changed the old report or was executed twice')
+
+
 def retry(node, data, path, last, payload):
     from .file_cleanup import object_call
 
@@ -158,21 +189,17 @@ def retry(node, data, path, last, payload):
         if not data['isolation']['active']:
             refusal = rest(node, named + '/quarantine', 'POST', RETRY, status=409)['error']
             data['retry_rejection'] = dict(status=409, reason=refusal.get('message') == quarantine.NO_QUARANTINE)
-            require(refusal['type'] == 'CommitFailedException' and rest(node, named) == last, 'unexpected retry rejection')
+            require(refusal['type'] == 'CommitFailedException' and data['retry_rejection']['reason']
+                    and rest(node, named) == last, 'unexpected retry rejection')
             raise SmokeFailure('DELETE failed twice with one eligible object but the scheduler did not quarantine it')
         action = rest(node, named + '/quarantine', 'POST', RETRY)
         released = action['report']
         data['released'] = summary(data, released)
-        require(action['action'] == 'RETRY' and not action['scheduler']['quarantine']['active']
+        require(action['action'] == 'RETRY' and action['scheduler']['status'] == 'READY'
+                and not action['scheduler']['quarantine']['active']
                 and released['audit-events'][:-1] == last['audit-events'] and rest(node, named) == released,
                 'operator retry lost job history')
-        request = claim(identifier, 3)
-        completed = rest(node, path + 'worker/run', 'POST', request)
-        data['completed'] = summary(data, completed)
-        require(completed['audit-events'][:-2] == released['audit-events']
-                and rest(node, path + 'worker/run', 'POST', request) == completed
-                and all(rest(node, path + 'jobs/' + k) == completed for k in (identifier, 'current', 'latest')),
-                'operator retry executed more than once or changed the original job')
+        retry_released(node, data, path, released)
         object_call(data, s3, 'get_object', data['key'], 404)
     commits.readback([node], data)
     verify(data)
@@ -246,6 +273,8 @@ def verify(data):
         require(row['status'] == 'FAILED' and row['attempt'] == i and row['worker_id'] == claim(identifier, i)['worker-id']
                 and row['job_id'] == identifier and row['actions'] == actions and row['failure_reason'] == reason(data)
                 and row['deleted_object_count'] == 0 and row['quarantined_object_count'] == i - 1
+                and row['event']['actor'] == 'WORKER' and row['event']['action'] == 'WORKER_FAILED'
+                and row['event']['timestamp'] == row['finished_at']
                 and row['event']['after-quarantined-object-count'] == i - 1
                 and heartbeat.timestamp(row['started_at']) <= heartbeat.timestamp(row['finished_at']),
                 'wrong failure or missing quarantine audit')
@@ -257,17 +286,28 @@ def verify(data):
                                           retention_seconds=3600, quarantined_object_count=1), 'missing automatic quarantine')
     actions.append('QUARANTINE_RETRY')
     require(released['job_id'] == identifier and released['actions'] == actions and released['event']['actor'] == 'OPERATOR'
+            and all(released[k] == last[k] for k in ('worker_id', 'started_at', 'finished_at'))
+            and released['event']['action'] == 'QUARANTINE_RETRY'
+            and released['failure_reason'] == 'maintenance quarantine released for retry by operator: ' + RETRY['reason']
             and released['event']['reason'] == RETRY['reason'] and released['event']['before-quarantined-object-count'] == 1
             and released['event']['after-quarantined-object-count'] == released['quarantined_object_count'] == 0
             and released['attempt'] == 2 and released['status'] == 'FAILED'
-            and completed['actions'] == actions + ['WORKER_STARTED', 'WORKER_SUCCEEDED']
-            and completed['job_id'] == identifier and completed['status'] == 'SUCCESSFUL'
-            and completed['worker_id'] == claim(identifier, 3)['worker-id'] and completed['attempt'] == 3
+            and released['next-retry-after'] is None and released['deleted_object_count'] == 0
+            and heartbeat.timestamp(last['finished_at']) <= heartbeat.timestamp(released['event']['timestamp']),
+            'operator retry changed the exhausted job')
+    check_replacement(data)
+    fresh = data[RESCHEDULE]
+    require(all(fresh[k] == completed[k] for k in ('job_id', 'scheduler-id', 'scheduled-at', 'objects'))
+            and completed['event']['actor'] == 'WORKER' and completed['event']['action'] == 'WORKER_SUCCEEDED'
+            and completed['event']['timestamp'] == completed['finished_at']
+            and completed['actions'] == fresh['actions'] + ['WORKER_STARTED', 'WORKER_SUCCEEDED']
+            and completed['status'] == 'SUCCESSFUL' and completed['worker_id'] == RESCHEDULE
+            and completed['attempt'] == 1 and completed['deleted'] == [key] and completed['deleted_object_count'] == 1
             and completed['quarantined_object_count'] == completed['event']['after-quarantined-object-count'] == 0
-            and completed['deleted_object_count'] == 1 and not completed['failure_reason']
-            and heartbeat.timestamp(last['finished_at']) <= heartbeat.timestamp(released['event']['timestamp'])
+            and not completed['failure_reason']
+            and heartbeat.timestamp(released['event']['timestamp']) <= heartbeat.timestamp(fresh['scheduled-at'])
             <= heartbeat.timestamp(completed['started_at']) <= heartbeat.timestamp(completed['finished_at']),
-            'missing successful operator retry on the original job')
+            'operator retry did not schedule and complete exactly one replacement DELETE')
     young = data['plans']['young']
     require(young['candidates'] == [key] and not young['objects'] and 1 <= young['safety'] <= 1200
             and young['at'] + young['safety'] * 10**9 < data['moves'][0]['at_ns']
@@ -394,9 +434,14 @@ def complete(data, history):
         call('GET', named)
         call('POST', ticket, RETRY)
         call('GET', named)
+        call('POST', worker, claim(identifier, 3), 409)
+        call('GET', named)
+        successor = data[RESCHEDULE]['job_id']
+        call('POST', path + 'scheduler/run', {'scheduler-id': RESCHEDULE})
+        call('GET', jobs + successor)
         for _ in range(2):
-            call('POST', worker, claim(identifier, 3))
-        for value in (identifier, 'current', 'latest'):
+            call('POST', worker, scheduler.condition(RESCHEDULE, successor))
+        for value in (successor, 'current', 'latest', identifier):
             call('GET', jobs + value)
         readback = call('GET', table)
         retry_times = [r['monotonic_end_ns'] for r in history[restored['request_start']:cursor]]

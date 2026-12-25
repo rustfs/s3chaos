@@ -112,6 +112,8 @@ def exercise(a, host=None):
             else:
                 second = a.data["processes"][1]
                 verify(second["request_start"] == len(a.data["requests"])-len(a.trace.pending))
+            require(a.data["processes"][1]["start_ns"] - expiration.receipt(a, "victim-absent")["end_ns"] >= AGE * 10**9,
+                    "Index collection restarted before the safety window elapsed")
             released = poll(a, host, "index-collection", physical, keeper, BASE[0], dataset)
             expiration.age(a, "victim-absent", "index-collection-0-live", AGE)
             snapshot(a, "sibling-after", keeper, {r["key"]: r for r in BASE}, KEYS, (0,))
@@ -131,9 +133,9 @@ def exercise(a, host=None):
         host.stop()
     result = dict(index_files_removed=released, bucket_removed=retired, original_usage=initial, remaining_usage=lower,
                   independent_before=original_usage, independent_after=final_usage)
-    expiration.save(a, "index-release", result)
-    require(released and retired and type(lower) is int and 0 <= lower < initial and final_usage == original_usage,
-            "Index or bucket was not reclaimed within its observation window, or independent usage changed", **result)
+    passed = released and retired and type(lower) is int and 0 <= lower < initial and final_usage == original_usage
+    expiration.save(a, "index-release", result, passed=passed)
+    require(passed, "Index or bucket was not reclaimed within its observation window, or independent usage changed", **result)
 
 
 def complete(data):

@@ -15,7 +15,7 @@ from .interruptions import save
 from .lance_evidence import UUID
 from .qualification import defer_interrupt, require
 from .serial_evidence import require as verify
-from .smoke import check_vectors, vector
+from .smoke import check_vectors, failure, vector
 
 
 CASE = "vectors-compaction"
@@ -202,7 +202,8 @@ def committed(host, event, control):
                 identity=erasure_set(host.nodes), pids=[n.process.pid for n in host.nodes], finished_ns=time.time_ns())
 
 
-def verify_result(a, event, result, exits):
+def publication(a, event, result):
+    a.checks["committed"]["status"] = "failed"
     startup = a.checks["startup"]["result"]
     base, before = validate_inventory(a.checks["initial"]["result"])
     settled, middle = validate_inventory(result["settled"])
@@ -230,10 +231,10 @@ def verify_result(a, event, result, exits):
         errors.append("no unambiguous final version after reserve and rewrite")
     if not refs:
         errors.append("no reference to the merged file in the newest manifest")
-    if exits:
-        errors.append("unexpected member exit")
-    require(not errors, "Incomplete compaction evidence", observations=errors, initial_version=before,
-            latest_version=after, versions=sorted(versions), merged_references=len(refs), member_failures=exits)
+    if not errors:
+        a.checks["committed"]["status"] = "passed"
+    return dict(observations=errors, initial_version=before, latest_version=after,
+                versions=sorted(versions), merged_references=len(refs))
 
 
 def readback(a, target, current):
@@ -311,6 +312,7 @@ def exercise(a, host=None):
         if not host:
             verify(a.trace.end < result["observed_ns"] < result["finished_ns"])
             a.trace.end = result["finished_ns"]
+        evidence = publication(a, event, result)
         expected = original if control else current
         # Exercise both cursors even when a server error invalidates one of them.
         first_error = None
@@ -319,16 +321,22 @@ def exercise(a, host=None):
             check_vectors("Original snapshot during file rewrite", first+rest, original)
         except Exception as exc:
             first_error = exc
+            if host:
+                a.data["checks"]["list-continuation"] = dict(status="failed", result=failure("ListVectors", exc))
         try:
             check_ranking(a, target, ranked_page, original, expected)
         except Exception as exc:
+            if host:
+                a.data["checks"]["ranked-continuation"] = dict(status="failed", result=failure("QueryVectors", exc))
             if first_error is None:
                 first_error = exc
         readback(a, target, expected)
-        if first_error is not None:
-            raise first_error
     exits = cluster.stop(a, host, result["pids"], abrupt=False)
-    verify_result(a, event, result, exits)
+    if first_error is not None:
+        raise first_error
+    if exits:
+        evidence["observations"].append("unexpected member exit")
+    require(not evidence["observations"], "Incomplete compaction evidence", member_failures=exits, **evidence)
 
 
 def complete(data):

@@ -20,7 +20,7 @@ from .test_recovery import RecoveryCatalog
 from .test_storage import DATASET, OLD, NEW
 
 
-def archive(failed_phase=None):
+def archive(failed_phase=None, *, collected=True):
     data = dict(case=index_release.CASE, status="failed", processes=[], binary_sha256="2"*64)
     host = RecoveryCatalog(None, data)
     host.start = lambda phase, **kwargs: RecoveryCatalog.start(host, phase)
@@ -53,7 +53,7 @@ def archive(failed_phase=None):
         with (patch.object(quota, "volumes", side_effect=[[OLD], [OLD, NEW]]),
               patch("protocol.oidc.access.signed", signed),
               patch.object(expiration, "objects", return_value=files), patch.object(expiration, "wait", wait),
-              patch.object(index_release, "dataset_remaining", side_effect=[[8]*4, [0]*4]),
+              patch.object(index_release, "dataset_remaining", side_effect=[[8]*4, [0 if collected else 1]*4]),
               patch.object(index_release, "bucket_remaining", return_value=removed),
               patch.object(time, "time_ns", lambda: wall()+host.offset*10**9)):
             with worker(data):
@@ -79,6 +79,12 @@ class IndexReleaseTests(unittest.TestCase):
         self.assertTrue(index_release.complete(data))
         self.assertFalse(quota.complete(data))
         self.assertEqual([p["phase"] for p in data["processes"]], list(index_release.PHASES))
+        changed = deepcopy(data)
+        changed["processes"][0]["stopped_ns"] -= 120 * 10**9
+        for key in ("start_ns", "ready_ns"):
+            changed["processes"][1][key] -= 120 * 10**9
+        self.assertTrue(index_release.recovery.windows(changed, index_release.PHASES))
+        self.assertFalse(index_release.complete(changed))
         for pos in (0, 1):
             changed = deepcopy(data)
             changed["processes"][pos]["returncode"] = 1
@@ -101,6 +107,15 @@ class IndexReleaseTests(unittest.TestCase):
             changed = deepcopy(data)
             changed["checks"][label]["result"][0]["response"]["vectors"].pop()
             self.assertFalse(index_release.complete(changed))
+
+    @patch.object(index_release, "POLLS", 1)
+    def test_retained_index_fails_even_when_the_bucket_is_reclaimed(self):
+        report = archive(collected=False)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["checks"]["index-release"]["status"], "failed")
+        self.assertFalse(report["checks"]["index-release"]["result"]["index_files_removed"])
+        self.assertTrue(report["checks"]["index-release"]["result"]["bucket_removed"])
+        self.assertEqual(report["cleanup"], "passed")
 
     def test_shutdown_failures_keep_the_collection_and_cleanup_evidence(self):
         for phase in index_release.PHASES:

@@ -11,6 +11,7 @@ from .lance_evidence import UUID
 from .qualification import require
 from .serial_evidence import require as verify
 from .smoke import check_vectors, vector
+from .storage import save
 
 
 CASE = "vectors-expiration"
@@ -36,12 +37,6 @@ def start(a, host, phase):
         p = a.data["processes"][0 if phase == "watch" else PHASES.index(phase)]
         verify(p["phase"] == phase and p["maintenance"] == enabled
                and p["request_start"] == len(a.data["requests"])-len(a.trace.pending))
-
-
-def save(a, label, result):
-    a.checks[label] = dict(status="passed", result=result)
-    if a.nodes is not None:
-        a.data["checks"][label] = a.checks[label]
 
 
 def objects(host):
@@ -136,6 +131,9 @@ def collect(a, host, target, latest, sample, root, old_files, sessions):
     original = latest.copy()
     first = a.call("active", 0, "ListVectors", active, issue="active")["vectors"]
     require(len(first) == active["maxResults"], "Incomplete protected listing")
+    final_revision = receipt(a, f"revision-{VERSIONS-1}")["end_ns"]
+    require(receipt(a, "active")["start_ns"] - final_revision >= RETENTION_AGE * 10**9,
+            "Active snapshot opened before the retention boundary")
     seen = {row["key"] for row in first}
     changed = next(key for key in latest if key not in seen)
     latest[changed] = vector(changed, [2.0, 0.0], "after-snapshot")
@@ -182,9 +180,12 @@ def collect(a, host, target, latest, sample, root, old_files, sessions):
             if host and i+1 < POLL_LIMIT:
                 time.sleep(POLL_SECONDS)
         result = publication(a, host, root, base)
-        result.update(released=released, polls=i+1, old_fragments=len(old_files & files),
+        # The final manifest inventory is newer than the last poll and must agree on removal.
+        final_files = set(a.checks["after-maintenance"]["result"]["disks"][0]["files"])
+        retained = {(slot, key) for slot, key in old_files if Path(key).name in final_files}
+        result.update(released=released and not retained, polls=i+1, old_fragments=len((old_files & files) | retained),
                       old_sessions=len(sessions & remaining))
-        save(a, "retirement", result)
+        save(a, "retirement", result, passed=result["merged"] and result["history_removed"] > 0 and result["released"])
         if host:
             a.data["maintenance_diagnostics"] = storage.diagnostics(host)
         a.call("collected", 0, "ListVectors", dict(target, maxResults=PAGE, **READ), 400, resume="open")
@@ -247,7 +248,7 @@ def exercise(a, host=None, *, watch=False):
         host.stop()
     if watch:
         return
-    require(result["merged"] and result["history_removed"] > 0 and result["released"],
+    require(a.checks["retirement"]["status"] == "passed",
             "Incomplete merge, history retirement or orphan reclamation", **result)
 
 

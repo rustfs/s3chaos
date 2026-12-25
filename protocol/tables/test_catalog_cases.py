@@ -272,11 +272,29 @@ class CatalogCases(TestCase):
                  for method, path in [('GET', '/iceberg/v1/owned/namespaces'),
                                       ('DELETE', '/iceberg/v1/buckets/owned'),
                                       ('PUT', '/iceberg/v1/buckets/owned')]]
+        calls[1].update(cleanup_requested=True, enabled=False)
+        calls[2].update(enabled=True)
         data = dict(warehouse='owned', retirement=dict(catalog_cleanup=calls))
         fresh_bucket.verify_retirement(data)
-        for records in (calls[::-1], calls[:-1], [calls[0], dict(calls[1], status=400), calls[2]]):
+        for records in (calls[::-1], calls[:-1], [calls[0], dict(calls[1], status=400), calls[2]],
+                        [calls[0], dict(calls[1], cleanup_requested=False), calls[2]],
+                        [calls[0], dict(calls[1], enabled=True), calls[2]],
+                        [calls[0], calls[1], dict(calls[2], enabled=None)]):
             with self.assertRaises(SmokeFailure):
                 fresh_bucket.verify_retirement(dict(data, retirement=dict(catalog_cleanup=records)))
+
+    def test_bucket_cleanup_records_known_guards_and_checks_the_bucket_identity(self):
+        for guard in ('empty table bucket cleanup requires publication fences on every cluster node',
+                      'empty table cleanup requires the default tables/<table-id> warehouse location',
+                      'empty table cleanup requires metadata field snapshots to be empty', 'unknown'):
+            reply = SimpleNamespace(json=lambda: {'error': {'message': guard + ' private details'}})
+            self.assertEqual(fresh_bucket.cleanup_reason(reply), 'unclassified' if guard == 'unknown' else guard)
+        for enabled in (True, False, 'false'):
+            value = {'warehouse': 'owned', 'table-bucket': 'owned', 'enabled': enabled}
+            reply = SimpleNamespace(json=lambda: value)
+            self.assertIs(fresh_bucket.bucket_state(reply, 'owned'), enabled if type(enabled) is bool else None)
+            value['warehouse'] = 'another'
+            self.assertIsNone(fresh_bucket.bucket_state(reply, 'owned'))
 
     def test_populated_table_history_needs_all_snapshots_and_owned_keys(self):
         data = fixture()

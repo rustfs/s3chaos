@@ -141,7 +141,7 @@ class PrivateServer:
         self.launched_ns = time.time_ns()
         entry = dict(phase=label, request_start=len(self.report["requests"]), start_ns=self.launched_ns)
         stderr = subprocess.DEVNULL
-        if self.report["case"] in ("vectors-index-release", "vectors-storage", "vectors-expiration"):
+        if self.report["case"] in ("vectors-index-release", "vectors-storage", "vectors-expiration", "vectors-session-retention"):
             stderr = self.stack.enter_context((self.root / "rustfs.stderr").open("wb"))
         self.process = self.stack.enter_context(server(self.binary, self.root, self.endpoint.removeprefix("http://"),
                                                        self.disks, settings, stderr=stderr))
@@ -458,9 +458,12 @@ def windows(data, phases):
         for i, record in enumerate(records):
             phase = phases[i]
             stop = records[i+1]["request_start"] if i+1 < len(records) else len(data["requests"])
-            calls = data["requests"][record["request_start"]:stop]
-            verify(calls and type(record["pid"]) is int and record["pid"] > 0
-                   and record["returncode"] == (-signal.SIGKILL if phase == "initial" else 0)
+            start = record["request_start"]
+            verify(type(start) is int and type(stop) is int and 0 <= start < stop <= len(data["requests"])
+                   and (i != 0 or start == 0))
+            calls = data["requests"][start:stop]
+            verify(type(record["pid"]) is int and record["pid"] > 0
+                   and type(record["returncode"]) is int and record["returncode"] == (-signal.SIGKILL if phase == "initial" else 0)
                    and previous < record["start_ns"] < record["ready_ns"] <= calls[0]["start_ns"]
                    and calls[-1]["end_ns"] < record["stopped_ns"] and record["phase"] == phase)
             if "stop_requested_ns" in record or "signal" in record:

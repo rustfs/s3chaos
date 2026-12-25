@@ -93,20 +93,69 @@ def archive(backend_type=RewriteCatalog, case=compaction.CASE):
 class CompactionTests(unittest.TestCase):
     @patch.object(compaction, "BATCH", 18)
     def test_listing_error_preserves_ranked_continuation_and_current_reads(self):
-        call = activity.Activity.call
+        class FailedListing(RewriteCatalog):
+            def __call__(self, **event):
+                if event["model"].name == "ListVectors" and "nextToken" in json.loads(event["params"]["body"]):
+                    return SimpleNamespace(status_code=500), dict(Error={"Code": "InternalServerException"},
+                        ResponseMetadata=dict(HTTPStatusCode=500, RequestId="listing-error", RetryAttempts=0))
+                return super().__call__(**event)
 
-        def fail_listing(a, label, *args, **kwargs):
-            if label == "last":
-                raise ValueError("list cursor failed")
-            return call(a, label, *args, **kwargs)
+            def stop(self, members, abrupt):
+                record = super().stop(members, abrupt)
+                if not abrupt:
+                    record["members"][1].update(returncode=1, shutdown_errors=["StorageUnavailable"])
+                return record
 
-        with patch.object(activity.Activity, "call", fail_listing):
-            report = archive()
+        report = archive(FailedListing)
         self.assertEqual(report["status"], "failed")
         self.assertFalse(compaction.complete(report))
-        self.assertEqual(report["failure"]["error"], "ValueError")
+        self.assertEqual(report["failure"]["http_status"], 500)
+        self.assertEqual(report["failure"]["request_id"], "listing-error")
+        self.assertEqual(report["checks"]["list-continuation"]["status"], "failed")
+        self.assertEqual(report["checks"]["committed"]["status"], "passed")
+        self.assertEqual(report["checks"]["shutdown"]["status"], "failed")
+        shutdown = report["checks"]["shutdown"]["result"]
+        self.assertEqual(shutdown["members"][1]["shutdown_errors"], ["StorageUnavailable"])
+        self.assertGreater(shutdown["start_ns"], report["requests"][-1]["end_ns"])
+        self.assertEqual(report["cleanup"], "passed")
         for label in ("ranked-last", "ranked-current", "all-2", "nearest-3"):
             self.assertIn(label, report["checks"])
+
+        with patch.object(compaction, "check_ranking", side_effect=ValueError("query cursor failed")):
+            both = archive(FailedListing)
+        self.assertEqual(both["failure"]["request_id"], "listing-error")
+        self.assertEqual(both["checks"]["ranked-continuation"]["status"], "failed")
+        self.assertEqual(both["checks"]["shutdown"]["status"], "failed")
+
+        class CleanupError(FailedListing):
+            def execute(self, op, body, url):
+                return 409 if op == "DeleteVectorBucket" else super().execute(op, body, url)
+
+        failed = archive(CleanupError)
+        self.assertEqual(failed["cleanup"], "failed")
+        self.assertEqual(failed["checks"]["list-continuation"]["result"]["request_id"], "listing-error")
+        self.assertNotIn("shutdown", failed["checks"])
+        self.assertEqual(failed["checks"]["committed"]["status"], "passed")
+        committed = compaction.committed
+        with patch.object(compaction, "committed", lambda *args: dict(committed(*args), references=[])):
+            failed = archive(CleanupError)
+        self.assertEqual(failed["cleanup"], "failed")
+        self.assertEqual(failed["checks"]["committed"]["status"], "failed")
+        self.assertEqual(failed["checks"]["list-continuation"]["result"]["request_id"], "listing-error")
+
+    @patch.object(compaction, "BATCH", 18)
+    def test_missing_reference_fails_publication_even_with_a_clean_stop(self):
+        committed = compaction.committed
+
+        def missing_reference(*args):
+            return dict(committed(*args), references=[])
+
+        with patch.object(compaction, "committed", missing_reference):
+            report = archive()
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["checks"]["committed"]["status"], "failed")
+        self.assertEqual(report["checks"]["shutdown"]["status"], "passed")
+        self.assertEqual(report["failure"]["merged_references"], 0)
 
     @patch.object(compaction, "BATCH", 18)
     def test_merged_file_and_recovered_rows(self):

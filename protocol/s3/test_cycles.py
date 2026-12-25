@@ -14,7 +14,7 @@ from uuid import uuid4
 from botocore.awsrequest import AWSResponse
 
 from protocol.cross_node import SmokeFailure
-from protocol.s3 import cycles, interruptions, pages, restart, sessions
+from protocol.s3 import buckets, cycles, interruptions, pages, restart, sessions
 from protocol.s3.fixture import Node, checksum
 
 NODES = ['http://node1.test:9000', 'http://node2.test:9000']
@@ -46,6 +46,42 @@ class CycleTests(unittest.TestCase):
         node = Node(endpoint, self.bucket, 'us-east-1', append, **options)
         self.stack.enter_context(closing(node.client))
         return node
+
+    def test_bucket_setting_receipts_capture_real_sdk_fields_and_replay_without_sleep(self):
+        from .evidence import check_nodes
+
+        values = {
+            'website': [None, '<WebsiteConfiguration><IndexDocument><Suffix>index.html</Suffix></IndexDocument></WebsiteConfiguration>',
+                        None, '<Error><Code>NoSuchWebsiteConfiguration</Code></Error>'],
+            'accelerate': [None, '<AccelerateConfiguration><Status>Enabled</Status></AccelerateConfiguration>'],
+            'payment': [None, '<RequestPaymentConfiguration><Payer>BucketOwner</Payer></RequestPaymentConfiguration>',
+                        '<RequestPaymentConfiguration><Payer>Requester</Payer></RequestPaymentConfiguration>', None],
+            'notification': [None, '<NotificationConfiguration><EventBridgeConfiguration/></NotificationConfiguration>',
+                             None, '<NotificationConfiguration/>'],
+        }
+        nodes = [self.node(n) for n in NODES]
+        self.data.update(case='s3-bucket')
+
+        def send(request):
+            value = responses.pop(0)
+            self.assertEqual(request.method == 'GET', value is not None)
+            self.assertEqual(urlsplit(request.url).netloc, urlsplit(NODES[-1 if value else 0]).netloc)
+            body = (value or '').encode()
+            status = 404 if body.startswith(b'<Error>') else 204 if request.method == 'DELETE' else 200
+            return AWSResponse(request.url, status, {'x-amz-request-id': uuid4().hex}, Raw(body))
+
+        for step, responses in values.items():
+            with self.subTest(step=step), patch('botocore.httpsession.URLLib3Session.send', side_effect=send):
+                self.calls.clear()
+                row = dict(name='bucket/' + step)
+                with patch.object(buckets.time, 'sleep'):
+                    buckets.bucket_setting(cycles.Flow(NODES, self.bucket, row, nodes=nodes), step)
+                self.assertEqual(responses, [])
+                self.assertTrue(all(call['signed'] and call['input_sha256'] for call in self.calls))
+                with patch.object(buckets.time, 'sleep', side_effect=AssertionError('offline replay waited')):
+                    self.assertTrue(check_nodes(self.data, row, self.calls))
+                with patch.dict(self.calls[1], response={'Payer': 'unknown'}), self.assertRaises((SmokeFailure, StopIteration)):
+                    check_nodes(self.data, row, self.calls)
 
     def test_log_cleanup_batches_match_the_returned_inventory(self):
         from .evidence import log_cleanup_page

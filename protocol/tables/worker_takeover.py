@@ -60,8 +60,12 @@ def capture(report, data):
             and job['operation'] == 'DELETE' and job['deleted_metadata_file_count'] == 0
             and re.fullmatch('[a-zA-Z0-9_-]+', job['job_id']) and not report['deletable_metadata_locations'],
             'unexpected DELETE scope')
-    deleted = [r['object_location'] for r in report['object-cleanup-reports']
-               if r['state'] == 'DELETED' and 'DELETED_BY_MAINTENANCE' in r['reasons']]
+    deleted = []
+    for item in report['object-cleanup-reports']:
+        if item['state'] == 'DELETED':
+            require('DELETED_BY_MAINTENANCE' in item['reasons'], 'unattributed file deletion')
+            deleted.append(item['object_location'])
+    require(len(deleted) == job['deleted_object_count'], 'inconsistent file deletion count')
     return {k: job[k] for k in ('job_id', 'scheduler-id', 'scheduled-at', 'worker_id', 'attempt', 'status',
             'started_at', 'finished_at', 'failure_reason', 'deleted_object_count')} | {
         'actions': [e['action'] for e in report['audit-events']], 'deleted': sorted(deleted),

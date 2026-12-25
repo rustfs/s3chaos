@@ -50,8 +50,8 @@ def start(a, host, phase):
                and record["request_start"] == len(a.data["requests"]) - len(a.trace.pending))
 
 
-def save(a, label, result):
-    a.checks[label] = dict(status="passed", result=result)
+def save(a, label, result, *, passed=True):
+    a.checks[label] = dict(status="passed" if passed else "failed", result=result)
     if a.nodes is not None:
         a.data["checks"][label] = a.checks[label]
 
@@ -137,10 +137,9 @@ def neighbors(a, target, label, rows):
         samples.append(sample)
     mean = sum(s["hits"] for s in samples)/(len(samples)*k)
     # Keep a failed score while gathering subsequent cold-read and physical cleanup evidence.
+    meets_minimum = mean >= MIN_RECALL
     save(a, label+"-recall", dict(samples=samples, mean_recall=mean, minimum=MIN_RECALL,
-                                  meets_minimum=mean >= MIN_RECALL))
-    if mean < MIN_RECALL:
-        a.checks[label+"-recall"]["status"] = "failed"
+                                  meets_minimum=meets_minimum), passed=meets_minimum)
 
 
 def list_all(a, target, label, rows):
@@ -207,7 +206,7 @@ def optimize(a, host, target, label, rows, previous):
     stable = (bool(ann - prior_ann) and (not plan["key_btree"] or bool(scalar))
               and root == new_root and (ann - prior_ann) <= new_ann and scalar <= new_scalar
               and all(item in cold for item in files))
-    save(a, label+"-persistent-files", stable)
+    save(a, label+"-persistent-files", stable, passed=stable)
     probe(a, target, label+"-cold", rows)
     neighbors(a, target, label+"-cold", rows)
     list_all(a, target, label, rows)
@@ -259,10 +258,8 @@ def retired(a, host, target, old):
         progress = all(a1 < a0 for a0, a1 in zip(counts[0]["objects"], counts[-1]["objects"], strict=True))
         save(a, "retirement-progress", dict(samples=counts, original_window_complete=baseline["complete"],
                                             complete_by_660=released and i < INTERMEDIATE_LIMIT,
-                                            fewer_objects_on_all_disks=progress, complete=released))
-    save(a, "physical-reclamation", released)
-    if not released:
-        a.checks["physical-reclamation"]["status"] = "failed"
+                                            fewer_objects_on_all_disks=progress, complete=released), passed=released)
+    save(a, "physical-reclamation", released, passed=released)
     if not released and host:
         a.data["retained_objects"] = [remaining(disk, old) for disk in host.disks]
     snapshot(a, "after-retirement", target, {row["key"]: row}, [row["key"], "row-0000000"], (0,))
@@ -370,11 +367,11 @@ def correlate(a, host):
                 opening = selected[i]
                 uid = opening["index_uuid"]
                 if (lance_evidence.timestamp_ns(opening["timestamp"]) < plan["timestamp_ns"]
-                        and plan["indices_loaded"] == 1
-                        and ((ids[rid] == "nearest" and uid in ann and plan["ann"] and plan["parts_loaded"] > 0
-                              and opening["type"] == "open_vector_index")
+                        and plan["indices_loaded"] == 1 and plan["parts_loaded"] > 0
+                        and ((ids[rid] == "nearest" and uid in ann and plan["ann"]
+                              and opening["type"] == "open_vector_index" and opening["index_type"] in ("IVF_FLAT", "IVF_SQ"))
                              or (ids[rid] == "read" and uid in scalar and plan["scalar"]
-                                 and opening["type"] == "open_scalar_index"))):
+                                 and opening["type"] == "open_scalar_index" and opening["index_type"] == "BTree"))):
                     matches.append(dict(request_id=rid, uuid=uid, index_type=opening["index_type"]))
         observed[stage] = matches
     save(a, "trace", dict(events=selected, windows=windows, matched_cold_openings=observed,
@@ -393,22 +390,35 @@ def verify_observations(a, host):
     sq_root, _, _ = layout(a.checks["sq-after-restart"]["result"])
     if not flat_root or flat_root != sq_root or flat_root[0] != a.checks["initial-volume"]["result"][0][0]:
         errors.append("dataset identity")
+    trace_errors = []
     for stage, expected in (("flat", ("IVF_FLAT",)), ("sq", ("IVF_SQ", "BTree"))):
         if not a.checks[stage+"-persistent-files"]["result"]:
             errors.append(stage + " four-disk metadata")
         for kind in expected:
             if not any(record["index_type"] == kind and (stage == "flat" or record["uuid"] not in old_vectors)
                        for record in observed[stage]):
-                errors.append("missing cold " + kind + " observation")
+                trace_errors.append("missing cold " + kind + " observation")
     windows = a.checks["trace"]["result"]["windows"]
     for label in ("flat-warm", "flat-cold", "sq-warm", "sq-cold"):
         samples = a.checks[label+"-recall"]["result"]["samples"]
         plans = [windows.get(sample["request_id"], {}).get("plans", []) for sample in samples]
         if not all(len(events) == 1 and events[0]["ann"] and events[0]["index_comparisons"] > 0
                    and events[0]["output_rows"] >= 10 for events in plans):
-            errors.append("missing or ambiguous ANN plan for " + label + " recall samples")
+            trace_errors.append("missing or ambiguous ANN plan for " + label + " recall samples")
+    if trace_errors:
+        a.checks["trace"]["status"] = "failed"
+        errors.extend(trace_errors)
     if not a.checks["physical-reclamation"]["result"]:
-        errors.append("old physical bucket still exists")
+        retained = True
+        if a.data.get("extended_retirement"):
+            last = a.checks["retirement-progress"]["result"]["samples"][-1]
+            if any(last["pending"]):
+                errors.append("old bucket retirement records still pending")
+            disks = a.checks[f"retirement-{last['poll']}"]["result"]
+            old = a.checks["initial-volume"]["result"][0][0]
+            retained = any(old in names for names in disks) or any(last["objects"])
+        if retained:
+            errors.append("old physical bucket still exists")
     for process in a.data["processes"]:
         if process["returncode"] != 0:
             errors.append(process["phase"]+" exited with "+str(process["returncode"]))

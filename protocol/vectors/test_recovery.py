@@ -184,11 +184,14 @@ class RecoveryTests(unittest.TestCase):
         report = archive()
         self.assertEqual(report["status"], "passed", (report.get("failure"), list(report["checks"])[-4:]))
         self.assertTrue(recovery.complete(report))
-        for field, value in (("pid", 1000), ("phase", "recovered"), ("request_start", 0),
+        for field, value in (("returncode", False), ("returncode", 0.0), ("pid", 1000), ("phase", "recovered"), ("request_start", 0),
                              ("ready_ns", 1), ("stopped_ns", 1), ("returncode", -9)):
             changed = deepcopy(report)
             changed["processes"][1][field] = value
             self.assertFalse(recovery.complete(changed))
+        for first in (1, -len(report["requests"]), False):
+            with patch.dict(report["processes"][0], request_start=first):
+                self.assertFalse(recovery.windows(report, recovery.PHASES))
         for key, field, value in (("controls-initial", "ordinary", ["rustfs-v-" + "4"*32]),
                                   ("controls-vectors-disabled", "rows", []),
                                   ("controls-recovered", "snapshot", 9),

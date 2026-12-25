@@ -116,7 +116,7 @@ def manifests(host, root):
     return [dict(bucket=OLD, dataset=DATASET, files=sorted(files), versions=versions) for _ in host.disks]
 
 
-def archive(case, committed=False):
+def archive(case, committed=False, *, inventory=manifests):
     data = dict(case=case.CASE, status="failed", processes=[], binary_sha256="d"*64)
     sdk = boto3.Session(aws_access_key_id="fixture", aws_secret_access_key="fixture", region_name="us-east-1")
     with tempfile.TemporaryDirectory() as directory, redirect_stderr(io.StringIO()), closing(
@@ -133,7 +133,7 @@ def archive(case, committed=False):
         def exercise(a):
             reference = dict(disk=1, manifest=f"{DATASET}/25.manifest", marker="ccc.lance", sha256="1"*64)
             with (patch.object(expiration, "objects", objects), patch.object(interruptions, "send_and_discard", discarded),
-                  patch.object(compaction, "inventory", manifests), patch.object(compaction, "references", return_value=[reference])):
+                  patch.object(compaction, "inventory", inventory), patch.object(compaction, "references", return_value=[reference])):
                 case.exercise(a, backend)
             data["private_disks_removed"] = True
 
@@ -188,10 +188,37 @@ class InterruptionTests(unittest.TestCase):
 
     @patch.object(expiration, "SIZE", 16)
     @patch.object(expiration, "PAGE", 4)
+    def test_unreclaimed_history_fails_the_retirement_check(self):
+        def retained_history(host, root):
+            disks = manifests(host, root)
+            if host.phase == "collect":
+                for disk in disks:
+                    disk["versions"] = [f"{DATASET}/{i}.manifest" for i in range(1, 26)]
+            return disks
+
+        report = archive(expiration, inventory=retained_history)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["checks"]["retirement"]["status"], "failed")
+        self.assertEqual(report["failure"]["history_removed"], 0)
+        self.assertTrue(report["failure"]["merged"])
+        self.assertTrue(report["failure"]["released"])
+        self.assertEqual(report["checks"]["after-retirement-0-query"]["status"], "passed")
+
+    @patch.object(expiration, "SIZE", 16)
+    @patch.object(expiration, "PAGE", 4)
     def test_expiry_and_file_reclamation(self):
         report = archive(expiration)
         self.assertEqual(report["status"], "passed", (report.get("failure"), list(report["checks"])[-3:]))
         self.assertTrue(expiration.complete(report))
+        change = deepcopy(report)
+        rid = change["checks"]["active"]["result"][0]["request_id"]
+        active = next(r for r in change["requests"] if r["request_id"] == rid)
+        active["start_ns"] -= 120 * 10**9
+        self.assertFalse(expiration.complete(change))
+        change = deepcopy(report)
+        for disk in change["checks"]["after-maintenance"]["result"]["disks"]:
+            disk["files"].insert(0, "aaa.lance")
+        self.assertFalse(expiration.complete(change))
         for key in ("expired", "collected", "alive-2", "collect-0", "after-retirement-0-query"):
             change = deepcopy(report)
             change["checks"][key]["result"][0]["http_status"] = 403

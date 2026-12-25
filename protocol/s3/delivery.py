@@ -376,14 +376,16 @@ def logs(flow):
 
     def collect(target):
         listing = flow.call(0, 'list_objects_v2', Bucket=target, Prefix='access/')
-        require(not listing['IsTruncated'], 'log inventory truncated')
+        keys = [entry['Key'] for entry in listing.get('Contents', [])]
+        require(listing['IsTruncated'] is False and listing['KeyCount'] == len(keys) == len(set(keys))
+                and all(key.startswith('access/') and key != 'access/' for key in keys), 'invalid log inventory')
         found = set()
         flow.read_log = True
-        for entry in listing.get('Contents', []):
-            reply = flow.call(0, 'get_object', Bucket=target, Key=entry['Key'])
+        for key in keys:
+            reply = flow.call(0, 'get_object', Bucket=target, Key=key)
             require(reply['ContentLength'] > 0 and reply['body_sha256'], 'empty log object')
-            for rid, source, action, key, code in reply['records']:
-                require(source == flow.bucket and flow.log_requests[rid] == (key, action, code),
+            for rid, source, action, source_key, code in reply['records']:
+                require(source == flow.bucket and flow.log_requests[rid] == (source_key, action, code),
                         'wrong log entry for request')
                 found.add(rid)
         flow.read_log = False
@@ -425,7 +427,7 @@ def logs(flow):
             if flow.nodes:
                 sleep(.5)
         else:
-            pending.update(keys)
+            pending.update(flow.log_requests[rid][0] for rid in expected - records)
     failures = []
     if not traced:
         failures.append('missing correlated RustFS log delivery error for unavailable target (NoSuchBucket)')

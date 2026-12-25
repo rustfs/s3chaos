@@ -91,6 +91,31 @@ def protected_deletes(tables, state):
     require(reply['arn'] == state['arn'] and reply['name'] == state['warehouse'], 'protected bucket changed')
 
 
+def cleanup_reason(reply):
+    """Record only a recognized catalog guard, never arbitrary server error text."""
+    try:
+        message = reply.json()['error']['message']
+    except (ValueError, TypeError, KeyError):
+        return 'unclassified'
+    guards = ('empty table bucket cleanup requires publication fences on every cluster node',
+              'cleanup requires the default table warehouse location',
+              'empty table cleanup requires the default tables/<table-id> warehouse location',
+              'cleanup metadata must use the default table metadata directory',
+              'empty table cleanup requires metadata field snapshots to be empty',
+              'table bucket contains namespaces or retained catalog resources',
+              'table bucket contains a queued or running maintenance job')
+    return next((text for text in guards if isinstance(message, str) and text in message), 'unclassified')
+
+
+def bucket_state(reply, name):
+    try:
+        body = reply.json()
+        if body['warehouse'] == body['table-bucket'] == name and type(body['enabled']) is bool:
+            return body['enabled']
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
 def retire(state):
     """Let the catalog evaluate protected files after the last registration is gone."""
     name = state['warehouse']
@@ -105,12 +130,16 @@ def retire(state):
         url = node.uri.rstrip('/') + '/v1/buckets/' + name
         with finish_mutation():
             with node._session.delete(url, params={'cleanup': 'true'}, allow_redirects=False, timeout=(5, 60)) as reply:
+                receipts[-1]['cleanup_requested'] = urlsplit(reply.request.url).query == 'cleanup=true'
                 if reply.status_code in (400, 409):
                     # The native deletion still has to pass. Never bypass protected files via S3.
+                    receipts[-1]['reason'] = cleanup_reason(reply)
                     return
                 require(reply.status_code == 200, 'unexpected catalog cleanup response')
+                receipts[-1]['enabled'] = bucket_state(reply, name)
             with node._session.put(url, allow_redirects=False, timeout=(5, 60)) as enabled:
                 require(enabled.status_code == 200, 'failed to re-enable the empty table bucket')
+                receipts[-1]['enabled'] = bucket_state(enabled, name)
 
 
 def verify_retirement(data):
@@ -119,6 +148,8 @@ def verify_retirement(data):
     require([(r['method'], r['path'], r['status']) for r in calls] == [
         ('GET', '/iceberg/v1/' + data['warehouse'] + '/namespaces', 200),
         ('DELETE', path, 200), ('PUT', path, 200)]
+        and calls[1].get('cleanup_requested') is True and calls[1].get('enabled') is False
+        and calls[2].get('enabled') is True
         and len({r['request_id'] for r in calls if r['request_id']}) == 3, 'invalid catalog retirement receipts')
 
 

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from protocol.cross_node import require
 from protocol.s3.conditional import enable_versioning, put
+from protocol.s3.cycles import Flow
 from protocol.s3.fixture import Node, describe, etag, expected_error, owned_bucket, race, read, status
 from protocol.s3.objects import check_acl
 
@@ -41,31 +42,85 @@ def bucket_race(nodes, args, check):
             evidence['responses'] = [status(created), status(deleted)]
 
 
-def propagated(node, op, field, expected, previous, evidence, missing=None):
+def within_window(elapsed, wire_ns):
+    # monotonic() uses float seconds while the request journal records integer nanoseconds.
+    return (type(elapsed) in (int, float) and 0 <= elapsed <= 5 and 0 <= wire_ns <= 5_000_000_000
+            and wire_ns <= elapsed * 1_000_000_000 + 1_000)
+
+
+def propagated(fetch, op, field, expected, previous, evidence, *, replay=False):
     # S3 bucket settings can propagate asynchronously. Retry only a known prior state.
+    key = op + ('_deleted' if expected is None else '')
     start = time.monotonic()
     attempts = 0
     while True:
-        value = node.call(op, allow=(404,) if missing else ())
+        observed = fetch(op).get(field)
         attempts += 1
-        if status(value) == 404:
-            expected_error(value, (404, missing))
-        observed = value.get(field)
-        elapsed = time.monotonic() - start
-        evidence[op + ('_deleted' if expected is None else '')] = {'attempts': attempts, 'seconds': elapsed}
-        require(elapsed <= 5, f'{op} did not converge within 5 seconds')
-        require(not missing or status(value) == 404 or observed is not None, f'{op} missing configuration field')
+        if not replay:
+            evidence[key] = {'attempts': attempts, 'seconds': time.monotonic() - start}
+        stats = evidence[key]
+        require(type(stats['seconds']) in (int, float) and 0 <= stats['seconds'] <= 5,
+                f'{op} did not converge within 5 seconds')
         if observed == expected:
+            require(type(stats['attempts']) is int and stats['attempts'] == attempts, f'{op} attempt count mismatch')
             return
         require(observed == previous, f'{op} unexpected state')
-        time.sleep(0.1)
+        if not replay:
+            time.sleep(0.1)
+
+
+SETTINGS = ('website', 'accelerate', 'payment', 'notification')
+
+
+def bucket_setting(flow, step):
+    """Run the same configuration transitions against the service and the saved observations."""
+    def confirm(op, field, expected, previous):
+        first_sent = None
+
+        def fetch(operation):
+            nonlocal first_sent
+            website = operation == 'get_bucket_website'
+            result = flow.call(-1, operation, allow=(404,) if website else ())
+            if first_sent is None:
+                first_sent = flow.last_sent
+            if website:
+                require((result['http'] == 404 and result['code'] == 'NoSuchWebsiteConfiguration' and field not in result)
+                        or (result['http'] == 200 and result.get(field) is not None), 'invalid website configuration')
+            return result
+
+        propagated(fetch, op, field, expected, previous, flow.row, replay=flow.calls is not None)
+        stats = flow.row[op + ('_deleted' if expected is None else '')]
+        require(within_window(stats['seconds'], flow.previous - first_sent), f'{op} inconsistent request duration')
+
+    if step == 'website':
+        index = {'Suffix': 'index.html'}
+        flow.call(0, 'put_bucket_website', WebsiteConfiguration={'IndexDocument': index})
+        confirm('get_bucket_website', 'IndexDocument', index, None)
+        flow.call(0, 'delete_bucket_website', expected=204)
+        confirm('get_bucket_website', 'IndexDocument', None, index)
+    elif step == 'accelerate':
+        flow.call(0, 'put_bucket_accelerate_configuration', AccelerateConfiguration={'Status': 'Enabled'})
+        confirm('get_bucket_accelerate_configuration', 'Status', 'Enabled', None)
+    elif step == 'payment':
+        flow.call(0, 'put_bucket_request_payment', RequestPaymentConfiguration={'Payer': 'Requester'})
+        try:
+            confirm('get_bucket_request_payment', 'Payer', 'Requester', 'BucketOwner')
+        finally:
+            flow.call(0, 'put_bucket_request_payment', RequestPaymentConfiguration={'Payer': 'BucketOwner'})
+    else:
+        flow.call(0, 'put_bucket_notification_configuration', NotificationConfiguration={'EventBridgeConfiguration': {}})
+        try:
+            confirm('get_bucket_notification_configuration', 'EventBridgeConfiguration', {}, None)
+        finally:
+            flow.call(0, 'put_bucket_notification_configuration', NotificationConfiguration={})
+        confirm('get_bucket_notification_configuration', 'EventBridgeConfiguration', None, {})
 
 
 def logging_state(nodes, expected, previous):
     def observe(node):
         row = {'endpoint': node.endpoint, 'status': 'failed'}
         try:
-            propagated(node, 'get_bucket_logging', 'LoggingEnabled', expected, previous, row)
+            propagated(node.call, 'get_bucket_logging', 'LoggingEnabled', expected, previous, row)
             row['status'] = 'passed'
         except Exception as exc:
             row['reason'] = describe(exc)
@@ -97,10 +152,12 @@ def bucket_logging(nodes, region, evidence):
         for node in nodes:
             read(node.call('get_object', Key='logging-sentinel'), b'source')
             read(node.call('get_object', Bucket=target.bucket, Key='sentinel'), b'destination')
-        inventory = target.call('list_objects_v2')
+        inventory = target.call('list_objects_v2', capture=Flow([target.endpoint], target.bucket, evidence))
         keys = [obj['Key'] for obj in inventory.get('Contents', [])]
-        require(inventory.get('IsTruncated') is False and keys.count('sentinel') == 1 and
-                all(k == 'sentinel' or k.startswith(prefix) for k in keys), 'unexpected logging destination objects')
+        require(inventory.get('IsTruncated') is False and inventory.get('KeyCount') == len(set(keys)) == len(keys)
+                and 'sentinel' in keys
+                and all(k == 'sentinel' or (k.startswith(prefix) and k != prefix) for k in keys),
+                'unexpected logging destination objects')
         evidence['observed_log_objects'] = len(keys) - 1
     require(destination['cleanup'] == 'passed', 'logging destination cleanup failed')
     for phase in ('enabled', 'disabled'):
@@ -125,30 +182,9 @@ def bucket(nodes, args, check):
         require(last.call('get_bucket_cors')['CORSRules'] == rules, 'CORS rules changed')
         last.call('delete_bucket_cors', expected=204)
         expected_error(first.call('get_bucket_cors', allow=(404,)), (404, 'NoSuchCORSConfiguration'))
-    with check('bucket/website') as evidence:
-        first.call('put_bucket_website', WebsiteConfiguration={'IndexDocument': {'Suffix': 'index.html'}})
-        propagated(last, 'get_bucket_website', 'IndexDocument', {'Suffix': 'index.html'}, None, evidence,
-                   'NoSuchWebsiteConfiguration')
-        first.call('delete_bucket_website', expected=204)
-        propagated(last, 'get_bucket_website', 'IndexDocument', None, {'Suffix': 'index.html'}, evidence,
-                   'NoSuchWebsiteConfiguration')
-    with check('bucket/accelerate') as evidence:
-        first.call('put_bucket_accelerate_configuration', AccelerateConfiguration={'Status': 'Enabled'})
-        propagated(last, 'get_bucket_accelerate_configuration', 'Status', 'Enabled', None, evidence)
-    with check('bucket/payment') as evidence:
-        first.call('put_bucket_request_payment', RequestPaymentConfiguration={'Payer': 'Requester'})
-        try:
-            propagated(last, 'get_bucket_request_payment', 'Payer', 'Requester', 'BucketOwner', evidence)
-        finally:
-            first.call('put_bucket_request_payment', RequestPaymentConfiguration={'Payer': 'BucketOwner'})
-    with check('bucket/notification') as evidence:
-        first.call('put_bucket_notification_configuration',
-                   NotificationConfiguration={'EventBridgeConfiguration': {}})
-        try:
-            propagated(last, 'get_bucket_notification_configuration', 'EventBridgeConfiguration', {}, None, evidence)
-        finally:
-            first.call('put_bucket_notification_configuration', NotificationConfiguration={})
-        propagated(last, 'get_bucket_notification_configuration', 'EventBridgeConfiguration', None, {}, evidence)
+    for step in SETTINGS:
+        with check('bucket/' + step) as evidence:
+            bucket_setting(Flow([node.endpoint for node in nodes], first.bucket, evidence, nodes=nodes), step)
     with check('bucket/logging') as evidence:
         bucket_logging(nodes, args.region, evidence)
     with check('bucket/access'):
