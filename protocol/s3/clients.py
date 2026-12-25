@@ -85,16 +85,19 @@ def presign(nodes, args, check):
         amz_date = signed_at.strftime('%Y%m%dT%H%M%SZ')
         day = amz_date[:8]
         credential = f'{creds.access_key}/{day}/{args.region}/s3/aws4_request'
+        conditions = [
+            {'bucket': first.bucket},
+            {'key': key},
+            {'success_action_status': '204'},
+            {'x-amz-algorithm': 'AWS4-HMAC-SHA256'},
+            {'x-amz-credential': credential},
+            {'x-amz-date': amz_date},
+        ]
+        if creds.token:
+            conditions.append({'x-amz-security-token': creds.token})
         policy_doc = {
             'expiration': (signed_at + timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ'),
-            'conditions': [
-                {'bucket': first.bucket},
-                {'key': key},
-                {'success_action_status': '204'},
-                {'x-amz-algorithm': 'AWS4-HMAC-SHA256'},
-                {'x-amz-credential': credential},
-                {'x-amz-date': amz_date},
-            ],
+            'conditions': conditions,
         }
         policy_b64 = base64.b64encode(json.dumps(policy_doc, separators=(',', ':')).encode('utf-8')).decode('ascii')
         signing_key = ('AWS4' + creds.secret_key).encode('utf-8')
@@ -110,6 +113,8 @@ def presign(nodes, args, check):
             'x-amz-date': amz_date,
             'x-amz-signature': signature,
         }
+        if creds.token:
+            fields['x-amz-security-token'] = creds.token
         request('POST', f'{first.endpoint}/{first.bucket}', 204, data=fields, files={'file': ('aged-upload.txt', body)})
         read(nodes[-1].call('get_object', Key=key), body)
 

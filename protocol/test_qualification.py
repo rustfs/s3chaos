@@ -545,12 +545,12 @@ time.sleep(5)
             root = directory / "worker"
             root.mkdir()
             from protocol.s3.test_evidence import recording
-            report = sdk_result() | {"endpoints": NODES[:1]}
+            report = sdk_result() | {"endpoints": NODES}
             report["checks"][0]["request_end"] = 3
             report["checks"][1].update(request_start=3, request_end=5)
             report["checks"][2].update(request_start=5, request_end=7)
             signed = request() | {"endpoint": NODES[0], "operation": "presigned"}
-            read = signed | {"method": "GET", "operation": "get_object", "host": "node1:9000"}
+            read = request() | {"endpoint": NODES[-1], "method": "GET", "operation": "get_object", "host": "node4:9000"}
             calls = [signed, signed | {"method": "GET"}, read, signed | {"method": "POST"}, read, signed | {"method": "POST"}, read]
             report, history = recording(report, calls)
             q.save(root / "summary.json", report)
