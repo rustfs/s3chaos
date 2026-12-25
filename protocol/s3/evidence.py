@@ -1,5 +1,6 @@
 """Check the subcases and request ranges recorded by each S3 worker."""
 
+from datetime import datetime, timezone
 from random import Random
 from urllib.parse import quote, urlsplit
 
@@ -348,6 +349,56 @@ def bucket_logging_receipts(data, row, calls):
     return True
 
 
+_PRESIGN_AGED_KEY = 'form/aged-upload.txt'
+_PRESIGN_FORBIDDEN_FIELDS = frozenset({
+    'policy', 'signature', 'secret', 'token', 'credential',
+    'x-amz-signature', 'x-amz-credential', 'x-amz-security-token',
+})
+
+
+def _parse_utc(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _aged_post_evidence_valid(row, post, read_call):
+    if any(k in _PRESIGN_FORBIDDEN_FIELDS for k in (*row.keys(), *post.keys())):
+        return False
+    if row.get('key') != _PRESIGN_AGED_KEY or post.get('key') != _PRESIGN_AGED_KEY:
+        return False
+    params = read_call.get('params')
+    if not isinstance(params, dict) or params.get('Key') != _PRESIGN_AGED_KEY:
+        return False
+    signed_raw = row.get('signed_at')
+    exp_raw = row.get('policy_expiration')
+    if post.get('signed_at') != signed_raw or post.get('policy_expiration') != exp_raw:
+        return False
+    signed_at = _parse_utc(signed_raw)
+    policy_exp = _parse_utc(exp_raw)
+    started_at = _parse_utc(post.get('started_at'))
+    if not (signed_at and policy_exp and started_at):
+        return False
+    return (started_at - signed_at).total_seconds() > 900 and policy_exp > started_at
+
+
+def _presign_check_valid(name, row, calls, last):
+    presigned = [r for r in calls if r['operation'] == 'presigned']
+    reads = [r for r in calls if r['operation'] == 'get_object']
+    methods = ['PUT', 'GET'] if name == 'presign/url' else ['POST']
+    if [r['method'] for r in presigned] != methods or [r['endpoint'] for r in reads] != [last]:
+        return False
+    if name == 'presign/post-aged':
+        return _aged_post_evidence_valid(row, presigned[0], reads[0])
+    return True
+
+
 def check_nodes(data, row, calls):
     nodes, name = data['endpoints'], row['name']
     first, last = nodes[0], nodes[-1]
@@ -467,9 +518,7 @@ def check_nodes(data, row, calls):
     if name in ('virtual/round-trip', 'encryption/sse-c'):
         return object_round_trip(data, row, calls)
     if name.startswith('presign/'):
-        methods = ['PUT', 'GET'] if name == 'presign/url' else ['POST']
-        return ([r['method'] for r in calls if r['operation'] == 'presigned'] == methods
-                and endpoints('get_object') == [last])
+        return _presign_check_valid(name, row, calls, last)
     if name.startswith('conditional/'):
         return conditional_receipts(data, row, calls)
     if name.startswith('bucket-race/'):

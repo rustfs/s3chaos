@@ -156,10 +156,6 @@ class ClientTests(unittest.TestCase):
                     self.assertEqual(args[args.index('--ca-cert') + 1], os.path.abspath(ca))
 
     def test_presign_aged_post_backdates_timestamp_and_includes_session_token(self):
-        @contextmanager
-        def check(name):
-            yield {}
-
         fixed_now = datetime(2026, 12, 23, 0, 15, 0, tzinfo=timezone.utc)
 
         class FixedDateTime(datetime):
@@ -170,6 +166,13 @@ class ClientTests(unittest.TestCase):
         for token in (None, 'session-token-10856'):
             with self.subTest(token=token):
                 captured = []
+                evidences = {}
+
+                @contextmanager
+                def recording_check(name):
+                    ev = {}
+                    evidences[name] = ev
+                    yield ev
 
                 @contextmanager
                 def fake_request(method, url, allow_redirects=False, timeout=None, **options):
@@ -197,7 +200,7 @@ class ClientTests(unittest.TestCase):
 
                 with patch.object(clients, 'datetime', FixedDateTime), \
                         patch.dict('sys.modules', {'requests': SimpleNamespace(request=fake_request)}):
-                    clients.presign([first, peer], SimpleNamespace(region='us-east-1'), check)
+                    clients.presign([first, peer], SimpleNamespace(region='us-east-1'), recording_check)
 
                 aged_posts = [
                     (url, opts) for method, url, opts in captured
@@ -225,6 +228,19 @@ class ClientTests(unittest.TestCase):
                 expected_sig = hmac.new(k, fields['policy'].encode('ascii'), hashlib.sha256).hexdigest()
                 self.assertEqual(fields['x-amz-signature'], expected_sig)
                 self.assertEqual(peer.call.call_args_list[-1].kwargs['Key'], 'form/aged-upload.txt')
+                # Non-secret age/expiry/key metadata recorded in both evidence & journal without secrets
+                expected_meta = {
+                    'key': 'form/aged-upload.txt',
+                    'signed_at': '2026-12-22T23:45:00Z',
+                    'policy_expiration': '2026-12-23T01:45:00Z',
+                }
+                self.assertEqual(evidences['presign/post-aged'], expected_meta)
+                logged_json = json.dumps([c.args[0] for c in first.log.call_args_list])
+                for secret_val in ('ak-test', 'sk-test', 'session-token-10856', expected_sig, fields['policy']):
+                    self.assertNotIn(secret_val, logged_json)
+                aged_log = first.log.call_args_list[-1].args[0]
+                for mk, mv in expected_meta.items():
+                    self.assertEqual(aged_log.get(mk), mv)
 
 
 class IntegrityTests(unittest.TestCase):

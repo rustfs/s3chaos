@@ -41,11 +41,13 @@ def presign(nodes, args, check):
     import requests
     first = nodes[0]
 
-    def request(method, url, code, **options):
+    def request(method, url, code, *, metadata=None, **options):
         start = monotonic_ns()
         record = {'operation_id': uuid4().hex, 'operation': 'presigned', 'endpoint': first.endpoint,
                   'started_at': now(), 'method': method, 'path': urlsplit(url).path,
                   'expected_status': [code], 'outcome': 'unknown', 'retries': 0}
+        if metadata:
+            record.update(metadata)
         try:
             require(urlsplit(url).netloc == urlsplit(first.endpoint).netloc, 'unexpected presigned URL origin')
             if method in ('POST', 'PUT'):
@@ -76,13 +78,15 @@ def presign(nodes, args, check):
                                                      Conditions=[{'success_action_status': '204'}])
         request('POST', post['url'], 204, data=post['fields'], files={'file': ('upload.txt', body)})
         read(nodes[-1].call('get_object', Key=key), body)
-    with check('presign/post-aged'):
+    with check('presign/post-aged') as evidence:
         # Regression (rustfs/rustfs#10856): a SigV4 POST form signed >15m ago with an unexpired
         # policy must still upload on node 0 and be readable on peer node -1.
         key, body = 'form/aged-upload.txt', b'aged form payload'
         creds = first.client._request_signer._credentials.get_frozen_credentials()
         signed_at = datetime.now(timezone.utc) - timedelta(minutes=30)
         amz_date = signed_at.strftime('%Y%m%dT%H%M%SZ')
+        signed_iso = signed_at.strftime('%Y-%m-%dT%H:%M:%SZ')
+        expiration = (signed_at + timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
         day = amz_date[:8]
         credential = f'{creds.access_key}/{day}/{args.region}/s3/aws4_request'
         conditions = [
@@ -96,7 +100,7 @@ def presign(nodes, args, check):
         if creds.token:
             conditions.append({'x-amz-security-token': creds.token})
         policy_doc = {
-            'expiration': (signed_at + timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'expiration': expiration,
             'conditions': conditions,
         }
         policy_b64 = base64.b64encode(json.dumps(policy_doc, separators=(',', ':')).encode('utf-8')).decode('ascii')
@@ -115,7 +119,10 @@ def presign(nodes, args, check):
         }
         if creds.token:
             fields['x-amz-security-token'] = creds.token
-        request('POST', f'{first.endpoint}/{first.bucket}', 204, data=fields, files={'file': ('aged-upload.txt', body)})
+        meta = {'key': key, 'signed_at': signed_iso, 'policy_expiration': expiration}
+        evidence.update(meta)
+        request('POST', f'{first.endpoint}/{first.bucket}', 204, metadata=meta,
+                data=fields, files={'file': ('aged-upload.txt', body)})
         read(nodes[-1].call('get_object', Key=key), body)
 
 
