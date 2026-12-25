@@ -17,7 +17,7 @@ from unittest.mock import patch
 from fault.evidence import local_quorum_complete
 from protocol import qualification as q
 from protocol.oidc.evidence import OIDC_ACTORS
-from protocol.s3.__main__ import CASES as S3
+from protocol.s3.__main__ import CASES as S3, EXPLICIT as S3_EXPLICIT
 from protocol.s3.clients import CLIENTS
 from protocol.vectors.qualification import CASES as VECTORS
 
@@ -298,7 +298,8 @@ time.sleep(5)
     def test_directory_tracks_worker_case_lists_and_profiles(self):
         release = q.selected(self.cases, profile="release")
         ids = {r["id"] for r in release}
-        self.assertEqual({s["id"] for s in release if s["domain"] == "s3"}, {"s3-" + k for k in S3})
+        self.assertEqual({s["id"] for s in release if s["domain"] == "s3"},
+                         {"s3-" + k for k in S3 if k not in S3_EXPLICIT})
         self.assertTrue({"vectors-" + k for k in VECTORS} <= ids)
         self.assertTrue({"tables-race", "distributed-outage", "distributed-control", "mixed", "data-smoke"} <= ids)
         self.assertEqual(len(q.selected(self.cases, "oidc")), 14)
@@ -308,6 +309,157 @@ time.sleep(5)
             for token in shlex.split(c["command"]):
                 if token.startswith("$"):
                     self.assertIn(token[1:], [*c["env"], "WORK_DIR"])
+
+    def test_private_migration_only_needs_an_explicit_binary(self):
+        case = self.cases["s3-migration-pages"]
+        self.assertNotIn(case, q.selected(self.cases, "s3"))
+        self.assertEqual(case["runner"], "stdout")
+        self.assertEqual(q.selected(self.cases, case=case["id"]), [case])
+        with patch.dict(os.environ, {"RUSTFS_BINARY": sys.executable}, clear=True):
+            self.assertEqual(q.prerequisites(case), [])
+            self.assertEqual(q.command(case, Path("run")),
+                             [sys.executable, "-m", "protocol.s3.migration", "--binary", sys.executable])
+        self.assertFalse(q.complete(case, dict(case=case["id"], status="passed"), [request()]))
+
+    def test_browser_and_external_clients_have_isolated_workers(self):
+        for key, module, nodes in (("s3-browser-cors", "browser", 1), ("s3-interoperability", "interoperability", 4)):
+            case = self.cases[key]
+            self.assertNotIn(case, q.selected(self.cases, "s3"))
+            self.assertEqual(case["nodes"], nodes)
+            self.assertEqual(q.command(case, Path("run")),
+                             [sys.executable, "-m", "protocol.s3." + module, "--output", "run"])
+            self.assertFalse(q.complete(case, dict(case=key, status="passed", run_id="bad", endpoints=NODES[:nodes]),
+                                        [request()], root=Path("bad")))
+
+    def test_four_node_cases_keep_operator_warehouse_explicit_and_isolated(self):
+        release = q.selected(self.cases, profile="release")
+        operator = self.cases["tables-operators"]
+        self.assertNotIn(operator, q.selected(self.cases, "tables"))
+        self.assertEqual(q.selected(self.cases, case="tables-operators"), [operator])
+        self.assertNotIn(operator, release)
+        env = {"AWS_ACCESS_KEY_ID": "sample", "AWS_SECRET_ACCESS_KEY": "sample",
+               "S3CHAOS_TABLE_WAREHOUSE": "shared", **{f"NODE_{i}": node for i, node in enumerate(NODES, 1)}}
+        with patch.dict(os.environ, env, clear=True), patch.object(q.metadata, "version", return_value="1"):
+            self.assertEqual(q.prerequisites(operator), ["S3CHAOS_OPERATOR_WAREHOUSE"])
+            os.environ["S3CHAOS_OPERATOR_WAREHOUSE"] = "exclusive"
+            for key in ("s3-extensions", "s3-version-lifecycle", "s3-multipart-isolation", "s3-bucket-reuse",
+                        "vectors-lifecycle", "tables-operators"):
+                case = self.cases[key]
+                self.assertEqual(q.prerequisites(case), [])
+                args = q.command(case, Path("run"))
+                self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "--endpoint"], NODES)
+                if case == operator:
+                    self.assertEqual(args[args.index("--warehouse")+1], "exclusive")
+                    self.assertIn("--directory", args)
+                else:
+                    self.assertIn(case, release)
+
+    def test_bound_engine_and_live_heartbeat_require_explicit_selection(self):
+        env = {"AWS_ACCESS_KEY_ID": "sample", "AWS_SECRET_ACCESS_KEY": "sample",
+               **{f"NODE_{i}": node for i, node in enumerate(NODES, 1)}}
+        with patch.dict(os.environ, env, clear=True), patch.object(q.metadata, "version", return_value="1"):
+            for key in ("s3-kv-cache", "tables-heartbeat"):
+                case = self.cases[key]
+                self.assertEqual(q.selected(self.cases, case=key), [case])
+                self.assertNotIn(case, q.selected(self.cases, case["domain"]))
+                self.assertNotIn(case, q.selected(self.cases, profile="extended"))
+                self.assertNotIn(case, q.selected(self.cases, profile="release"))
+                if key == "tables-heartbeat":
+                    self.assertEqual(q.prerequisites(case), ["S3CHAOS_TABLE_WAREHOUSE"])
+                    os.environ["S3CHAOS_TABLE_WAREHOUSE"] = "dedicated"
+                self.assertEqual(q.prerequisites(case), [])
+                args = q.command(case, Path("run"))
+                self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "--endpoint"], NODES)
+                if key == "tables-heartbeat":
+                    self.assertIn("heartbeat", args)
+                    self.assertEqual(args[args.index("--warehouse")+1], "dedicated")
+                else:
+                    self.assertEqual(args[args.index("--case")+1], "kv-cache")
+
+    def test_specialized_cases_require_direct_selection_and_distinct_resources(self):
+        env = {"AWS_ACCESS_KEY_ID": "sample", "AWS_SECRET_ACCESS_KEY": "sample",
+               "S3CHAOS_TABLE_WAREHOUSE": "one", "S3CHAOS_OPERATOR_WAREHOUSE": "two",
+               "S3CHAOS_CAPACITY_ROOT": "/run/s3chaos-scratch",
+               "S3CHAOS_TIER_CONTROL": sys.executable, "S3CHAOS_RESTORE_CONTROL": sys.executable,
+               "S3CHAOS_TABLE_WORKER_CONTROL": sys.executable,
+               "S3CHAOS_REPLICA_ENDPOINT": "https://destination:9000", "S3CHAOS_ARCHIVE_TIER": "COLD", "S3CHAOS_ARCHIVE_BUCKET": "tier-target",
+               "S3CHAOS_REPLICA_ACCESS_KEY_ID": "target", "S3CHAOS_REPLICA_SECRET_ACCESS_KEY": "test",
+               "S3CHAOS_REPLICA_CONTROL": sys.executable, "RUSTFS_BINARY": sys.executable, "OLD_RUSTFS_BINARY": sys.executable,
+               **{f"NODE_{i}": node for i, node in enumerate(NODES, 1)}}
+        keys = ({"s3-" + key for key in S3_EXPLICIT}
+                | {"tables-" + key for key in q.TABLE_WORKERS}
+                | {"vectors-" + key for key in q.VECTOR_WORKERS if key != "lifecycle"})
+        with patch.dict(os.environ, env, clear=True), patch.object(q.metadata, "version", return_value="1"), \
+                patch("protocol.s3.capacity.scratch"):
+            for key in sorted(keys):
+                case = self.cases[key]
+                nodes = ["https://node1:9000", *NODES[1:]] if "S3CHAOS_REPLICA_ENDPOINT" in case["env"] else NODES
+                os.environ["NODE_1"] = nodes[0]
+                with self.subTest(key=key):
+                    self.assertEqual(q.selected(self.cases, case=key), [case])
+                    self.assertNotIn(case, q.selected(self.cases, case["domain"]))
+                    for profile in q.PROFILES:
+                        self.assertNotIn(case, q.selected(self.cases, profile=profile))
+                    self.assertEqual(q.prerequisites(case), [])
+                    args = q.command(case, Path("run"))
+                    self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "--endpoint"],
+                                     nodes if "nodes" in case else [])
+                    self.assertFalse(q.complete(case, {"case": key, "status": "passed"}, []))
+            os.environ.update(S3CHAOS_OPERATOR_WAREHOUSE="one", S3CHAOS_REPLICA_ENDPOINT=NODES[2],
+                              S3CHAOS_ARCHIVE_TIER="STANDARD", S3CHAOS_TIER_CONTROL="relative")
+            for key in ("tables-directory", "tables-scope", "tables-discovery"):
+                self.assertIn("S3CHAOS_OPERATOR_WAREHOUSE", q.prerequisites(self.cases[key]))
+            self.assertTrue(q.prerequisites(self.cases["s3-replication-cycle"]))
+            self.assertCountEqual(q.prerequisites(self.cases["s3-archive-cycle"]),
+                                  ["S3CHAOS_ARCHIVE_TIER", "S3CHAOS_TIER_CONTROL"])
+
+    def test_table_workers_match_cli_cases(self):
+        from protocol.tables import qualification as tables
+
+        available = set(tables.PRIVATE_CASES) | set(tables.PAIRED_CASES) | set(tables.TABLE_CASES) | {"activation"}
+        self.assertEqual(available, set(q.TABLE_WORKERS))
+        for case in available:
+            self.assertIn(f" {case} ", self.cases["tables-" + case]["command"])
+
+    def test_compaction_modes_require_the_selected_report(self):
+        from protocol.vectors import compaction
+        for selected in compaction.CASES:
+            for observed in compaction.CASES:
+                data = dict(case=observed, status="passed")
+                with self.subTest(selected=selected, observed=observed), patch.object(
+                        compaction, "complete", return_value=True) as validate:
+                    self.assertEqual(q.complete(self.cases[selected], data, [{}]), selected == observed)
+                    self.assertEqual(validate.called, selected == observed)
+
+    def test_table_snapshots_and_http_statuses_are_not_failed_checks(self):
+        for field, record in (("checks", {"status": 200}), ("checks", {"task": "queued"}), ("trials", {"pid": 1})):
+            self.assertNotIn("failed", q.observations({field: [record]}, []))
+        verdicts = [{"status": "passed"}, {"status": "failed"}, {}]
+        self.assertEqual(q.observations({"checks": verdicts}, [])["failed"], [2, 3])
+
+    def test_operator_view_links_rest_receipts_to_nodes_without_showing_addresses(self):
+        requests = [dict(node=f"node{i}:9000", method="HEAD", status=204) for i in (4, 1, 3, 2)]
+        aliases = [NODES[0], "https://node1:9000", *NODES[2:]]
+        env = {f"NODE_{i}": origin for i, origin in enumerate(aliases, 1)}
+        for worker in ("operators", "heartbeat"):
+            view = q.observations(dict(case=worker, endpoints=NODES), requests)
+            self.assertEqual([r["node"] for r in view["recent"]], [4, 1, 3, 2])
+            self.assertNotIn(":9000", json.dumps(view))
+            with patch.dict(os.environ, env, clear=True), patch.object(q.metadata, "version", return_value="1"):
+                self.assertIn("NODE_2", q.prerequisites(self.cases["tables-" + worker]))
+            view = q.observations(dict(case=worker, endpoints=aliases), requests)
+            self.assertIsNone(view["recent"][1]["node"])
+
+    def test_four_node_inspection_rejects_empty_checks_with_successful_http(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for worker, key in (("operators", "tables-operators"), ("heartbeat", "tables-heartbeat"),
+                                ("vectors-lifecycle", "vectors-lifecycle")):
+                path = Path(folder) / "result.json"
+                path.write_text(json.dumps(dict(case=worker, status="passed", cleanup="passed", phase="finished",
+                                                endpoints=NODES, requests=[request()], checks={})))
+                row, = q.inspect(path, self.cases)["cases"]
+                self.assertEqual(row["id"], key)
+                self.assertEqual(row["status"], "incomplete")
 
     def test_quorum_requires_explicit_selection_and_worker_verification(self):
         case = self.cases["deployment-quorum"]

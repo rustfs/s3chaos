@@ -26,17 +26,17 @@ const MAX_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
 
 fn main() -> Result<()> {
     let args = std::env::args().collect::<Vec<_>>();
-    if args.as_slice().get(1).map(String::as_str) == Some("--stale-one-shot") {
+    if args.get(1).map(String::as_str) == Some("--stale-one-shot") {
         ensure!(args.len() == 2, "stale one-shot accepts no extra arguments");
         return run_stale_one_shot();
     }
-    if args.as_slice().get(1).map(String::as_str) == Some("hold") {
+    if args.get(1).map(String::as_str) == Some("hold") {
         ensure!(args.len() == 2, "storage helper hold accepts no arguments");
         loop {
             std::thread::park_timeout(std::time::Duration::from_secs(60 * 60));
         }
     }
-    if args.as_slice().get(1).map(String::as_str) == Some("probe-fresh-volume") {
+    if args.get(1).map(String::as_str) == Some("probe-fresh-volume") {
         ensure!(
             args.len() == 2,
             "fresh-volume probe accepts no free-form arguments"
@@ -49,7 +49,7 @@ fn main() -> Result<()> {
             .context("write typed fresh-volume host probe response")?;
         return Ok(());
     }
-    if args.as_slice().get(1).map(String::as_str) == Some("inspect-fresh-volume-shard") {
+    if args.get(1).map(String::as_str) == Some("inspect-fresh-volume-shard") {
         ensure!(
             args.len() == 2,
             "fresh-volume shard inspection accepts no free-form arguments"

@@ -32,12 +32,20 @@ class Node:
         return "http://" + self.address
 
 
-def start_node(node, binary, volumes):
+def start_node(node, binary, volumes, *, directory_index=False, settings=None):
     env = {"HOME": str(node.root), "PATH": os.defpath,
            "RUSTFS_ADDRESS": node.address, "RUSTFS_ACCESS_KEY": os.environ["AWS_ACCESS_KEY_ID"],
            "RUSTFS_SECRET_KEY": os.environ["AWS_SECRET_ACCESS_KEY"], "RUSTFS_CONSOLE_ENABLE": "false",
            "RUSTFS_TABLE_CATALOG_BACKING": "object", "RUSTFS_UNSAFE_BYPASS_DISK_CHECK": "true",
            "RUSTFS_OBS_LOG_DIRECTORY": str(node.root / "logs"), "RUSTFS_RUNTIME_WORKER_THREADS": "2"}
+    if settings:
+        allowed = {"RUSTFS_WEBSITE_DOMAINS", "RUSTFS_SCANNER_ENABLED", "RUSTFS_SCANNER_CYCLE",
+                   "RUSTFS_SCANNER_START_DELAY_SECS", "RUSTFS_ILM_DEBUG_DAY_SECS", "RUSTFS_ILM_PROCESS_TIME",
+                   "RUSTFS_API_STALE_UPLOADS_CLEANUP_INTERVAL"}
+        require(set(settings) <= allowed, "Unexpected private cluster settings")
+        env.update(settings)
+    if directory_index:
+        env.update(RUSTFS_TABLE_CATALOG_DIRECTORY_INDEX="true", RUSTFS_TABLE_CATALOG_DIRECTORY_INDEX_FLEET_CONFIRMED="true")
     node.process = subprocess.Popen([binary, "server", *volumes], cwd=node.root, env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

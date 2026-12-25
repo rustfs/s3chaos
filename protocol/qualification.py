@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from contextlib import ExitStack
-from importlib import metadata
+from importlib import import_module, metadata
 import hashlib
 import json
 import os
@@ -23,8 +23,8 @@ from fault.evidence import (PROCESS_SCENARIOS, mixed_complete, mixed_readback, n
 from protocol.cross_node import save
 from protocol.evidence import all_passed, interrupted_exit
 from protocol.oidc.evidence import oidc_complete, oidc_ranges
-from protocol.tables.evidence import (engine_exchanges, engines_complete, maintenance_complete, publication_complete,
-                                      table_race_complete)
+from protocol.tables.evidence import (engine_exchanges, engines_complete, maintenance_complete, operators_complete,
+                                      publication_complete, table_race_complete)
 from protocol.vectors.evidence import (quality_complete, quality_receipts, readback_receipts, recall_complete,
                                        vector_case_complete, vector_history)
 from protocol.data_smoke import CHECKS, now, valid_evidence, validate_summary
@@ -35,6 +35,43 @@ PROFILES = ("smoke", "regression", "extended", "fault", "performance", "release"
 VIEW = "qualification-view.json"
 CLEANUP_GRACE_SECONDS = 180
 S3_ORIGINS = {"s3-sse-c": "S3CHAOS_SSE_C_ENDPOINT", "s3-virtual": "S3CHAOS_VIRTUAL_ENDPOINT"}
+
+TABLE_WORKERS = {
+    'mixed-commits': 'mixed_commits',
+    'write-interruption': 'write_interruption',
+    'backup-files': 'backup_files',
+    'auto-quarantine': 'auto_quarantine',
+    'index-recovery': 'index_recovery',
+    'worker-takeover': 'worker_takeover',
+    'catalog-retirement': 'catalog_retirement',
+    'compaction': 'compaction',
+    'staged-cleanup': 'staged_cleanup',
+    'bucket-access': 'bucket_access',
+    'unpublished': 'unpublished',
+    'missing-files': 'missing_files',
+    'parallel-queues': 'parallel_queues',
+    'bucket-races': 'bucket_races',
+    'file-cleanup': 'file_cleanup',
+    'namespace-churn': 'namespace_churn',
+    'catalog-restart': 'catalog_restart',
+    'imports': 'imports',
+    'publication': 'publication',
+    'rolling': 'rolling',
+    'expired-heartbeat': 'worker_recovery',
+    'worker-recovery': 'worker_recovery',
+    'quarantine': 'quarantine',
+    'permissions': 'permissions',
+    'records': 'records',
+    'disaster-recovery': 'disaster_recovery',
+    'discovery': 'discovery', 'catalog-conflicts': 'conflicts', 'scheduler': 'scheduler',
+    'backup-integrity': 'backup_integrity', 'directory': 'directory', 'revisions': 'revisions',
+    'namespace-races': 'namespace_races', 'scope': 'scope', 'restart': 'restart', 'boundaries': 'boundaries',
+    'activation': 'activation', 'expiry': 'expiry',
+    'heartbeat': 'heartbeat', 'heartbeat-ownership': 'heartbeat',
+}
+VECTOR_WORKERS = ('lifecycle', 'concurrency', 'controls', 'sessions', 'retirement', 'recovery', 'storage', 'capacity',
+                  'interruptions', 'expiration', 'session-retention', 'quota', 'rankings', 'migration', 'accounts', 'cluster', 'compaction',
+                  'compaction-control', 'rebuild', 'index-release')
 
 
 def catalog():
@@ -86,12 +123,22 @@ def prerequisites(case):
         path = os.getenv("DUCKDB_BIN") if tool == "duckdb" else None
         if not shutil.which(path or tool):
             missing.append(tool)
-    for key in ("S3CHAOS_FAULT_CONTROL", "S3CHAOS_MEMBER_CONTROL", "RUSTFS_BINARY",
+    if (case["id"] in ("tables-discovery", "tables-directory", "tables-scope") and os.getenv("S3CHAOS_TABLE_WAREHOUSE")
+            and os.getenv("S3CHAOS_TABLE_WAREHOUSE") == os.getenv("S3CHAOS_OPERATOR_WAREHOUSE")):
+        missing.append("S3CHAOS_OPERATOR_WAREHOUSE")
+    for key in ("S3CHAOS_TIER_CONTROL", "S3CHAOS_REPLICA_CONTROL", "S3CHAOS_RESTORE_CONTROL", "S3CHAOS_FAULT_CONTROL", "S3CHAOS_MEMBER_CONTROL",
+                "S3CHAOS_TABLE_WORKER_CONTROL", "RUSTFS_BINARY", "OLD_RUSTFS_BINARY",
                 "UPGRADE_IDENTITY", "UPGRADE_TRANSITION"):
         if key in case["env"] and key not in missing:
             path = Path(os.environ[key])
             if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
                 missing.append(key)
+    if "S3CHAOS_CAPACITY_ROOT" in required and "S3CHAOS_CAPACITY_ROOT" not in missing:
+        from protocol.s3.capacity import scratch
+        try:
+            scratch()
+        except (OSError, SmokeFailure, ValueError):
+            missing.append("S3CHAOS_CAPACITY_ROOT")
     if case["id"] == "s3-clients":
         from protocol.s3.clients import CLIENTS
         configured = os.getenv("S3CHAOS_CLIENTS")
@@ -99,18 +146,28 @@ def prerequisites(case):
             missing.append("S3CHAOS_CLIENTS")
         if os.getenv("AWS_SESSION_TOKEN"):
             missing.append("mc requires non-session credentials")
+    if "S3CHAOS_ARCHIVE_TIER" in required and "S3CHAOS_ARCHIVE_TIER" not in missing:
+        tier = os.environ["S3CHAOS_ARCHIVE_TIER"]
+        if not re.fullmatch("[A-Z][A-Z0-9_-]{1,30}", tier) or tier == "STANDARD":
+            missing.append("S3CHAOS_ARCHIVE_TIER")
     nodes = set()
     for key in required:
-        if key not in missing and (key.startswith("NODE_") or key in ("S3CHAOS_ENDPOINT", override)):
+        if key not in missing and (key.startswith("NODE_") or key in ("S3CHAOS_ENDPOINT", "S3CHAOS_REPLICA_ENDPOINT", override)):
             try:
                 addr = urlsplit(os.environ[key])
+                if key == "NODE_1" and "S3CHAOS_REPLICA_ENDPOINT" in required:
+                    from protocol.s3.remote import safe_registration
+                    if not safe_registration(os.environ[key]):
+                        missing.append(key)
                 origin = (addr.scheme, addr.hostname, addr.port or (443 if addr.scheme == "https" else 80))
+                if case["id"] == "tables-operators" or case["id"].removeprefix("tables-") in TABLE_WORKERS:
+                    origin = origin[1:]
                 if (origin in nodes or addr.scheme not in ("http", "https") or not addr.hostname
                         or case["id"] == "s3-sse-c" and addr.scheme != "https"
                         or addr.username is not None or addr.password is not None or addr.query or addr.fragment
                         or addr.path not in ("", "/") or addr.port == 0 or any(c.isspace() for c in os.environ[key])):
                     missing.append(key)
-                if key.startswith("NODE_"):
+                if key.startswith("NODE_") or key == "S3CHAOS_REPLICA_ENDPOINT":
                     nodes.add(origin)
             except ValueError:
                 missing.append(key)
@@ -218,12 +275,34 @@ def complete(case, data, history, *, scheduled=True, root=None):
     if (scheduled and key != "s3-vectors-quality" and "nodes" in case
             and len(set(data["endpoints"])) != case["nodes"]):
         return False
+    if key == "s3-migration-pages":
+        from protocol.s3.migration import complete as migration_complete
+        return migration_complete(data, history)
+    if key in ("s3-browser-cors", "s3-interoperability"):
+        worker = import_module("protocol.s3.browser" if key == "s3-browser-cors" else "protocol.s3.interoperability")
+        if data["case"] != key or root is None or data["run_id"] != root.name:
+            return False
+        try:
+            worker.validate(data, history)
+        except (SmokeFailure, StopIteration, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            return False
+        return True
     if case["domain"] == "s3":
         from protocol.s3.evidence import complete_checks
         return (data["case"] == key and data["cleanup"] == "passed" and data["requests"] == len(history)
                 and complete_checks(data, history)
                 and all(r["request_id"] and r["retries"] == 0 and r["http_status"] in r["expected_status"]
                         and r["outcome"] in ("rejected", "acknowledged") for r in history))
+    # Only dispatch to the fixed set of workers above. Each worker validates its own receipts.
+    if key.startswith("vectors-") and key[8:] in VECTOR_WORKERS:
+        module = "compaction" if key in ("vectors-compaction-control", "vectors-rebuild") else key[8:].replace("-", "_")
+        worker = import_module("protocol.vectors." + module)
+        return data["case"] == key and worker.complete(data)
+    if key.startswith("tables-") and key[7:] in TABLE_WORKERS:
+        worker = import_module("protocol.tables." + TABLE_WORKERS[key[7:]])
+        return data["case"] == key[7:] and worker.complete(data, history)
+    if key == "tables-operators":
+        return operators_complete(data, history, scheduled=scheduled)
     if case["domain"] == "tables":
         worker = {"tables-fresh-bucket": "tables-catalog", "tables-replay": "tables-race"}.get(key, key)
         if (worker != "tables-" + data["case"] or data["cleanup"] != "passed" or data["phase"] != "finished"
@@ -244,9 +323,13 @@ def complete(case, data, history, *, scheduled=True, root=None):
                     and bool(data["views"] and data["history"]) and data["bucket_smoke"]["status"] == "passed"
                     and bucket["cleanup"] == "passed" and bucket["blocked_deletes"] >= 2
                     and sorted(r["status"] for r in bucket["create_race"]) == [200, 409]
-                    and sorted(r["status"] for r in bucket["delete_race"]) == [204, 404])
+                    and (import_module("protocol.tables.fresh_bucket").complete(data, history) if fresh
+                         else sorted(r["status"] for r in bucket["delete_race"]) == [204, 404]))
         if key == "tables-maintenance":
             return maintenance_complete(data, history)
+        if key == "tables-engine-mutations":
+            from protocol.tables.engine_mutations import complete as mutations_complete
+            return mutations_complete(data, history)
         return engines_complete(data) and engine_exchanges(data, history)
     if (not vector_history(data) or len({r["request_id"] for r in history}) != len(history)
             or any(r["retries"] != 0 or r["http_status"] not in (200, 400, 404)
@@ -280,6 +363,10 @@ def observations(data, history):
     counts = Counter(r.get("http_status", r.get("status")) for r in history)
     result = {"requests": len(history), "http": {str(k): v for k, v in counts.items() if type(k) is int}}
     nodes = {node: i for i, node in enumerate(data.get("endpoints", []), 1)}
+    if data.get("case") in ("operators", *TABLE_WORKERS):
+        # Iceberg REST receipts identify nodes by authority.
+        hosts = [urlsplit(origin).netloc for origin in data.get("endpoints", [])]
+        nodes = {host: number for number, host in enumerate(hosts, 1) if hosts.count(host) == 1}
     recent, unexpected = [], []
     for i, request in enumerate(history, 1):
         status = request.get("http_status", request.get("status"))
@@ -329,7 +416,8 @@ def observations(data, history):
         checks = [c for c in data["cases"].values() if c.get("status") != "not_run"]
     if isinstance(checks, dict):
         checks = list(checks.values())
-    if checks:
+    # Some workers store snapshots or HTTP receipts here instead of per-check verdicts.
+    if checks and any(isinstance(c.get("status"), str) for c in checks):
         result.update(checks=len(checks), passed=sum(c.get("status") == "passed" for c in checks),
                       failed=[i for i, c in enumerate(checks, 1) if c.get("status") not in ("passed","pending","running")])
     if "history" in data and isinstance(data["history"], list):
@@ -489,7 +577,7 @@ def inspect(path, cases, expected=None, *, require_oidc=False):
     if key == "race" and data.get("scenario") == "replay":
         replay = cases["tables-race"] | {"id": "tables-replay"}
         return snapshot(None, [{"id": replay["id"], **review(replay, path, document=data)}])
-    if key in ("catalog", "race", "maintenance", "engines"):
+    if key in ("catalog", "race", "maintenance", "engines", "engine-mutations", "operators", *TABLE_WORKERS):
         key = "tables-fresh-bucket" if key == "catalog" and "arn" in data else "tables-" + key
     elif key == "member-recovery":
         key = "member-" + data["fault"] + ("-control" if data["healthy"] else "")

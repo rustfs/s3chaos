@@ -7,6 +7,7 @@ from unittest.mock import patch
 from urllib.parse import quote, urlsplit
 
 from protocol.s3.conditional import part_checksum
+from protocol.s3.cycles import canonical
 from protocol.s3.evidence import check_names, check_nodes, complete_checks
 from protocol.s3.fixture import checksum
 from protocol.s3.objects import BOUNDARY_KEY, OBJECT_CASES
@@ -86,6 +87,46 @@ def recording(data, calls, entries=None):
 
 def checked(data, calls):
     return complete_checks(*recording(data, calls))
+
+
+def bucket_setting_calls(endpoints, check):
+    calls = []
+
+    def append(operation, response=None, status=200, **params):
+        method = operation.partition('_')[0].upper()
+        website = operation == 'get_bucket_website'
+        sent = len(calls) * 100_000_000
+        calls.append(call(endpoints[-1 if method == 'GET' else 0], operation, method=method,
+                          params=dict(Bucket='source'), path='/source', signed=True, sent_ns=sent, finished_ns=sent + 1,
+                          input_sha256=checksum(canonical(dict(Bucket='source', **params)).encode()),
+                          http_status=status, expected_status=[200, 404] if website else [status],
+                          outcome='rejected' if status == 404 else 'acknowledged', response=response or {},
+                          code='NoSuchWebsiteConfiguration' if status == 404 else None))
+        if method == 'GET':
+            key = operation + ('_deleted' if not response else '')
+            check[key] = dict(attempts=1, seconds=0.1)
+
+    if check['name'] == 'bucket/website':
+        setting = dict(IndexDocument=dict(Suffix='index.html'))
+        append('put_bucket_website', WebsiteConfiguration=setting)
+        append('get_bucket_website', setting)
+        append('delete_bucket_website', status=204)
+        append('get_bucket_website', status=404)
+    elif check['name'] == 'bucket/accelerate':
+        append('put_bucket_accelerate_configuration', AccelerateConfiguration=dict(Status='Enabled'))
+        append('get_bucket_accelerate_configuration', dict(Status='Enabled'))
+    elif check['name'] == 'bucket/payment':
+        append('put_bucket_request_payment', RequestPaymentConfiguration=dict(Payer='Requester'))
+        append('get_bucket_request_payment', dict(Payer='BucketOwner'))
+        append('get_bucket_request_payment', dict(Payer='Requester'))
+        check['get_bucket_request_payment'].update(attempts=2, seconds=0.2)
+        append('put_bucket_request_payment', RequestPaymentConfiguration=dict(Payer='BucketOwner'))
+    else:
+        append('put_bucket_notification_configuration', NotificationConfiguration=dict(EventBridgeConfiguration={}))
+        append('get_bucket_notification_configuration', dict(EventBridgeConfiguration={}))
+        append('put_bucket_notification_configuration', NotificationConfiguration={})
+        append('get_bucket_notification_configuration')
+    return calls
 
 
 def conditional_recording(nodes):
@@ -174,26 +215,106 @@ class EvidenceTests(unittest.TestCase):
         for name in check_names(data):
             start = len(history)
             check = dict(name=name, request_start=start, status='passed')
-            if name == 'bucket/logging':
+            if name in ('bucket/website', 'bucket/accelerate', 'bucket/payment', 'bucket/notification'):
+                history.extend(bucket_setting_calls(endpoints, check))
+            elif name == 'bucket/logging':
                 check.update(destination=dict(run_id='id', bucket='qualification-logs-id', cleanup='passed'),
                              configuration=dict(TargetBucket='qualification-logs-id', TargetPrefix='access/id/'),
                              observed_log_objects=0)
+
+                destination = check['destination']['bucket']
+                objects = [(destination, 'sentinel', b'destination'), ('source', 'logging-sentinel', b'source')]
+                for bucket, key, body in objects:
+                    history.append(call(endpoints[0], 'put_object', method='PUT', path=f'/{bucket}/{key}',
+                                        params=dict(Bucket=bucket, Key=key), body_sha256=checksum(body),
+                                        response=dict(ETag=checksum(body))))
+
+                def logging_read(node, state):
+                    sent = 2 * len(history)
+                    history.append(call(node, 'get_bucket_logging', method='GET', path='/source',
+                                        params=dict(Bucket='source'), response=state, sent_ns=sent, finished_ns=sent + 1))
+
+                for node in endpoints:
+                    logging_read(node, {})
                 for phase, suffix in [('enabled', ''), ('disabled', '_deleted')]:
-                    check[phase] = [{'endpoint': n, 'status': 'passed', 'get_bucket_logging' + suffix: {'attempts': 1, 'seconds': 0.1}}
+                    check[phase] = [{'endpoint': n, 'status': 'passed', 'get_bucket_logging' + suffix: {'attempts': 2, 'seconds': 0.1}}
                                     for n in endpoints]
                     state = {'LoggingEnabled': check['configuration']} if phase == 'enabled' else {}
-                    history.append(call(endpoints[0], 'put_bucket_logging', params=dict(Bucket='source', BucketLoggingStatus=state)))
-                    history.extend(call(node, 'get_bucket_logging', params=dict(Bucket='source'), response=state)
-                                   for node in endpoints)
-                target = dict(case='logging-target', endpoints=endpoints, checks=[], bucket=check['destination']['bucket'])
+                    sent = 2 * len(history)
+                    history.append(call(endpoints[0], 'put_bucket_logging', method='PUT', path='/source', sent_ns=sent,
+                                        finished_ns=sent + 1, params=dict(Bucket='source', BucketLoggingStatus=state)))
+                    for node in endpoints:
+                        logging_read(node, {} if phase == 'enabled' else {'LoggingEnabled': check['configuration']})
+                        logging_read(node, state)
+                for node in endpoints:
+                    for bucket, key, body in reversed(objects):
+                        history.append(call(node, 'get_object', method='GET', path=f'/{bucket}/{key}',
+                                            params=dict(Bucket=bucket, Key=key),
+                                            response=dict(ETag=checksum(body), ContentLength=len(body))))
+                history.append(call(endpoints[0], 'list_objects_v2', method='GET', path='/' + destination,
+                                    params=dict(Bucket=destination), sent_ns=1000, finished_ns=1001, code=None,
+                                    signed=True, input_sha256=checksum(canonical(dict(Bucket=destination)).encode()),
+                                    response=dict(IsTruncated=False, KeyCount=1, Contents=[dict(Key='sentinel')])))
+                target = dict(case='logging-target', endpoints=endpoints, checks=[], bucket=destination)
                 _, history[start:] = recording(target, history[start:], [dict(Key='sentinel')])
+                for r in history[start:]:
+                    if r['operation'] in ('put_bucket_tagging', 'get_bucket_tagging'):
+                        r['owner_sha256'] = [checksum(b'id')]
             else:
                 op = 'head_bucket' if name == 'bucket/identity' else name
                 history.extend(call(node, op) for node in endpoints)
             data['checks'].append(dict(check, request_end=len(history)))
 
         self.assertTrue(checked(data, history))
-        read = next(r for r in history if r['operation'] == 'get_bucket_logging' and r['endpoint'] == endpoints[-1])
+        for op, index, edit in [('get_bucket_website', 0, dict(response={})),
+                                ('get_bucket_website', 1, dict(code='NoSuchBucket')),
+                                ('put_bucket_accelerate_configuration', 0, dict(input_sha256='different')),
+                                ('get_bucket_accelerate_configuration', 0, dict(response=dict(Status='Suspended'))),
+                                ('get_bucket_request_payment', 0, dict(response=dict(Payer='unknown'))),
+                                ('get_bucket_request_payment', 1, dict(response=dict(Payer='BucketOwner'))),
+                                ('get_bucket_request_payment', 1, dict(endpoint=endpoints[0], host='a:9000')),
+                                ('put_bucket_request_payment', 1, dict(signed=False)),
+                                ('get_bucket_notification_configuration', 0, dict(response={})),
+                                ('get_bucket_notification_configuration', 1, dict(response=dict(EventBridgeConfiguration={})))]:
+            receipt = [r for r in history if r['operation'] == op][index]
+            with self.subTest(operation=op, index=index, edit=edit), patch.dict(receipt, edit):
+                self.assertFalse(checked(data, history))
+        payment = next(c for c in data['checks'] if c['name'] == 'bucket/payment')
+        for change in (dict(attempts=1), dict(seconds=5.1), dict(seconds=0)):
+            with self.subTest(change=change), patch.dict(payment['get_bucket_request_payment'], change):
+                self.assertFalse(checked(data, history))
+        acceleration = next(r for r in history if r['operation'] == 'get_bucket_accelerate_configuration')
+        with patch.dict(acceleration, finished_ns=acceleration['sent_ns'] + 5_000_000_001):
+            self.assertFalse(checked(data, history))
+        with patch.dict(acceleration):
+            del acceleration['input_sha256'], acceleration['signed']
+            self.assertFalse(checked(data, history))
+        before, retry, read, *_ = [r for r in history if r['operation'] == 'get_bucket_logging' and r['endpoint'] == endpoints[-1]]
+        for receipt in (before, retry):
+            with patch.dict(receipt, response=dict(LoggingEnabled=dict(TargetBucket='foreign'))):
+                self.assertFalse(checked(data, history))
+        with patch.dict(retry, sent_ns=before['sent_ns']):
+            self.assertFalse(checked(data, history))
+        logged = next(c for c in data['checks'] if c['name'] == 'bucket/logging')
+        for receipt in (r for r in history if 'owner_sha256' in r):
+            with patch.dict(receipt, owner_sha256=[checksum(b'different')]):
+                self.assertFalse(checked(data, history))
+        with patch.dict(logged, observed_log_objects=1):
+            self.assertFalse(checked(data, history))
+        for op in ('get_object', 'put_object', 'list_objects_v2'):
+            receipt = next(r for r in history if r['operation'] == op)
+            with self.subTest(operation=op), patch.dict(receipt, path='/wrong'):
+                self.assertFalse(checked(data, history))
+        inventory = next(r['response'] for r in history if r['operation'] == 'list_objects_v2')
+        with patch.dict(inventory, KeyCount=2):
+            self.assertFalse(checked(data, history))
+        batch = next(r['params']['Delete'] for r in history if r['operation'] == 'delete_objects')
+        with patch.dict(batch, Objects=[dict(Key='sentinel'), dict(Key='access/id/late')]):
+            self.assertTrue(checked(data, history))
+            with patch.dict(logged, observed_log_objects=1), patch.dict(inventory, KeyCount=2, Contents=batch['Objects']):
+                self.assertTrue(checked(data, history))
+                with patch.dict(inventory, Contents=[dict(Key='sentinel'), dict(Key='access/id/missing')]):
+                    self.assertFalse(checked(data, history))
         target_head = next(r for r in reversed(history) if r['operation'] == 'head_bucket')
         with patch.dict(target_head, path='/different-bucket'):
             self.assertFalse(checked(data, history))

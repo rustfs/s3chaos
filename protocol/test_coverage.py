@@ -36,7 +36,9 @@ class CoverageInventory(TestCase):
         self.assertEqual(entries['tables'] - {'PyIceberg', 'Spark', 'DuckDB 1.5.5', 'Trino'},
                          {'CreateTableBucket', 'ListTableBuckets', 'GetTableBucket', 'DeleteTableBucket'})
         s3 = set(sdk.get_service_model('s3').operation_names)
-        self.assertEqual(entries['s3'] - s3, {'PostObject'})
+        extensions = {'DeleteBucketLogging', 'DeleteBucketNotificationConfiguration', 'ListObjectsV2WithMetadata',
+                      'ListObjectVersionsWithMetadata', 'BucketEngineOperation'}
+        self.assertEqual(entries['s3'] - s3, {'PostObject'} | extensions)
         for name in ('PutObject', 'ListObjectsV2', 'CompleteMultipartUpload', 'DeleteObjects', 'ListObjectVersions'):
             self.assertIn(name, entries['s3'])
         for name in ('oidc-services', 'oidc-policy', 'oidc-recovery', 'oidc-expiry'):

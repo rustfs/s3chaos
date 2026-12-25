@@ -40,7 +40,7 @@ def response_evidence(response):
     return detail
 
 
-def observe_requests(client, history):
+def observe_requests(client, history, *, session_id=None, observe_unavailable=False):
     url = urlsplit(client.meta.endpoint_url)
     if url.username is not None or url.password is not None or url.query or url.fragment:
         raise VectorMismatch("Expected an endpoint without credentials or query parameters")
@@ -49,6 +49,10 @@ def observe_requests(client, history):
         body = params.get("body") or b""
         record = {"node": client.meta.endpoint_url, "operation": model.name, "method": params["method"],
                   "path": urlsplit(params["url"]).path, "start_ns": time.time_ns(), "outcome": "unknown"}
+        if session_id is not None:
+            record["session_id"] = session_id
+        if model.name == "UntagResource":
+            record["query_sha256"] = hashlib.sha256(urlsplit(params["url"]).query.encode()).hexdigest()
         if isinstance(body, bytes):
             record["body_sha256"] = hashlib.sha256(body).hexdigest()
         context["s3chaos_start"] = record
@@ -61,8 +65,13 @@ def observe_requests(client, history):
         status = record["http_status"]
         if status is not None and 200 <= status < 300:
             record["outcome"] = "acknowledged"
-        elif status is not None and 400 <= status < 500:
+        elif (status is not None and 400 <= status < 500) or (
+                observe_unavailable and status == 503 and record.get("error_code") == "ServiceUnavailableException"):
             record["outcome"] = "rejected"
+            if observe_unavailable and status == 503 and model.name == "DeleteVectorBucket":
+                messages = {"Vector Catalog operation failed": "catalog", "Vector operation failed": "operation",
+                            "Vector service is unavailable": "vector-service", "Service is unavailable": "gateway"}
+                record["error_category"] = messages.get(parsed.get("Error", {}).get("Message"), "unclassified")
 
     def errored(exception, context, **kwargs):
         if "s3chaos_start" in context:

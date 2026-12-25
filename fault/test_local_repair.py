@@ -64,6 +64,22 @@ def damaged_fixture(scenario):
                              installed_ns=fault["removed_ns"]+2, control=control, installed=dict(control, inode=101))
     for step in record["steps"][1:]:
         step["isolated"] = {fault["name"]: deepcopy(fault["original"]), fault["name"]+".damaged": deepcopy(control)}
+    if scenario == "shard-corruption":
+        old, new = record["versions"]
+        last = steps[-1]
+        last["heads"] = [dict({k: v for k, v in row.items() if k not in ("sha256", "http")},
+                              http=dict(status=200, retries=0, request_id=f"head{i}"))
+                         for i, row in enumerate(last["readback"]["reads"])]
+        moved = []
+        for i in (1, 2, 3):
+            path, obj = repair.target(steps[0]["inventory"], i, 1)
+            moved.append(dict(path=path, original=dict(obj, inode=30+i), removed_ns=last["verified_ns"]+i))
+        record["excess"] = dict(pid=77, returncode=0, moved=moved, retained=[m["original"] for m in moved],
+                                ready_ns=600000000, verified_ns=610000000, stopped_ns=620000000,
+                                failures=[dict(requested=key, status=503, code="SlowDownRead", retries=0,
+                                               request_id=f"failed{i}") for i, key in enumerate((None, new["version"]))],
+                                historical=[dict(old, requested=old["version"],
+                                                 http=dict(status=200, retries=0, request_id="old"))])
     return record
 
 
@@ -119,6 +135,29 @@ class LocalRepairTests(unittest.TestCase):
                 broken = deepcopy(record)
                 mutation(broken["steps"][1])
                 self.assertFalse(repair.complete(broken, scenario))
+
+    def test_excess_loss_requires_version_heads_and_independent_read_failures(self):
+        record = damaged_fixture("shard-corruption")
+        step = record["excess"]
+        version = record["versions"][1]
+        step["failures"][1].update(status=200, version=version["version"], code="ResponseStreamingError",
+                                    received=0, declared=version["size"])
+        self.assertTrue(repair.complete(record, "shard-corruption"))
+        for change in (
+            lambda r: r.pop("excess"),
+            lambda r: r["steps"][-1]["heads"][0].update(size=1),
+            lambda r: r["excess"]["moved"][2].update(path=r["excess"]["moved"][1]["path"]),
+            lambda r: r["excess"]["moved"].pop(),
+            lambda r: r["excess"]["failures"][0].update(status=404, code="NoSuchKey"),
+            lambda r: r["excess"]["failures"][0].update(request_id="old"),
+            lambda r: r["excess"]["failures"][1].update(received=version["size"]),
+            lambda r: r["excess"]["failures"][1].update(code=None),
+            lambda r: r["excess"]["historical"][0].update(version=version["version"]),
+            lambda r: r["excess"].update(returncode=1),
+        ):
+            broken = deepcopy(record)
+            change(broken)
+            self.assertFalse(repair.complete(broken, "shard-corruption"))
 
     def test_offline_install_retains_both_exact_control_files(self):
         for fault in repair.FAULTS[:2]:

@@ -13,9 +13,26 @@ from uuid import uuid4
 
 from protocol.cross_node import OWNER, client, empty_prefix, require, save
 from protocol.data_smoke import now, sdk_versions
-from . import catalog, commits, extensions
+from . import (activation, backup_integrity, boundaries, catalog, commits, compaction, conflicts, directory, discovery, extensions, heartbeat,
+               mixed_commits, namespace_churn, namespace_races, operators, revisions, scheduler, scope, worker_takeover)
 from .buckets import bucket_arn, check_status, defer_mutation_interrupt, delete_bucket, finish_mutation, run as bucket_smoke
 from .smoke import SmokeFailure, make_catalog, step
+
+
+PAIRED_CASES = {'discovery': discovery, 'directory': directory, 'scope': scope}
+TABLE_CASES = {'mixed-commits': mixed_commits,
+               'worker-takeover': worker_takeover,
+               'compaction': compaction, 'boundaries': boundaries, 'catalog-conflicts': conflicts, 'backup-integrity': backup_integrity,
+               'namespace-churn': namespace_churn, 'namespace-races': namespace_races, 'revisions': revisions, 'scheduler': scheduler,
+               'heartbeat': heartbeat, 'heartbeat-ownership': heartbeat}
+PRIVATE_CASES = (
+    'auto-quarantine', 'backup-files', 'catalog-retirement', 'index-recovery', 'write-interruption',
+    'bucket-access', 'bucket-races', 'catalog-restart', 'disaster-recovery', 'expired-heartbeat',
+    'expiry', 'file-cleanup', 'imports', 'missing-files', 'parallel-queues',
+    'permissions', 'publication', 'quarantine', 'records', 'restart',
+    'rolling', 'staged-cleanup', 'unpublished', 'worker-recovery',
+)
+FOUR_NODE_CASES = ('operators', 'activation', *PAIRED_CASES, *TABLE_CASES)
 
 
 def endpoints(values, race):
@@ -126,6 +143,17 @@ def managed_bucket(tables, state, denied):
             bucket_race(tables, state, True)
         access_checks(tables, state, denied)
         yield
+        if 'retirement' in state:
+            from . import fresh_bucket
+
+            with step('concurrent deletion and recreation of an empty bucket'):
+                empty = state['empty_bucket'] = dict(warehouse='table-empty-' + state['run_id'])
+                with managed_bucket(tables, empty, False):
+                    require(empty['bucket_owned'], 'missing independent empty bucket')
+            with step('nonempty table bucket after dropping the registrations'):
+                fresh_bucket.protected_deletes(tables, state)
+            # Require final cleanup below even when both expected protection checks succeeded.
+            return
         with step('table bucket deletion and recreation'):
             state['cleanup'] = 'pending'
             with finish_mutation():
@@ -145,7 +173,11 @@ def managed_bucket(tables, state, denied):
                 with step('table bucket cleanup'):
                     if state['cleanup'] != 'failed':
                         state['cleanup'] = 'running'
-                    delete_bucket(tables, state['arn'])
+                    if 'retirement' in state:
+                        from . import fresh_bucket
+                        fresh_bucket.cleanup(tables, state)
+                    else:
+                        delete_bucket(tables, state['arn'])
                 state['bucket_owned'] = False
                 if state['cleanup'] != 'failed':
                     state['cleanup'] = 'passed'
@@ -195,7 +227,8 @@ def bucket_lifecycle(tables, state, denied):
 def cleanup(c, state):
     ns = state['namespace']
     require(c.load_namespace_properties(ns).get(OWNER) == state['run_id'], 'cannot verify namespace ownership')
-    if state['case'] == 'catalog':
+    if state['case'] in ('catalog', 'discovery', 'catalog-conflicts', 'backup-integrity') or (
+            state['case'] == 'scope' and 'sibling' in state):
         views = ns + '/views'
         for entry in catalog.rest(c, views)['identifiers']:
             require(entry['namespace'] == [ns] and entry['name'] in ('view_a', 'view_b'), 'foreign view in namespace')
@@ -218,7 +251,15 @@ def cleanup(c, state):
 
 
 def run(args, state):
-    nodes = endpoints(args.endpoint or [os.environ.get('S3CHAOS_ENDPOINT', '')], args.case == 'race')
+    if args.case in PRIVATE_CASES:
+        from importlib import import_module
+        module = 'worker_recovery' if args.case == 'expired-heartbeat' else args.case.replace("-", "_")
+        import_module("protocol.tables." + module).run(args, state)
+        return
+    if args.case in FOUR_NODE_CASES:
+        nodes = catalog.operator_endpoints(args.endpoint or [])
+    else:
+        nodes = endpoints(args.endpoint or [os.environ.get('S3CHAOS_ENDPOINT', '')], args.case == 'race')
     restoring = args.stage in ('resume', 'cleanup')
     if restoring:
         saved = json.loads(args.state.read_text())
@@ -232,7 +273,7 @@ def run(args, state):
     else:
         run_id = uuid4().hex
     dedicated = args.case == 'catalog' and args.fresh_bucket
-    warehouse = f'table-test-{run_id}' if dedicated else args.warehouse
+    warehouse = f'table-test-{run_id}' if dedicated or args.case == 'activation' else args.warehouse
     require(warehouse and re.fullmatch('[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]', warehouse), 'a table bucket is required')
     prefix = f'test-{run_id}/'
     state.update(run_id=run_id, namespace='s3chaos_' + run_id, endpoints=nodes, region=args.region, warehouse=warehouse,
@@ -244,6 +285,14 @@ def run(args, state):
     if not restoring:
         state.update(history=[], requests=[], phase='creating')
     state.update(status='running', cleanup='pending')
+
+    if args.case == 'activation':
+        activation.run(nodes, state)
+        return
+    if args.case in PAIRED_CASES:
+        PAIRED_CASES[args.case].run(state, args.peer_warehouse, cleanup)
+        state.update(status='passed', phase='finished')
+        return
 
     def checkpoint():
         if args.state:
@@ -276,6 +325,10 @@ def run(args, state):
                 catalog.instrument(c, state['requests'])
                 catalogs.append(c)
             first = catalogs[0]
+            if args.case == 'operators':
+                operators.preflight(catalogs)
+            elif args.case == 'backup-integrity':
+                backup_integrity.empty(catalogs, state)
             if not restoring:
                 with finish_mutation():
                     first.create_namespace(state['namespace'], {OWNER: run_id, 'initial': 'yes'})
@@ -283,8 +336,17 @@ def run(args, state):
             owned_namespace = True
             if args.case == 'catalog':
                 check = (lambda: blocked_delete(tables, state)) if dedicated else None
+                if dedicated:
+                    from . import fresh_bucket
+                    fresh_bucket.watch(first, state)
                 catalog.lifecycle(first, state, check, args.require_vended)
                 extensions.native_checks(first, state)
+                if dedicated:
+                    fresh_bucket.capture(first, state)
+            elif args.case in TABLE_CASES:
+                TABLE_CASES[args.case].run(catalogs, state)
+            elif args.case == 'operators':
+                operators.run(catalogs, state, args.directory)
             elif args.case == 'maintenance':
                 catalog.seed(first, state)
                 catalog.maintenance(first, state)
@@ -300,6 +362,9 @@ def run(args, state):
                     commits.resume(catalogs, state)
                     if state['scenario'] == 'full':
                         commits.maintenance_race(catalogs, state)
+            elif args.case == 'engine-mutations':
+                from . import engine_mutations
+                engine_mutations.run(first, state)
             else:
                 from .engines import engine_matrix
                 engine_matrix(first, state, args.engines)
@@ -321,7 +386,7 @@ def run(args, state):
                         if owned_namespace:
                             state['cleanup'] = 'running'
                             cleanup(first, state)
-                            state['cleanup'] = 'passed'
+                            state['cleanup'] = operators.cleanup_status(state)
                         elif state['cleanup'] == 'pending':
                             fixture = state.get('bucket_lifecycle', state.get('bucket_smoke', {}))
                             state['cleanup'] = fixture.get('cleanup', 'not_run')
@@ -333,24 +398,47 @@ def run(args, state):
                         raise SmokeFailure(state['primary_failure'] + ' / ' + str(exc)) from exc
                 if 'primary_failure' not in state:
                     check_interrupt()
+    if dedicated:
+        with step('verify retirement of the catalog after native cleanup'):
+            fresh_bucket.verify_retirement(state)
     state.update(status='cleaned' if args.stage == 'cleanup' else 'passed', phase='finished')
     checkpoint()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=['catalog', 'race', 'maintenance', 'engines'])
+    parser.add_argument('case', choices=['catalog', *FOUR_NODE_CASES, *PRIVATE_CASES, 'race', 'maintenance', 'engines', 'engine-mutations'])
     parser.add_argument('--endpoint', action='append')
+    parser.add_argument('--binary', help='RustFS executable for the private restart case')
     parser.add_argument('--region', default=os.environ.get('AWS_DEFAULT_REGION', 'us-east-1'))
-    parser.add_argument('--warehouse', default=os.environ.get('S3CHAOS_TABLE_WAREHOUSE'))
+    parser.add_argument('--warehouse')
+    parser.add_argument('--peer-warehouse')
     parser.add_argument('--scenario', choices=['full', 'replay'], help='race workload, default full')
     parser.add_argument('--stage', choices=['run', 'prepare', 'resume', 'cleanup'], default='run')
     parser.add_argument('--state', type=Path)
     parser.add_argument('--fresh-bucket', action='store_true')
+    parser.add_argument('--directory', action='store_true', help='exercise directory activation on an enabled fleet')
     parser.add_argument('--require-vended', action='store_true')
     parser.add_argument('--check-denied', action='store_true')
     parser.add_argument('--engines', nargs='+', choices=['duckdb', 'spark', 'trino'], default=['duckdb', 'spark', 'trino'])
     args = parser.parse_args()
+    if args.case in PRIVATE_CASES:
+        args.binary = args.binary or os.environ.get('RUSTFS_BINARY')
+        if not args.binary or args.endpoint or args.warehouse:
+            parser.error(f'{args.case} requires --binary or RUSTFS_BINARY and no supplied endpoint or warehouse')
+    elif args.binary:
+        parser.error('--binary requires a private server case')
+    if args.case == 'activation' and args.warehouse:
+        parser.error('activation generates its own bucket')
+    if args.warehouse is None and args.case not in (*PRIVATE_CASES, 'activation'):
+        key = 'S3CHAOS_OPERATOR_WAREHOUSE' if args.case in ('operators', 'backup-integrity') else 'S3CHAOS_TABLE_WAREHOUSE'
+        args.warehouse = os.environ.get(key)
+    if args.case in PAIRED_CASES:
+        args.peer_warehouse = args.peer_warehouse or os.environ.get('S3CHAOS_OPERATOR_WAREHOUSE')
+    elif args.peer_warehouse:
+        parser.error('--peer-warehouse requires discovery, directory or scope')
+    if args.directory and args.case != 'operators':
+        parser.error('--directory requires operators')
     if args.scenario and (args.case != 'race' or args.stage not in ('prepare', 'run')):
         parser.error('--scenario requires race --stage run or prepare. Resume uses the saved scenario.')
     if (args.stage != 'run') != bool(args.state) or args.state and args.case != 'race':
