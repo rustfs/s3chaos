@@ -9,8 +9,12 @@ from uuid import UUID
 
 from protocol.cross_node import OWNER, origins
 from protocol.evidence import positive_int
-from .catalog import COMPACTION_REQUEST, EXPIRATION_REQUEST
+from .catalog import COMPACTION_REQUEST, EXPIRATION_REQUEST, operator_endpoints, seed_rows
 from .smoke import SmokeFailure
+
+
+def checksum(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def http_receipts(requests):
@@ -415,3 +419,226 @@ def publication_complete(data, requests, *, scheduled):
             and calls[0]["request_sha256"] == calls[1]["request_sha256"] == digest
             and trace[-4:] == [("DELETE", table, 204), ("HEAD", table, 404),
                                ("DELETE", ns, 204), ("HEAD", ns, 404)])
+
+
+def _operator_exchanges(data, requests, hosts):
+    """Match every operator exchange. Only the four concurrent snapshot loads may finish out of order."""
+    root = f"/iceberg/v1/{data['warehouse']}"
+    catalog = root + "/catalog/"
+    namespaces = root + "/namespaces"
+    namespace = namespaces + "/" + data["namespace"]
+    witness = namespace + "_restore"
+    tables = namespace + "/tables"
+    table = tables + "/events"
+    directory = catalog + "directory"
+    backup, bridge = data["backup"], data["bridge"]
+    identity = {"backup-id": backup["backup_id"]}
+    cursor = 0
+
+    def call(node, method, path, status=200, *, digest=None):
+        nonlocal cursor
+        receipt = requests[cursor]
+        cursor += 1
+        if (receipt["method"], receipt["path"], receipt["node"], receipt["status"]) != (method, path, hosts[node], status):
+            raise ValueError("missing or out-of-order operator receipt")
+        if digest and receipt["request_sha256"] != digest:
+            raise ValueError("operator request body differs")
+        errors = {400: "BadRequestException", 409: "CommitFailedException"}
+        if status in errors and receipt["error_type"] != errors[status]:
+            raise ValueError("wrong operator rejection")
+        return receipt["request_sha256"]
+
+    def digest(payload):
+        return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+
+    def readback():
+        group = requests[cursor:cursor + 4]
+        if Counter(r["node"] for r in group) != Counter(hosts):
+            raise ValueError("incomplete four-node table read")
+        for receipt in group:
+            call(hosts.index(receipt["node"]), "GET", table)
+
+    def remove_witness():
+        call(0, "GET", witness)
+        call(0, "DELETE", witness, 204)
+        call(0, "HEAD", witness, 404)
+
+    def visible(node):
+        call(node, "GET", tables)
+        for index in range(4):
+            call(index, "HEAD", table, 204)
+        readback()
+
+    for index in range(4):
+        call(index, "GET", namespaces)
+        call(index, "GET", directory)
+    call(0, "POST", namespaces)
+    call(0, "GET", namespace)
+    call(0, "POST", tables)
+    for method in ("GET", "POST", "POST", "GET", "GET", "POST", "GET"):
+        call(0, method, table)
+    for index in (0, 1):
+        call(index, "POST", catalog + "warehouse-index/backfill", 204)
+        call(2, "GET", table)
+    if "directory_scans" in data:
+        for cancel in (True, False):
+            call(0, "POST", directory)
+            call(1, "GET", directory)
+            if not cancel:
+                for i in range(len(data["directory_scans"])):
+                    call((i + 1) % 4, "POST", directory)
+                call(2, "GET", directory)
+                visible(3)
+            call(3, "DELETE", directory)
+            call(0, "GET", directory)
+    visible(1)
+
+    call(0, "POST", namespaces)
+    call(0, "POST", catalog + "backup", digest=digest({}))
+    call(1, "POST", catalog + "backup/export", digest=digest(identity))
+    call(0, "GET", table)
+    remove_witness()
+    bad = call(2, "POST", catalog + "backup/import", 400)
+    if bad == backup["artifact_sha256"]:
+        return False
+    for index in (2, 3):
+        call(index, "POST", catalog + "backup/import", digest=backup["artifact_sha256"])
+        call(index, "HEAD", witness, 404)
+    call(0, "POST", catalog + "backup/export", digest=digest(identity))
+    bad = call(1, "POST", catalog + "backup/prepare", 400)
+    prepared = call(2, "POST", catalog + "backup/prepare")
+    if bad == prepared:
+        return False
+    call(3, "POST", catalog + "backup/prepare", digest=prepared)
+    call(3, "HEAD", witness, 404)
+    for index in (1, 2):
+        call(index, "POST", catalog + "restore", digest=digest(
+            {**identity, "restore-id": data["run_id"], "allow-replace": False}))
+    for index in range(4):
+        call(index, "GET", witness)
+        call(index, "GET", table + "/refs")
+    readback()
+    call(0, "HEAD", witness, 204)
+    remove_witness()
+
+    external = table + "/catalog/external"
+    pointer = table + "/metadata-location"
+    for method in ("GET", "POST", "GET"):
+        call(0, method, table)
+    call(0, "GET", pointer)
+    call(0, "POST", table + "/catalog/rollback")
+    call(1, "GET", pointer)
+    source = {"catalog": "glue", "external-namespace": data["namespace"], "external-table": "events",
+              "external-table-uuid": data["table_uuid"], "metadata-location": bridge["after"]}
+    for index in (0, 1):
+        call(index, "PUT", external, digest=digest(source))
+        call(2, "GET", external)
+        call(3, "GET", pointer)
+    sync = call(2, "POST", external + "/sync")
+    call(3, "GET", pointer)
+    call(0, "POST", external + "/sync", 409, digest=sync)
+    call(1, "GET", pointer)
+    call(3, "GET", external)
+    call(0, "GET", table)
+    readback()
+
+    path = table + "/maintenance/"
+    job = "jobs/" + data["maintenance_job"]["job"]
+    for method, suffix in (("GET", "config"), ("PUT", "config"), ("POST", "scheduler/run"),
+                           ("POST", job + "/quarantine"), ("GET", job), ("POST", "worker/run"),
+                           ("GET", job), ("PUT", "config")):
+        call(0, method, path + suffix)
+    call(1, "GET", path + job)
+    heartbeat = data["maintenance_job"]["heartbeat_sha256"]
+    if not re.fullmatch("[a-f0-9]{64}", heartbeat) or heartbeat in (hashlib.sha256(b"").hexdigest(), digest({})):
+        return False
+    call(2, "POST", path + job + "/heartbeat", 409, digest=heartbeat)
+    call(3, "GET", path + job)
+    readback()
+    for target in (namespace, tables, table):
+        call(0, "GET", target)
+    for target in (table, namespace):
+        call(0, "DELETE", target, 204)
+        call(0, "HEAD", target, 404)
+    return cursor == len(requests)
+
+
+def seeded_table_complete(data, requests, case, readback_count):
+    """Check a generated table with two immutable snapshots read through all four nodes."""
+    failures = ("primary_failure", "failure", "cleanup_failure", "operator_cleanup_failure", "failed_readbacks", "error")
+    if (data["case"] != case or data["status"] != "passed" or data["phase"] != "finished"
+            or data["cleanup"] != "passed" or any(data.get(k) for k in failures) or not http_receipts(requests)
+            or len({r["request_id"] for r in requests}) != len(requests)
+            or not all(isinstance(r["request_id"], str) and r["request_id"] for r in requests)):
+        return False
+    return two_snapshot_history(data, operator_endpoints(data["endpoints"]), readback_count)
+
+
+def two_snapshot_history(data, endpoints, readback_count):
+    run, bucket, ns = data["run_id"], data["warehouse"], data["namespace"]
+    location = f"s3://{bucket}/test-{run}/events"
+    if (not re.fullmatch("[a-f0-9]{32}", run) or ns != "s3chaos_" + run
+            or not re.fullmatch("[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket)
+            or data["prefix"] != f"test-{run}/" or data["location"] != location
+            or str(UUID(data["table_uuid"])) != data["table_uuid"]):
+        return False
+    first, second = data["history"]
+    rows = seed_rows(data)
+    for snapshot, count in ((first, 1), (second, 2)):
+        if (not positive_int(snapshot["id"]) or snapshot["rows"] != rows[:count]
+                or len(snapshot["files"]) != count or not all(
+                    re.fullmatch(re.escape(location) + r"/data/[\w.-]+\.parquet", uri) and n == 1 and positive_int(n)
+                    for uri, n in snapshot["files"].items())):
+            return False
+    read = {"nodes": [e + "/iceberg" for e in endpoints], "snapshot_count": 2, "current": second["id"]}
+    if (first["parent"] is not None or second["parent"] != first["id"] or first["id"] == second["id"]
+            or not first["files"].items() <= second["files"].items()
+            or data["readbacks"] != [read] * readback_count):
+        return False
+    return True
+
+
+def operators_complete(data, requests, *, scheduled):
+    """Check the isolated warehouse, repaired file, snapshots and node-specific operation history."""
+    try:
+        directory = "directory_scans" in data
+        if data["operator_cleanup"] != {"directory": "passed" if directory else "not_run", "witness": "passed"}:
+            return False
+        if scheduled and not directory:
+            return False
+        if directory:
+            scans = data["directory_scans"]
+            if (not 1 <= len(scans) <= 32 or not all(type(n) is int and 0 <= n <= 128 for n in scans)
+                    or not sum(scans)):
+                return False
+
+        if not seeded_table_complete(data, requests, "operators", 5 if directory else 4):
+            return False
+        first = data["history"][0]
+        endpoints, ns, bucket = operator_endpoints(data["endpoints"]), data["namespace"], data["warehouse"]
+        backup, bridge, job = data["backup"], data["bridge"], data["maintenance_job"]
+        revisions = data["metadata_revisions"]
+        if (len(revisions) != 4 or bridge["before"] not in revisions or bridge["after"] in revisions
+                or not all(uri.startswith(f"s3://{bucket}/") and f"/{ns}/tables/events/metadata/" in uri
+                           and positive_int(item["size_bytes"]) and re.fullmatch("[a-f0-9]{64}", item["sha256"])
+                           for uri, item in revisions.items())):
+            return False
+        prepared = backup["prepared"]
+        if (not all(re.fullmatch("[a-f0-9]{64}", h) for h in (backup["backup_id"], backup["artifact_sha256"],
+                                                             backup["catalog_fingerprint"], prepared["sha256"]))
+                or backup["catalog_fingerprint"] != backup["restored_fingerprint"]
+                or f"s3://{bucket}/{prepared['object']}" not in first["files"]
+                or not positive_int(prepared["size_bytes"]) or not positive_int(backup["verified_bytes"])
+                or backup["verified_bytes"] <= prepared["size_bytes"] + sum(r["size_bytes"] for r in revisions.values())
+                or backup["object_count"] < 4 or not positive_int(backup["verified_object_count"])
+                or backup["verified_object_count"] < 10
+                or not positive_int(bridge["generation"]) or bridge["synced_generation"] != bridge["generation"] + 1
+                or bridge["before"] == bridge["after"]
+                or not all(uri.startswith(f"s3://{bucket}/") and f"/{ns}/tables/events/metadata/" in uri
+                           for uri in (bridge["before"], bridge["after"]))
+                or not re.fullmatch("[A-Za-z0-9_-]+", job["job"]) or job["status"] != "SUCCESSFUL"
+                or job["late_heartbeat"] != 409 or not positive_int(job["audit_events"])):
+            return False
+        return _operator_exchanges(data, requests, [urlsplit(e).netloc for e in endpoints])
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, SmokeFailure):
+        return False

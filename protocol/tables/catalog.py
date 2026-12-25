@@ -9,8 +9,17 @@ from time import time_ns
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from protocol.cross_node import OWNER, require
+from protocol.cross_node import OWNER, origins, require
+from .buckets import finish_mutation
 from .smoke import SmokeFailure, check_table_target, http_observation, step, verify_rows, verify_snapshots
+
+
+def operator_endpoints(values):
+    """REST receipts retain only the host and port for each direct endpoint."""
+    nodes = origins(values)
+    require(len({urlsplit(node).netloc for node in nodes}) == len(nodes),
+            'operators requires four distinct host and port pairs')
+    return nodes
 
 
 def response_receipt(response):
@@ -30,6 +39,10 @@ def response_receipt(response):
 
 
 def instrument(catalog, evidence):
+    instrument_session(catalog._session, evidence)
+
+
+def instrument_session(session, evidence):
     """Record signed REST exchanges without request bodies, tokens or response credentials."""
     def record(response, **kwargs):
         request = response.request
@@ -42,21 +55,29 @@ def instrument(catalog, evidence):
                              finished_ns=time_ns(), latency_us=int(response.elapsed.total_seconds() * 1e6),
                              request_sha256=sha256(body).hexdigest()))
 
-    catalog._session.hooks['response'].append(record)
+    session.hooks['response'].append(record)
 
 
-def rest(catalog, path, method='GET', payload=None, *, status=200, key=None, params=None, delegate=False):
+def rest(catalog, path, method='GET', payload=None, *, status=200, key=None, params=None, delegate=False,
+         warehouse=False, raw=False):
     headers = {'X-Iceberg-Access-Delegation': 'vended-credentials' if delegate else None}
     if key:
         headers['Idempotency-Key'] = key
-    url = f'{catalog.uri.rstrip("/")}/v1/{catalog.properties["prefix"]}/namespaces/{path}'
-    with catalog._session.request(method, url, json=payload, headers=headers, params=params,
+    scope = 'catalog' if warehouse else 'namespaces'
+    url = f'{catalog.uri.rstrip("/")}/v1/{catalog.properties["prefix"]}/{scope}/{path}'
+    # Backup imports must preserve the exact bytes of the exported artifact.
+    if isinstance(payload, bytes):
+        headers['Content-Type'] = 'application/json'
+        body = {'data': payload}
+    else:
+        body = {'json': payload}
+    with catalog._session.request(method, url, **body, headers=headers, params=params,
                                   allow_redirects=False, timeout=(5, 90)) as response:
         if response.status_code != status:
             raise SmokeFailure(f'{method} {path}: expected HTTP {status}, {http_observation(response)}',
                                dict(node=catalog.uri, method=method, path=path, **response_receipt(response)))
         if method != 'HEAD' and status != 204:
-            return response.json()
+            return response.content if raw else response.json()
 
 
 def load(catalog, state, name='events'):
@@ -65,6 +86,26 @@ def load(catalog, state, name='events'):
     require(table.properties.get(OWNER) == state['run_id'] and str(table.metadata.table_uuid) == state['table_uuid']
             and table.location().rstrip('/') == state['location'], 'table ownership or location changed')
     return table
+
+
+def verify_empty_child(catalog, child, original_uuid):
+    """Resolve an ambiguous create only for the generated, empty child at its exact location."""
+    from uuid import UUID
+
+    if child.get('table_uuid'):
+        table = load(catalog, child)
+    else:
+        namespace = child['namespace']
+        require(catalog.load_namespace_properties(namespace).get(OWNER) == child['run_id'],
+                'Cannot confirm the secondary namespace')
+        endpoint = catalog.uri.rstrip('/').removesuffix('/iceberg')
+        table = check_table_target(catalog.load_table((namespace, 'events')), endpoint, child['warehouse'])
+        require(table.properties.get(OWNER) == child['run_id'] and table.location().rstrip('/') == child['location'],
+                'Cannot confirm the secondary table')
+    uid = str(table.metadata.table_uuid)
+    require(str(UUID(uid)) == uid and uid != original_uuid and not table.snapshots(),
+            'Expected an independent empty table')
+    child['table_uuid'] = uid
 
 
 def owned_metadata(table, state):
@@ -127,10 +168,18 @@ def row_table(table, rows):
 def create(catalog, state):
     import pyarrow as arrow
 
-    table = catalog.create_table((state['namespace'], 'events'), location=state['location'],
-                                 schema=arrow.schema([('id', arrow.int64()), ('value', arrow.string())]),
-                                 properties={OWNER: state['run_id'], 'commit.retry.num-retries': '0'})
-    state['table_uuid'] = str(table.metadata.table_uuid)
+    target = (state['namespace'], 'events')
+    with finish_mutation():
+        try:
+            table = catalog.create_table(target, location=state['location'],
+                                         schema=arrow.schema([('id', arrow.int64()), ('value', arrow.string())]),
+                                         properties={OWNER: state['run_id'], 'commit.retry.num-retries': '0'})
+        except (OSError, KeyboardInterrupt):
+            # Recover ownership after a lost create response without converting the failure to success.
+            if not state.get('table_uuid') and catalog.table_exists(target):
+                verify_empty_child(catalog, state, original_uuid=None)
+            raise
+        state['table_uuid'] = str(table.metadata.table_uuid)
     return load(catalog, state)
 
 
@@ -139,15 +188,35 @@ def append(table, row):
     return table.current_snapshot().snapshot_id
 
 
+def manifest_file(uri, location, identifier, metadata_location=None):
+    """Accept a direct Avro child of this table's own or managed metadata directory."""
+    if not isinstance(uri, str) or any(char in uri for char in ('%', '?', '#', '\\')):
+        return False
+    directory, _, name = uri.rpartition('/')
+    if not re.fullmatch(r'[\w.-]+\.avro', name) or {'.', '..'}.intersection(directory.split('/')):
+        return False
+    root = urlsplit(location)
+    if not root.path.startswith('/') or root.scheme not in ('', 'file', 's3') or (root.scheme == 's3') != bool(root.netloc):
+        return False
+    if directory == location.rstrip('/') + '/metadata':
+        return True
+    if root.scheme != 's3' or not isinstance(identifier, tuple) or len(identifier) != 2:
+        return False
+    namespace, table = identifier
+    managed = (re.escape(f's3://{root.netloc}/.rustfs-table/warehouses/') + r'[\w-][\w.-]*/namespaces/'
+               + re.escape(f'{namespace}/tables/{table}/metadata'))
+    return (re.fullmatch(managed, directory) is not None
+            and (metadata_location is None or metadata_location.rpartition('/')[0] == directory))
+
+
 def inventory(table, snapshot_id):
     """Traverse the snapshot's manifest list and independently verify each planned data file."""
     snapshot = table.snapshot_by_id(snapshot_id)
     prefix = table.location().rstrip('/') + '/'
-    metadata_prefix = table.metadata_location.rsplit('/', 1)[0] + '/'
-    require(snapshot and snapshot.manifest_list and snapshot.manifest_list.startswith((prefix, metadata_prefix)),
+    require(snapshot and manifest_file(snapshot.manifest_list, prefix, table.name(), table.metadata_location),
             'missing or misplaced manifest list')
     manifests = snapshot.manifests(table.io)
-    require(manifests and all(m.manifest_path.startswith((prefix, metadata_prefix)) and
+    require(manifests and all(manifest_file(m.manifest_path, prefix, table.name(), table.metadata_location) and
                               len(table.io.new_input(m.manifest_path)) == m.manifest_length for m in manifests),
             'missing, misplaced or truncated manifest')
     files = {}
@@ -337,11 +406,20 @@ def maintenance(catalog, state):
     state['compaction'] = {'files_before': len(current['files']), 'files_after': len(history[-1]['files'])}
 
 
-def seed(catalog, state):
+def seed_rows(state):
+    # File isolation checks need distinct Parquet contents even for same-name tables.
+    prefix = f"{state['warehouse']}_{state['namespace']}_event" if state.get('case') in ('scope', 'disaster-recovery') else 'event'
+    return [{'id': i, 'value': f'{prefix}_{i}'} for i in (1, 2)]
+
+
+def seed(catalog, state, *, capture_revision=None):
     table = create(catalog, state)
-    for i in (1, 2):
-        row = {'id': i, 'value': f'event_{i}'}
+    if capture_revision:
+        capture_revision(table, state)
+    for row in seed_rows(state):
         remember(state, append(table, row), (state['history'][-1]['rows'] if state['history'] else []) + [row])
+        if capture_revision:
+            capture_revision(table, state)
     check_history(load(catalog, state), state)
 
 

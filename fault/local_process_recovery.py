@@ -28,7 +28,7 @@ MODES = ("graceful", "abrupt", "pause", "replace-drive", "lost-replies", "cluste
 
 
 @contextmanager
-def server(binary, root, address, disks, settings=None):
+def server(binary, root, address, disks, settings=None, *, stderr=subprocess.DEVNULL):
     env = {"HOME": str(root), "PATH": os.defpath}
     env.update(RUSTFS_ADDRESS=address, RUSTFS_ACCESS_KEY=os.environ["AWS_ACCESS_KEY_ID"],
                RUSTFS_SECRET_KEY=os.environ["AWS_SECRET_ACCESS_KEY"], RUSTFS_CONSOLE_ENABLE="false",
@@ -36,7 +36,7 @@ def server(binary, root, address, disks, settings=None):
                RUSTFS_UNSAFE_BYPASS_DISK_CHECK="true", RUSTFS_RUNTIME_WORKER_THREADS="4")
     env.update(settings or {})
     process = subprocess.Popen([binary, "server", *disks], cwd=root, env=env,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                               stdout=subprocess.DEVNULL, stderr=stderr)
     try:
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:

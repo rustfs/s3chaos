@@ -156,12 +156,12 @@ class IntegrityTests(unittest.TestCase):
     def test_bucket_configuration_waits_only_for_the_prior_state(self):
         evidence = {}
         with patch.object(buckets.time, 'sleep'):
-            buckets.propagated(fake(reply(), reply(Status='Enabled')), 'config', 'Status', 'Enabled', None, evidence)
+            buckets.propagated(fake(reply(), reply(Status='Enabled')).call, 'config', 'Status', 'Enabled', None, evidence)
             self.assertEqual(evidence['config']['attempts'], 2)
             with self.assertRaises(SmokeFailure):
-                buckets.propagated(fake(reply(Status='other')), 'config', 'Status', 'Enabled', None, evidence)
+                buckets.propagated(fake(reply(Status='other')).call, 'config', 'Status', 'Enabled', None, evidence)
             with patch.object(buckets.time, 'monotonic', side_effect=[0, 5.01]), self.assertRaises(SmokeFailure):
-                buckets.propagated(fake(reply()), 'config', 'Status', 'Enabled', None, evidence)
+                buckets.propagated(fake(reply()).call, 'config', 'Status', 'Enabled', None, evidence)
 
     def test_protected_batch_cannot_report_partial_or_extra_results(self):
         free = {'Key': 'free', 'VersionId': '1'}
@@ -205,14 +205,19 @@ class IntegrityTests(unittest.TestCase):
         whole = ('version', '"etag"', b''.join(bodies), digest)
         rows = [{'PartNumber': i + 1, 'Size': 3, 'ChecksumSHA256': fixture.checksum(data)}
                 for i, data in enumerate(bodies)]
-        attrs = {'ETag': 'etag', 'VersionId': 'version', 'ObjectSize': 6, 'Checksum': {'ChecksumSHA256': digest},
+        attrs = {'ETag': 'etag', 'VersionId': 'version', 'ObjectSize': 6,
+                 'Checksum': {'ChecksumSHA256': digest.removesuffix('-2'), 'ChecksumType': 'COMPOSITE'},
                  'ObjectParts': {'TotalPartsCount': 2, 'IsTruncated': False, 'Parts': rows}}
         multipart.verify_attributes(attrs, bodies, whole)
         for bad in [rows[:-1], rows[::-1], [{**rows[0], 'ChecksumSHA256': 'x'}, rows[1]]]:
             with self.assertRaises(SmokeFailure):
                 multipart.verify_attributes({**attrs, 'ObjectParts': {**attrs['ObjectParts'], 'Parts': bad}}, bodies, whole)
-        with self.assertRaises(SmokeFailure):
-            multipart.verify_attributes({**attrs, 'Checksum': {'ChecksumSHA256': 'x'}}, bodies, whole)
+        for field, value in [('ChecksumSHA256', 'x'), ('ChecksumSHA256', digest), ('ChecksumType', 'FULL_OBJECT')]:
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(SmokeFailure, field):
+                multipart.verify_attributes({**attrs, 'Checksum': {**attrs['Checksum'], field: value}}, bodies, whole)
+        for field, value in [('VersionId', 'stale'), ('ETag', 'old'), ('ObjectSize', 3)]:
+            with self.subTest(field=field), self.assertRaisesRegex(SmokeFailure, field):
+                multipart.verify_attributes({**attrs, field: value}, bodies, whole)
 
     def test_fixture_does_not_delete_unowned_or_truncated_data(self):
         node = fake(reply(TagSet=[]))
@@ -249,7 +254,7 @@ class IntegrityTests(unittest.TestCase):
 
 class LoggingTests(unittest.TestCase):
     def test_logging_transitions_preserve_both_sentinels_and_clean_destination(self):
-        for fault in ('none', 'wrong-target', 'wrong-prefix', 'failed-disable', 'unexpected-log', 'cleanup'):
+        for fault in ('none', 'wrong-target', 'wrong-prefix', 'failed-disable', 'unexpected-log', 'bad-count', 'cleanup'):
             with self.subTest(fault=fault):
                 state, evidence, writes = {}, {}, []
                 target = Mock(bucket='logs')
@@ -257,7 +262,8 @@ class LoggingTests(unittest.TestCase):
                 def destination(action, **params):
                     if action == 'list_objects_v2':
                         key = 'other' if fault == 'unexpected-log' else state['prefix'] + 'log'
-                        return reply(IsTruncated=False, Contents=[{'Key': 'sentinel'}, {'Key': key}])
+                        return reply(IsTruncated=False, KeyCount=3 if fault == 'bad-count' else 2,
+                                     Contents=[{'Key': 'sentinel'}, {'Key': key}])
                     return reply()
 
                 def node_call(peer, action, **params):

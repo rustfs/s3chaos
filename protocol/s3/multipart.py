@@ -3,7 +3,8 @@
 from random import Random
 
 from protocol.cross_node import require
-from protocol.s3.conditional import enable_versioning, part_checksum, prepare_part, receipt, verify_history
+from protocol.s3.conditional import enable_versioning, part_checksum, prepare_part, put, receipt, verify_history
+from protocol.s3.lifecycle import attributes, secondary
 from protocol.s3.fixture import assert_deleted, checksum, etag, expected_error, race, read, status
 
 MIB = 1024 * 1024
@@ -41,14 +42,22 @@ def verify_parts(nodes, target, parts, bodies):
 
 def verify_attributes(reply, bodies, whole):
     identity, tag, data, digest = whole
-    require(reply['VersionId'] == identity and reply['ETag'].strip('"') == tag.strip('"')
-            and reply['ObjectSize'] == len(data) and reply['Checksum']['ChecksumSHA256'] == digest,
-            'object attributes differ from completion')
-    parts = reply['ObjectParts']
-    rows = [(p['PartNumber'], p['Size'], p['ChecksumSHA256']) for p in parts['Parts']]
-    require(parts['TotalPartsCount'] == len(bodies) and parts.get('IsTruncated') is False
-            and rows == [(i + 1, len(body), checksum(body)) for i, body in enumerate(bodies)],
-            'GetObjectAttributes part inventory mismatch')
+    # GetObjectAttributes reports the composite digest and the part count separately.
+    require(digest == part_checksum(bodies), 'completion checksum differs from uploaded parts')
+    sums = reply.get('Checksum', {})
+    parts = reply.get('ObjectParts', {})
+    fields = [('VersionId', reply.get('VersionId'), identity), ('ETag', reply.get('ETag', '').strip('"'), tag.strip('"')),
+              ('ObjectSize', reply.get('ObjectSize'), len(data)), ('ChecksumType', sums.get('ChecksumType'), 'COMPOSITE'),
+              ('ChecksumSHA256', sums.get('ChecksumSHA256'), digest.removesuffix(f'-{len(bodies)}')),
+              ('TotalPartsCount', parts.get('TotalPartsCount'), len(bodies)),
+              ('IsTruncated', parts.get('IsTruncated'), False), ('Parts count', len(parts.get('Parts', [])), len(bodies))]
+    for field, actual, expected in fields:
+        require(type(actual) is type(expected) and actual == expected,
+                f'GetObjectAttributes {field} expected {expected!r}, received {actual!r}')
+    for number, (part, body) in enumerate(zip(parts['Parts'], bodies), 1):
+        for field, expected in [('PartNumber', number), ('Size', len(body)), ('ChecksumSHA256', checksum(body))]:
+            actual = part.get(field)
+            require(actual == expected, f'GetObjectAttributes part {number} {field} expected {expected!r}, received {actual!r}')
 
 
 def multipart(nodes, args, check):
@@ -137,3 +146,111 @@ def complete_abort(nodes, args, check):
                             and listing.get('IsTruncated') is False, 'abort left version history')
             for node in nodes:
                 expected_error(node.call('list_parts', **target, allow=(404,)), (404, 'NoSuchUpload'))
+
+
+def active_uploads(node, key, expected):
+    page = node.call('list_multipart_uploads', Prefix=key)
+    uploads = sorted((row['Key'], row['UploadId']) for row in page.get('Uploads', []))
+    require(page.get('IsTruncated') is False and uploads == sorted((key, uid) for uid in expected),
+            'missing or unexpected upload identity')
+
+
+def same_key(nodes, seed, evidence):
+    first, last = nodes[0], nodes[-1]
+    key = 'same-key'
+    original = put(first, key, b'original')
+    created = race([(node, 'create_multipart_upload', {'Key': key, 'ChecksumAlgorithm': 'SHA256'})
+                    for node in (first, last)])
+    a, b = [dict(Key=key, UploadId=r['UploadId']) for r in created]
+    require(a['UploadId'] and b['UploadId'] and a != b, 'reused upload ID')
+    other_body = b'abort this upload'
+    other_part = upload(first, b, 1, other_body)
+    upload(last, a, 1, b'replace this part')
+    rng = Random(seed)
+    bodies = [rng.randbytes(16384 + i) for i in range(len(nodes))]
+    replies = race([(node, 'upload_part', {**a, 'PartNumber': 1, 'Body': data, 'ChecksumSHA256': checksum(data)})
+                    for node, data in zip(nodes, bodies)])
+    candidates = [check_part(r, 1, data) for r, data in zip(replies, bodies)]
+    part = first.call('list_parts', **a)['Parts'][0]
+    matches = [i for i, candidate in enumerate(candidates) if candidate['ETag'] == part['ETag']]
+    require(len(matches) == 1, 'replacement did not identify one acknowledged part')
+    winner = matches[0]
+    body, chosen = bodies[winner], candidates[winner]
+    for node in nodes:
+        active_uploads(node, key, [a['UploadId'], b['UploadId']])
+        for task, data, receipt_part in ((a, body, chosen), (b, other_body, other_part)):
+            verify_parts([node], task, [receipt_part], [data])
+            read_part(node, task, 1, data, 'IN_PROGRESS', receipt_part['ETag'])
+        verify_history(node, key, [original])
+    last.call('abort_multipart_upload', **b, expected=204)
+    expected_error(first.call('upload_part', **b, PartNumber=1, Body=b'late', allow=(404,)), (404, 'NoSuchUpload'))
+    for node in nodes:
+        expected_error(node.call('get_part', **b, PartNumber=1, allow=(404,)), (404, 'NoSuchUpload'))
+        expected_error(node.call('list_parts', **b, allow=(404,)), (404, 'NoSuchUpload'))
+        active_uploads(node, key, [a['UploadId']])
+        verify_parts([node], a, [chosen], [body])
+        verify_history(node, key, [original])
+    completed = first.call('complete_multipart_upload', **a, MultipartUpload={'Parts': [chosen]})
+    whole = receipt(completed, body, part_checksum([body]))
+    for node in nodes:
+        active_uploads(node, key, [])
+        read_part(node, a, 1, body, 'COMPLETED', chosen['ETag'])
+        verify_history(node, key, [original, whole])
+    evidence.update(completed=a['UploadId'], aborted=b['UploadId'], winner=nodes[winner].endpoint,
+                    versions=[original[0], whole[0]])
+
+
+def copy_retry(nodes, source, seed, evidence):
+    first, last = nodes[0], nodes[-1]
+    key = 'joined'
+    original = put(first, key, b'unchanged until completion')
+    enable_versioning([source])
+    bodies = [Random(seed).randbytes(5 * MIB), b'from second source']
+    previous = put(source, 'external', bodies[0])
+    put(source, 'external', b'later version')
+    suffix = put(first, 'suffix', bodies[1])
+    upload_id = first.call('create_multipart_upload', Key=key, ChecksumAlgorithm='SHA256')['UploadId']
+    task = {'Key': key, 'UploadId': upload_id}
+    external = {'Bucket': source.bucket, 'Key': 'external', 'VersionId': previous[0]}
+    copied = last.call('upload_part_copy', **task, PartNumber=1, CopySource=external)
+    require(copied.get('CopySourceVersionId') == previous[0], 'wrong source version on part copy')
+    part = check_part(copied['CopyPartResult'], 1, bodies[0])
+    source.call('delete_object', Key='external', VersionId=previous[0], expected=204)
+    missing = {'Bucket': source.bucket, 'Key': 'absent'}
+    expected_error(first.call('upload_part_copy', **task, PartNumber=1, CopySource=missing, allow=(404,)),
+                   (404, 'NoSuchKey'))
+    absent = {'PartNumber': 2, 'ETag': suffix[1], 'ChecksumSHA256': suffix[3]}
+    failed = last.call('complete_multipart_upload', **task, MultipartUpload={'Parts': [part, absent]}, allow=(400,))
+    expected_error(failed, (400, 'InvalidPart'))
+    for node in nodes:
+        verify_history(node, key, [original])
+        active_uploads(node, key, [upload_id])
+        verify_parts([node], task, [part], bodies[:1])
+    second = {'Bucket': first.bucket, 'Key': 'suffix', 'VersionId': suffix[0]}
+    copied = first.call('upload_part_copy', **task, PartNumber=2, CopySource=second)
+    require(copied.get('CopySourceVersionId') == suffix[0], 'wrong second copy source')
+    parts = [part, check_part(copied['CopyPartResult'], 2, bodies[1])]
+    last.call('delete_object', Key='suffix', VersionId=suffix[0], expected=204)
+    verify_parts(nodes, task, parts, bodies)
+    completed = last.call('complete_multipart_upload', **task, MultipartUpload={'Parts': parts})
+    joined = receipt(completed, b''.join(bodies), part_checksum(bodies))
+    for node in nodes:
+        active_uploads(node, key, [])
+        read(node.call('get_object', Key=key), joined[2], identity=joined[0], tag=joined[1])
+    replacement = put(first, key, b'single part replacement')
+    for node in nodes:
+        attributes(node, key, replacement, current=True)
+        attrs = node.call('get_object_attributes', Key=key, VersionId=joined[0],
+                          ObjectAttributes=['ETag', 'Checksum', 'ObjectParts', 'ObjectSize'])
+        verify_attributes(attrs, bodies, joined)
+        read(node.call('get_object', Key=key, VersionId=joined[0]), joined[2], identity=joined[0], tag=joined[1])
+    evidence.update(completed=upload_id, versions=[original[0], joined[0], replacement[0]],
+                    sources=[previous[0], suffix[0]])
+
+
+def isolation(nodes, args, check):
+    enable_versioning(nodes)
+    with check('multipart-isolation/same-key') as evidence:
+        same_key(nodes, args.seed, evidence)
+    with check('multipart-isolation/copy-retry') as evidence, secondary(nodes[0], args.region, evidence) as source:
+        copy_retry(nodes, source, args.seed, evidence)
