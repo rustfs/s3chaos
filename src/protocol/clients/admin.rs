@@ -352,6 +352,18 @@ impl RustfsAdminClient {
         {
             Ok(_) => Ok(()),
             Err(error) if error.is_not_found() || error.status == Some(404) => Ok(()),
+            Err(error) if error.status == Some(400) && error.code == "InvalidRequest" => {
+                match self.get_oidc_config().await {
+                    Ok(providers)
+                        if !providers
+                            .iter()
+                            .any(|provider| provider.provider_id == provider_id) =>
+                    {
+                        Ok(())
+                    }
+                    Ok(_) | Err(_) => Err(error),
+                }
+            }
             Err(error) => Err(error),
         }
     }
@@ -668,5 +680,103 @@ mod tests {
                 "partial update must omit {omitted} so server preservation is exercised"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn delete_oidc_provider_config_treats_400_invalid_request_as_absent_only_when_confirmed()
+    {
+        use super::RustfsAdminClient;
+        use crate::protocol::credentials::{AdminCredentials, SecretString};
+        use axum::{
+            Router,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{delete, get},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+
+        // 0 = absent in GET, 1 = still present in GET, 2 = GET returns 500
+        let mode = Arc::new(AtomicU8::new(0));
+        let get_mode = mode.clone();
+        let app = Router::new()
+            .route(
+                "/rustfs/admin/v3/oidc/config/{id}",
+                delete(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"code":"InvalidRequest","message":"OIDC provider not found"}"#,
+                    )
+                }),
+            )
+            .route(
+                "/rustfs/admin/v3/oidc/config",
+                get(move || {
+                    let current = get_mode.load(Ordering::SeqCst);
+                    async move {
+                        match current {
+                            0 => (StatusCode::OK, r#"{"providers":[]}"#).into_response(),
+                            1 => (
+                                StatusCode::OK,
+                                r#"{"providers":[{"provider_id":"temp-provider","enabled":true,"display_name":"Temp","config_url":"https://idp.example/.well-known/openid-configuration","client_id":"cid"}]}"#,
+                            )
+                                .into_response(),
+                            _ => (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                r#"{"code":"InternalError","message":"boom"}"#,
+                            )
+                                .into_response(),
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve axum");
+        });
+
+        let client = RustfsAdminClient::new(
+            format!("http://{addr}"),
+            "us-east-1",
+            AdminCredentials {
+                access_key: SecretString::new("test-access").expect("ak"),
+                secret_key: SecretString::new("test-secret").expect("sk"),
+                session_token: None,
+            },
+        )
+        .expect("admin client");
+
+        // Case 1: 400 InvalidRequest + GET confirms absent -> Ok(())
+        mode.store(0, Ordering::SeqCst);
+        client
+            .delete_oidc_provider_config("temp-provider")
+            .await
+            .expect("400 InvalidRequest with confirmed absence must succeed");
+
+        // Case 2: 400 InvalidRequest + GET still shows provider -> original 400 InvalidRequest error
+        mode.store(1, Ordering::SeqCst);
+        let still_present = client
+            .delete_oidc_provider_config("temp-provider")
+            .await
+            .expect_err("400 InvalidRequest while provider still exists must fail");
+        assert_eq!(still_present.status, Some(400));
+        assert_eq!(still_present.code, "InvalidRequest");
+
+        // Case 3: 400 InvalidRequest + GET lookup fails -> preserve original 400 InvalidRequest error
+        mode.store(2, Ordering::SeqCst);
+        let lookup_failed = client
+            .delete_oidc_provider_config("temp-provider")
+            .await
+            .expect_err("400 InvalidRequest when GET lookup fails must preserve original error");
+        assert_eq!(lookup_failed.status, Some(400));
+        assert_eq!(lookup_failed.code, "InvalidRequest");
+
+        server.abort();
     }
 }

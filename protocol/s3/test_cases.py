@@ -488,12 +488,14 @@ class DeletePreconditionsAndSparsePartTests(unittest.TestCase):
             def handle_op(op):
                 def inner(**kwargs):
                     method = {'head_bucket': 'HEAD', 'create_bucket': 'PUT', 'put_bucket_tagging': 'PUT',
-                              'delete_objects': 'POST', 'get_bucket_tagging': 'GET',
+                              'head_object': 'HEAD', 'delete_objects': 'POST', 'get_bucket_tagging': 'GET',
                               'list_multipart_uploads': 'GET', 'list_object_versions': 'GET',
                               'delete_bucket': 'DELETE'}[op]
                     callbacks['before-send.s3'](SimpleNamespace(method=method, url='https://node0/bkt-dt'))
                     if op == 'head_bucket':
                         return reply(404, 'NotFound')
+                    if op == 'head_object':
+                        return reply(ContentLength=10, LastModified=mtime)
                     if op == 'get_bucket_tagging':
                         return reply(TagSet=[{'Key': 's3chaos-owner', 'Value': 'run-dt'}])
                     if op == 'list_multipart_uploads':
@@ -503,24 +505,30 @@ class DeletePreconditionsAndSparsePartTests(unittest.TestCase):
                     if op == 'delete_bucket':
                         return reply(204)
                     if op == 'delete_objects':
-                        return reply(Deleted=[{'Key': 'k'}], Errors=[])
+                        return reply(Deleted=[{'Key': 'k'}], Errors=[{'Key': 'm', 'Code': 'PreconditionFailed'}])
                     return reply()
                 return inner
 
-            for op_name in ('head_bucket', 'create_bucket', 'put_bucket_tagging', 'delete_objects',
-                            'get_bucket_tagging', 'list_multipart_uploads', 'list_object_versions',
-                            'delete_bucket'):
+            for op_name in ('head_bucket', 'create_bucket', 'put_bucket_tagging', 'head_object',
+                            'delete_objects', 'get_bucket_tagging', 'list_multipart_uploads',
+                            'list_object_versions', 'delete_bucket'):
                 getattr(fake_client, op_name).side_effect = handle_op(op_name)
 
             with patch.object(fixture, 'sdk', return_value=fake_client):
                 with fixture.fixture(result, directory, ['https://node0']) as nodes:
+                    nodes[0].call('head_object', Key='k')
                     nodes[0].call('delete_objects', Delete={'Objects': [
                         {'Key': 'k', 'LastModifiedTime': mtime, 'Size': 10},
                     ]})
 
             events = [json.loads(line) for line in (directory / 'events.jsonl').read_text().splitlines()]
             requests = [json.loads(line) for line in (directory / 'requests.jsonl').read_text().splitlines()]
+            head_req = next(r for r in requests if r['operation'] == 'head_object')
             del_event = next(e for e in events if e['operation'] == 'delete_objects')
             del_req = next(r for r in requests if r['operation'] == 'delete_objects')
+            self.assertEqual(head_req['response']['LastModified'], '2026-01-01T12:00:00Z')
+            self.assertEqual(head_req['response']['ContentLength'], 10)
             self.assertEqual(del_event['params']['Delete']['Objects'][0]['LastModifiedTime'], '2026-01-01T12:00:00Z')
             self.assertEqual(del_req['params']['Delete']['Objects'][0]['LastModifiedTime'], '2026-01-01T12:00:00Z')
+            self.assertEqual(del_req['response']['Deleted'], [{'Key': 'k'}])
+            self.assertEqual(del_req['response']['Errors'], [{'Key': 'm', 'Code': 'PreconditionFailed'}])

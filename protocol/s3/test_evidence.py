@@ -600,53 +600,174 @@ class EvidenceTests(unittest.TestCase):
 
     def test_delete_preconditions_and_sparse_multipart_evidence_checks(self):
         nodes = NODES[:2]
-        data = dict(endpoints=nodes)
+        bucket = 'source'
+        data = dict(endpoints=nodes, bucket=bucket)
+        key_a = 'delete-preconditions/alpha'
+        key_b = 'delete-preconditions/beta'
+        size_a, size_b = 21, 28
+        mtime_a = '2026-01-01T12:00:00Z'
+        mtime_b = '2026-01-01T12:05:00Z'
+
         mismatch_calls = [
-            call(nodes[0], 'put_object'), call(nodes[0], 'put_object'),
-            call(nodes[-1], 'head_object'), call(nodes[-1], 'head_object'),
-            call(nodes[-1], 'delete_objects'),
-            call(nodes[0], 'get_object'), call(nodes[-1], 'get_object'),
+            call(nodes[0], 'put_object', method='PUT', path=f'/{bucket}/{key_a}',
+                 params=dict(Bucket=bucket, Key=key_a)),
+            call(nodes[0], 'put_object', method='PUT', path=f'/{bucket}/{key_b}',
+                 params=dict(Bucket=bucket, Key=key_b)),
+            call(nodes[-1], 'head_object', method='HEAD', path=f'/{bucket}/{key_a}',
+                 params=dict(Bucket=bucket, Key=key_a),
+                 response=dict(ContentLength=size_a, LastModified=mtime_a)),
+            call(nodes[-1], 'head_object', method='HEAD', path=f'/{bucket}/{key_b}',
+                 params=dict(Bucket=bucket, Key=key_b),
+                 response=dict(ContentLength=size_b, LastModified=mtime_b)),
+            call(nodes[-1], 'delete_objects', method='POST', path=f'/{bucket}',
+                 params=dict(Bucket=bucket, Delete={'Objects': [
+                     {'Key': key_a, 'LastModifiedTime': '2026-01-01T11:00:00Z', 'Size': size_a},
+                     {'Key': key_b, 'LastModifiedTime': mtime_b, 'Size': size_b + 1},
+                 ]}),
+                 response=dict(Deleted=[], Errors=[
+                     {'Key': key_a, 'Code': 'PreconditionFailed'},
+                     {'Key': key_b, 'Code': 'PreconditionFailed'},
+                 ])),
+            call(nodes[0], 'get_object', method='GET', path=f'/{bucket}/{key_a}',
+                 params=dict(Bucket=bucket, Key=key_a), response=dict(ContentLength=size_a)),
+            call(nodes[0], 'get_object', method='GET', path=f'/{bucket}/{key_b}',
+                 params=dict(Bucket=bucket, Key=key_b), response=dict(ContentLength=size_b)),
+            call(nodes[-1], 'get_object', method='GET', path=f'/{bucket}/{key_a}',
+                 params=dict(Bucket=bucket, Key=key_a), response=dict(ContentLength=size_a)),
+            call(nodes[-1], 'get_object', method='GET', path=f'/{bucket}/{key_b}',
+                 params=dict(Bucket=bucket, Key=key_b), response=dict(ContentLength=size_b)),
+        ]
+        mixed_calls = [
+            call(nodes[-1], 'delete_objects', method='POST', path=f'/{bucket}',
+                 params=dict(Bucket=bucket, Delete={'Objects': [
+                     {'Key': key_a, 'LastModifiedTime': mtime_a, 'Size': size_a},
+                     {'Key': key_b, 'LastModifiedTime': '2026-01-01T13:05:00Z', 'Size': size_b + 7},
+                 ]}),
+                 response=dict(Deleted=[{'Key': key_a}], Errors=[
+                     {'Key': key_b, 'Code': 'PreconditionFailed'},
+                 ])),
+            call(nodes[0], 'get_object', method='GET', path=f'/{bucket}/{key_a}',
+                 http_status=404, outcome='rejected', code='NoSuchKey',
+                 params=dict(Bucket=bucket, Key=key_a), response={}),
+            call(nodes[0], 'get_object', method='GET', path=f'/{bucket}/{key_b}',
+                 params=dict(Bucket=bucket, Key=key_b), response=dict(ContentLength=size_b)),
+            call(nodes[-1], 'get_object', method='GET', path=f'/{bucket}/{key_a}',
+                 http_status=404, outcome='rejected', code='NoSuchKey',
+                 params=dict(Bucket=bucket, Key=key_a), response={}),
+            call(nodes[-1], 'get_object', method='GET', path=f'/{bucket}/{key_b}',
+                 params=dict(Bucket=bucket, Key=key_b), response=dict(ContentLength=size_b)),
+            call(nodes[0], 'delete_objects', method='POST', path=f'/{bucket}',
+                 params=dict(Bucket=bucket, Delete={'Objects': [
+                     {'Key': key_b, 'LastModifiedTime': mtime_b, 'Size': size_b},
+                 ]}),
+                 response=dict(Deleted=[{'Key': key_b}], Errors=[])),
+            call(nodes[0], 'get_object', method='GET', path=f'/{bucket}/{key_b}',
+                 http_status=404, outcome='rejected', code='NoSuchKey',
+                 params=dict(Bucket=bucket, Key=key_b), response={}),
+            call(nodes[-1], 'get_object', method='GET', path=f'/{bucket}/{key_b}',
+                 http_status=404, outcome='rejected', code='NoSuchKey',
+                 params=dict(Bucket=bucket, Key=key_b), response={}),
         ]
         self.assertTrue(check_nodes(data, dict(name='delete-preconditions/mismatch-preserved'), mismatch_calls))
         self.assertFalse(check_nodes(data, dict(name='delete-preconditions/mismatch-preserved'), mismatch_calls[:-1]))
+        self.assertTrue(check_nodes(data, dict(name='delete-preconditions/mixed-and-matching'), mixed_calls))
 
+        full_report = dict(
+            case='s3-delete-preconditions',
+            endpoints=nodes,
+            bucket=bucket,
+            checks=[
+                dict(name='delete-preconditions/mismatch-preserved', status='passed',
+                     request_start=0, request_end=len(mismatch_calls)),
+                dict(name='delete-preconditions/mixed-and-matching', status='passed',
+                     request_start=len(mismatch_calls), request_end=len(mismatch_calls) + len(mixed_calls)),
+            ],
+        )
+        full_data, full_history = recording(full_report, mismatch_calls + mixed_calls, entries=[])
+        self.assertTrue(complete_checks(full_data, full_history))
+
+        # Removing preconditions from delete_objects in either phase must fail qualification.
+        stripped_mismatch = deepcopy(mismatch_calls)
+        stripped_mismatch[4]['params']['Delete']['Objects'] = [{'Key': key_a}, {'Key': key_b}]
+        self.assertFalse(check_nodes(data, dict(name='delete-preconditions/mismatch-preserved'), stripped_mismatch))
+
+        stripped_mixed = deepcopy(mixed_calls)
+        stripped_mixed[0]['params']['Delete']['Objects'] = [{'Key': key_a}, {'Key': key_b}]
+        self.assertFalse(check_nodes(data, dict(name='delete-preconditions/mixed-and-matching'), stripped_mixed))
+
+        stripped_final = deepcopy(mixed_calls)
+        stripped_final[5]['params']['Delete']['Objects'] = [{'Key': key_b}]
+        self.assertFalse(check_nodes(data, dict(name='delete-preconditions/mixed-and-matching'), stripped_final))
+
+        # Cross-check: mixed-and-matching preconditions disagreeing with mismatch-preserved HEAD metadata must fail.
+        mismatched_head_cross = deepcopy(mixed_calls)
+        mismatched_head_cross[0]['params']['Delete']['Objects'][0]['Size'] = size_a + 1
+        bad_data, bad_history = recording(full_report, mismatch_calls + mismatched_head_cross, entries=[])
+        self.assertFalse(complete_checks(bad_data, bad_history))
+
+        # Changing the final GET of beta from 404 NoSuchKey to 200 must fail qualification.
+        beta_still_200 = deepcopy(mixed_calls)
+        beta_still_200[-1].update(http_status=200, outcome='acknowledged', code=None,
+                                  response=dict(ContentLength=size_b))
+        self.assertFalse(check_nodes(data, dict(name='delete-preconditions/mixed-and-matching'), beta_still_200))
+        bad_data, bad_history = recording(full_report, mismatch_calls + beta_still_200, entries=[])
+        self.assertFalse(complete_checks(bad_data, bad_history))
+
+        # Wrong delete_objects response Errors/Deleted must fail qualification.
+        wrong_error_code = deepcopy(mismatch_calls)
+        wrong_error_code[4]['response']['Errors'][0]['Code'] = 'AccessDenied'
+        self.assertFalse(check_nodes(data, dict(name='delete-preconditions/mismatch-preserved'), wrong_error_code))
+
+        sparse_key = 'multipart-sparse/zero-tail'
+        upload_id = 'upload-sparse-1'
         sparse_calls = [
-            call(nodes[0], 'create_multipart_upload'),
-            call(nodes[0], 'upload_part', params=dict(PartNumber=2)),
-            call(nodes[-1], 'upload_part', params=dict(PartNumber=5)),
-            call(nodes[-1], 'complete_multipart_upload'),
-            call(nodes[0], 'get_object', params=dict(Key='multipart-sparse/zero-tail'),
+            call(nodes[0], 'create_multipart_upload',
+                 params=dict(Bucket=bucket, Key=sparse_key),
+                 response=dict(UploadId=upload_id)),
+            call(nodes[0], 'upload_part',
+                 params=dict(Bucket=bucket, Key=sparse_key, UploadId=upload_id, PartNumber=2),
+                 response=dict(ETag='"etag-part-2"')),
+            call(nodes[-1], 'upload_part',
+                 params=dict(Bucket=bucket, Key=sparse_key, UploadId=upload_id, PartNumber=5),
+                 response=dict(ETag='"etag-part-5"')),
+            call(nodes[-1], 'complete_multipart_upload',
+                 params=dict(Bucket=bucket, Key=sparse_key, UploadId=upload_id, MultipartUpload={'Parts': [
+                     {'PartNumber': 2, 'ETag': '"etag-part-2"'},
+                     {'PartNumber': 5, 'ETag': '"etag-part-5"'},
+                 ]}),
+                 response=dict(ETag='"etag-complete-2"')),
+            call(nodes[0], 'get_object', params=dict(Bucket=bucket, Key=sparse_key),
                  response=dict(ContentLength=320)),
-            call(nodes[-1], 'get_object', params=dict(Key='multipart-sparse/zero-tail'),
+            call(nodes[-1], 'get_object', params=dict(Bucket=bucket, Key=sparse_key),
                  response=dict(ContentLength=320)),
-            call(nodes[0], 'head_object', http_status=206, params=dict(Key='multipart-sparse/zero-tail', PartNumber=2),
+            call(nodes[0], 'head_object', http_status=206, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
                  response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
-            call(nodes[0], 'get_object', http_status=206, params=dict(Key='multipart-sparse/zero-tail', PartNumber=2),
+            call(nodes[0], 'get_object', http_status=206, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
                  response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
-            call(nodes[-1], 'head_object', http_status=206, params=dict(Key='multipart-sparse/zero-tail', PartNumber=2),
+            call(nodes[-1], 'head_object', http_status=206, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
                  response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
-            call(nodes[-1], 'get_object', http_status=206, params=dict(Key='multipart-sparse/zero-tail', PartNumber=2),
+            call(nodes[-1], 'get_object', http_status=206, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
                  response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
-            call(nodes[0], 'head_object', http_status=200, params=dict(Key='multipart-sparse/zero-tail', PartNumber=5),
+            call(nodes[0], 'head_object', http_status=200, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
                  response=dict(ContentLength=0, PartsCount=2)),
-            call(nodes[0], 'get_object', http_status=200, params=dict(Key='multipart-sparse/zero-tail', PartNumber=5),
+            call(nodes[0], 'get_object', http_status=200, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
                  response=dict(ContentLength=0, PartsCount=2)),
-            call(nodes[-1], 'head_object', http_status=200, params=dict(Key='multipart-sparse/zero-tail', PartNumber=5),
+            call(nodes[-1], 'head_object', http_status=200, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
                  response=dict(ContentLength=0, PartsCount=2)),
-            call(nodes[-1], 'get_object', http_status=200, params=dict(Key='multipart-sparse/zero-tail', PartNumber=5),
+            call(nodes[-1], 'get_object', http_status=200, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
                  response=dict(ContentLength=0, PartsCount=2)),
             call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=1)),
+                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=1)),
             call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=3)),
+                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=3)),
             call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=999)),
+                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=999)),
             call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=1)),
+                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=1)),
             call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=3)),
+                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=3)),
             call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Key='multipart-sparse/zero-tail', PartNumber=999)),
+                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=999)),
         ]
         sparse_row = dict(
             name='multipart-sparse/upload-and-part-reads',
@@ -657,6 +778,31 @@ class EvidenceTests(unittest.TestCase):
             part2_content_range='bytes 0-319/320',
         )
         self.assertTrue(check_nodes(data, sparse_row, sparse_calls))
+        # Changing part 5's UploadId must fail qualification.
+        wrong_upload_id = deepcopy(sparse_calls)
+        wrong_upload_id[2]['params']['UploadId'] = 'upload-other'
+        self.assertFalse(check_nodes(data, sparse_row, wrong_upload_id))
+        # Changing completion parts from [2, 5] to [1, 5], reversing order, or altering ETag must fail.
+        for label, bad_parts in [
+            ('part-1-and-5', [{'PartNumber': 1, 'ETag': '"etag-part-2"'}, {'PartNumber': 5, 'ETag': '"etag-part-5"'}]),
+            ('reversed-order', [{'PartNumber': 5, 'ETag': '"etag-part-5"'}, {'PartNumber': 2, 'ETag': '"etag-part-2"'}]),
+            ('wrong-etag', [{'PartNumber': 2, 'ETag': '"etag-other"'}, {'PartNumber': 5, 'ETag': '"etag-part-5"'}]),
+        ]:
+            mutated = deepcopy(sparse_calls)
+            mutated[3]['params']['MultipartUpload']['Parts'] = bad_parts
+            with self.subTest(bad_complete_parts=label):
+                self.assertFalse(check_nodes(data, sparse_row, mutated))
+        # Non-200 or wrong Bucket/Key on create/upload/complete must fail qualification.
+        for idx, edit in [
+            (0, dict(http_status=500, outcome='rejected')),
+            (1, dict(params=sparse_calls[1]['params'] | dict(Bucket='other'))),
+            (3, dict(params=sparse_calls[3]['params'] | dict(Key='other-key'))),
+            (3, dict(http_status=400, outcome='rejected')),
+        ]:
+            mutated = deepcopy(sparse_calls)
+            mutated[idx].update(edit)
+            with self.subTest(bad_lifecycle_index=idx, edit=edit):
+                self.assertFalse(check_nodes(data, sparse_row, mutated))
         # Missing HEAD receipt on one endpoint must fail closed.
         self.assertFalse(check_nodes(data, sparse_row, [c for i, c in enumerate(sparse_calls) if i != 6]))
         # Missing GET receipt for 0-byte tail on second endpoint must fail closed.

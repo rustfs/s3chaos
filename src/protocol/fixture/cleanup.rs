@@ -2347,6 +2347,134 @@ mod tests {
         assert!(reloaded.pending_cleanup().next().is_none());
     }
 
+    #[tokio::test]
+    async fn oidc_provider_cleanup_retries_and_settles_400_invalid_request_via_admin_client() {
+        use crate::protocol::{
+            clients::admin::RustfsAdminClient,
+            credentials::{AdminCredentials, SecretString},
+        };
+        use axum::{
+            Router,
+            extract::Path as AxumPath,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{delete, get},
+        };
+
+        let providers = Arc::new(Mutex::new(BTreeSet::from(["oidc-created-400".to_string()])));
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+
+        let delete_providers = providers.clone();
+        let delete_counter = delete_calls.clone();
+        let get_providers = providers.clone();
+        let app = Router::new()
+            .route(
+                "/rustfs/admin/v3/oidc/config/{id}",
+                delete(move |AxumPath(id): AxumPath<String>| {
+                    let delete_providers = delete_providers.clone();
+                    let delete_counter = delete_counter.clone();
+                    async move {
+                        delete_counter.fetch_add(1, Ordering::SeqCst);
+                        let removed = delete_providers.lock().expect("providers").remove(&id);
+                        if removed {
+                            (StatusCode::NO_CONTENT, "").into_response()
+                        } else {
+                            // Matches RustFS admin handler mapping ProviderNotFound to 400 InvalidRequest.
+                            (
+                                StatusCode::BAD_REQUEST,
+                                r#"{"code":"InvalidRequest","message":"Provider not found"}"#,
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/rustfs/admin/v3/oidc/config",
+                get(move || {
+                    let get_providers = get_providers.clone();
+                    async move {
+                        let rows: Vec<_> = get_providers
+                            .lock()
+                            .expect("providers")
+                            .iter()
+                            .map(|id| {
+                                serde_json::json!({
+                                    "provider_id": id,
+                                    "enabled": true,
+                                    "display_name": "Disposable",
+                                    "config_url": "https://idp.example/.well-known/openid-configuration",
+                                    "client_id": "cid",
+                                })
+                            })
+                            .collect();
+                        (
+                            StatusCode::OK,
+                            serde_json::json!({ "providers": rows }).to_string(),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve axum");
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            ResourceRegistry::create(dir.path(), "run", fingerprint()).expect("registry");
+        let created = registry
+            .plan(
+                ResourceKind::OidcProvider,
+                "oidc-created-400",
+                "case",
+                Vec::new(),
+            )
+            .expect("created provider");
+        registry
+            .transition(&created.id, ResourceState::Creating, None)
+            .expect("creating");
+        registry
+            .transition(&created.id, ResourceState::Created, None)
+            .expect("created");
+        let interrupted = registry
+            .plan(
+                ResourceKind::OidcProvider,
+                "oidc-interrupted-400",
+                "case",
+                Vec::new(),
+            )
+            .expect("interrupted provider");
+        registry
+            .transition(&interrupted.id, ResourceState::Creating, None)
+            .expect("creating interrupted");
+
+        let admin = RustfsAdminClient::new(
+            format!("http://{addr}"),
+            "us-east-1",
+            AdminCredentials {
+                access_key: SecretString::new("test-access").expect("ak"),
+                secret_key: SecretString::new("test-secret").expect("sk"),
+                session_token: None,
+            },
+        )
+        .expect("admin client");
+
+        let mut reloaded = ResourceRegistry::load(dir.path()).expect("reloaded registry");
+        let report = cleanup_registered_resources(&mut reloaded, &admin, &FakeS3::default()).await;
+        server.abort();
+
+        assert!(report.succeeded, "{report:?}");
+        assert!(providers.lock().expect("providers").is_empty());
+        // 1 delete for created + 1 initial delete + 3 creating-settlement replays (all 400 InvalidRequest).
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 5);
+        assert!(reloaded.pending_cleanup().next().is_none());
+    }
+
     fn external_identity_coordinates() -> ProtocolExternalIdentityCoordinates {
         ProtocolExternalIdentityCoordinates {
             provider: "keycloak".to_string(),

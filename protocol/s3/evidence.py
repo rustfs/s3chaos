@@ -1,5 +1,6 @@
 """Check the subcases and request ranges recorded by each S3 worker."""
 
+from datetime import datetime, timedelta, timezone
 from random import Random
 from urllib.parse import quote, urlsplit
 
@@ -249,6 +250,109 @@ def client_readback(data, row, calls):
                     and r['response']['ContentLength'] == len(payload) and r['response']['ETag'] for r in calls))
 
 
+def _parse_rfc3339(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt
+
+
+def _verify_delete_batch_receipt(call_row, bucket, expected_deleted, expected_errors):
+    if call_row['http_status'] != 200 or call_row['outcome'] != 'acknowledged':
+        return None
+    params = call_row.get('params', {})
+    if params.get('Bucket') != bucket:
+        return None
+    delete_spec = params.get('Delete')
+    objects = delete_spec.get('Objects') if isinstance(delete_spec, dict) else None
+    if not isinstance(objects, list) or not objects:
+        return None
+    entries = {}
+    for item in objects:
+        if not isinstance(item, dict):
+            return None
+        key = item.get('Key')
+        if not isinstance(key, str) or not key or key in entries:
+            return None
+        entries[key] = item
+    resp = call_row.get('response', {})
+    deleted_rows = resp.get('Deleted')
+    error_rows = resp.get('Errors')
+    if not isinstance(deleted_rows, list) or not isinstance(error_rows, list):
+        return None
+    if not all(isinstance(row, dict) and isinstance(row.get('Key'), str) for row in deleted_rows):
+        return None
+    if not all(isinstance(row, dict) and isinstance(row.get('Key'), str) and isinstance(row.get('Code'), str)
+               for row in error_rows):
+        return None
+    actual_deleted = sorted(row['Key'] for row in deleted_rows)
+    actual_errors = sorted((row['Key'], row['Code']) for row in error_rows)
+    if actual_deleted != sorted(expected_deleted) or actual_errors != sorted(expected_errors):
+        return None
+    return entries
+
+
+def _delete_preconditions_head_meta(calls, bucket, key_a, key_b):
+    heads = [r for r in calls if r['operation'] == 'head_object']
+    if len(heads) != 2:
+        return None
+    meta = {}
+    for r in heads:
+        if r['http_status'] != 200 or r['outcome'] != 'acknowledged':
+            return None
+        params = r.get('params', {})
+        if params.get('Bucket') != bucket:
+            return None
+        key = params.get('Key')
+        if key not in (key_a, key_b) or key in meta:
+            return None
+        resp = r.get('response', {})
+        mtime = _parse_rfc3339(resp.get('LastModified'))
+        size = resp.get('ContentLength')
+        if mtime is None or type(size) is not int or size <= 0:
+            return None
+        meta[key] = (mtime, size)
+    return meta if set(meta) == {key_a, key_b} else None
+
+
+def _verify_delete_preconditions_cross_check(data, history):
+    key_a, key_b = 'delete-preconditions/alpha', 'delete-preconditions/beta'
+    bucket = data['bucket']
+    by_name = {c['name']: history[c['request_start']:c['request_end']] for c in data['checks']}
+    mismatch_calls = by_name.get('delete-preconditions/mismatch-preserved')
+    mixed_calls = by_name.get('delete-preconditions/mixed-and-matching')
+    if mismatch_calls is None or mixed_calls is None:
+        return False
+    head_meta = _delete_preconditions_head_meta(mismatch_calls, bucket, key_a, key_b)
+    if head_meta is None:
+        return False
+    deletes = [r for r in mixed_calls if r['operation'] == 'delete_objects']
+    if len(deletes) != 2:
+        return False
+    mixed_entries = _verify_delete_batch_receipt(deletes[0], bucket, [key_a], [(key_b, 'PreconditionFailed')])
+    final_entries = _verify_delete_batch_receipt(deletes[1], bucket, [key_b], [])
+    if mixed_entries is None or final_entries is None:
+        return False
+    if set(mixed_entries) != {key_a, key_b} or set(final_entries) != {key_b}:
+        return False
+    mtime_a, size_a = head_meta[key_a]
+    mtime_b, size_b = head_meta[key_b]
+    return (
+        _parse_rfc3339(mixed_entries[key_a].get('LastModifiedTime')) == mtime_a
+        and type(mixed_entries[key_a].get('Size')) is int
+        and mixed_entries[key_a].get('Size') == size_a
+        and _parse_rfc3339(mixed_entries[key_b].get('LastModifiedTime')) == mtime_b + timedelta(hours=1)
+        and type(mixed_entries[key_b].get('Size')) is int
+        and mixed_entries[key_b].get('Size') == size_b + 7
+        and _parse_rfc3339(final_entries[key_b].get('LastModifiedTime')) == mtime_b
+        and type(final_entries[key_b].get('Size')) is int
+        and final_entries[key_b].get('Size') == size_b
+    )
+
+
 def object_round_trip(data, row, calls):
     nodes, bucket = data['endpoints'], data['bucket']
     first = nodes[0]
@@ -494,6 +598,7 @@ def check_nodes(data, row, calls):
     if name == 'multipart/boundaries':
         return endpoints('abort_multipart_upload') == [first, last] and endpoints('list_parts') == [last]
     if name == 'multipart-sparse/upload-and-part-reads':
+        bucket = data['bucket']
         key = 'multipart-sparse/zero-tail'
         part2_size = row.get('part2_size')
         if (type(part2_size) is not int or part2_size <= 0 or row.get('part5_size') != 0
@@ -502,16 +607,56 @@ def check_nodes(data, row, calls):
         expected_range = f'bytes 0-{part2_size - 1}/{part2_size}'
         if row.get('part2_content_range') != expected_range:
             return False
-        if (endpoints('create_multipart_upload') != [first]
-                or endpoints('complete_multipart_upload') != [last]
-                or {r.get('params', {}).get('PartNumber') for r in calls if r['operation'] == 'upload_part'} != {2, 5}):
+        creates = [(i, r) for i, r in enumerate(calls) if r['operation'] == 'create_multipart_upload']
+        uploads = [(i, r) for i, r in enumerate(calls) if r['operation'] == 'upload_part']
+        completes = [(i, r) for i, r in enumerate(calls) if r['operation'] == 'complete_multipart_upload']
+        if len(creates) != 1 or len(uploads) != 2 or len(completes) != 1:
+            return False
+        create_idx, create = creates[0]
+        complete_idx, complete = completes[0]
+        if (create['endpoint'] != first or create['http_status'] != 200 or create['outcome'] != 'acknowledged'
+                or create.get('params', {}).get('Bucket') != bucket or create.get('params', {}).get('Key') != key):
+            return False
+        upload_id = create.get('response', {}).get('UploadId')
+        if not isinstance(upload_id, str) or not upload_id.strip():
+            return False
+        uploaded_parts = {}
+        for idx, r in uploads:
+            if not (create_idx < idx < complete_idx):
+                return False
+            params = r.get('params', {})
+            part_num = params.get('PartNumber')
+            part_etag = r.get('response', {}).get('ETag')
+            if (r['http_status'] != 200 or r['outcome'] != 'acknowledged'
+                    or params.get('Bucket') != bucket or params.get('Key') != key
+                    or params.get('UploadId') != upload_id
+                    or part_num not in (2, 5) or part_num in uploaded_parts
+                    or not isinstance(part_etag, str) or not part_etag.strip('" ')):
+                return False
+            uploaded_parts[part_num] = (r['endpoint'], part_etag)
+        if set(uploaded_parts) != {2, 5} or uploaded_parts[2][0] != first or uploaded_parts[5][0] != last:
+            return False
+        complete_params = complete.get('params', {})
+        multipart_spec = complete_params.get('MultipartUpload')
+        completed_parts = multipart_spec.get('Parts') if isinstance(multipart_spec, dict) else None
+        expected_parts = [
+            {'PartNumber': 2, 'ETag': uploaded_parts[2][1]},
+            {'PartNumber': 5, 'ETag': uploaded_parts[5][1]},
+        ]
+        if (complete['endpoint'] != last or complete['http_status'] != 200 or complete['outcome'] != 'acknowledged'
+                or complete_params.get('Bucket') != bucket or complete_params.get('Key') != key
+                or complete_params.get('UploadId') != upload_id
+                or completed_parts != expected_parts):
             return False
         missing_part_errors = {
             (400, 'InvalidPart'), (400, 'InvalidPartNumber'),
             (400, 'InvalidArgument'), (400, 'InvalidRequest'), (416, 'InvalidRange'),
         }
+        post_complete = calls[complete_idx + 1:]
         for node in nodes:
-            node_calls = [r for r in calls if r['endpoint'] == node and r.get('params', {}).get('Key') == key]
+            node_calls = [r for r in post_complete if r['endpoint'] == node
+                          and r.get('params', {}).get('Bucket') == bucket
+                          and r.get('params', {}).get('Key') == key]
             full_gets = [r for r in node_calls if r['operation'] == 'get_object' and 'PartNumber' not in r.get('params', {})]
             if not any(r['http_status'] == 200 and r['outcome'] == 'acknowledged'
                        and r.get('response', {}).get('ContentLength') == part2_size for r in full_gets):
@@ -537,13 +682,103 @@ def check_nodes(data, row, calls):
                     return False
         return True
     if name == 'delete-preconditions/mismatch-preserved':
-        return (endpoints('put_object') == [first, first]
-                and endpoints('head_object') == [last, last]
-                and endpoints('delete_objects') == [last]
-                and set(endpoints('get_object')) == set(nodes))
+        bucket = data['bucket']
+        key_a, key_b = 'delete-preconditions/alpha', 'delete-preconditions/beta'
+        puts = [(i, r) for i, r in enumerate(calls) if r['operation'] == 'put_object']
+        heads = [(i, r) for i, r in enumerate(calls) if r['operation'] == 'head_object']
+        deletes = [(i, r) for i, r in enumerate(calls) if r['operation'] == 'delete_objects']
+        if (len(puts) != 2 or [r['endpoint'] for _, r in puts] != [first, first]
+                or any(r['http_status'] != 200 or r['outcome'] != 'acknowledged'
+                       or r.get('params', {}).get('Bucket') != bucket for _, r in puts)
+                or {r.get('params', {}).get('Key') for _, r in puts} != {key_a, key_b}):
+            return False
+        if len(heads) != 2 or [r['endpoint'] for _, r in heads] != [last, last]:
+            return False
+        head_meta = _delete_preconditions_head_meta(calls, bucket, key_a, key_b)
+        if head_meta is None or len(deletes) != 1:
+            return False
+        del_idx, del_call = deletes[0]
+        if del_call['endpoint'] != last or max(i for i, _ in heads) >= del_idx:
+            return False
+        entries = _verify_delete_batch_receipt(
+            del_call, bucket, [], [(key_a, 'PreconditionFailed'), (key_b, 'PreconditionFailed')]
+        )
+        if entries is None or set(entries) != {key_a, key_b}:
+            return False
+        mtime_a, size_a = head_meta[key_a]
+        mtime_b, size_b = head_meta[key_b]
+        if (_parse_rfc3339(entries[key_a].get('LastModifiedTime')) != mtime_a - timedelta(hours=1)
+                or type(entries[key_a].get('Size')) is not int or entries[key_a].get('Size') != size_a
+                or _parse_rfc3339(entries[key_b].get('LastModifiedTime')) != mtime_b
+                or type(entries[key_b].get('Size')) is not int or entries[key_b].get('Size') != size_b + 1):
+            return False
+        post_gets = [r for r in calls[del_idx + 1:] if r['operation'] == 'get_object']
+        if (len([r for r in calls if r['operation'] == 'get_object']) != len(post_gets)
+                or any(r.get('params', {}).get('Key') not in (key_a, key_b) for r in post_gets)):
+            return False
+        for node in nodes:
+            for key, expected_size in ((key_a, size_a), (key_b, size_b)):
+                reads = [r for r in post_gets if r['endpoint'] == node
+                         and r.get('params', {}).get('Bucket') == bucket
+                         and r.get('params', {}).get('Key') == key]
+                if (not reads or any(r['http_status'] != 200 or r['outcome'] != 'acknowledged'
+                                     or r.get('response', {}).get('ContentLength') != expected_size
+                                     for r in reads)):
+                    return False
+        return True
     if name == 'delete-preconditions/mixed-and-matching':
-        return (endpoints('delete_objects') == [last, first]
-                and set(endpoints('get_object')) == set(nodes))
+        bucket = data['bucket']
+        key_a, key_b = 'delete-preconditions/alpha', 'delete-preconditions/beta'
+        deletes = [(i, r) for i, r in enumerate(calls) if r['operation'] == 'delete_objects']
+        if len(deletes) != 2 or [r['endpoint'] for _, r in deletes] != [last, first]:
+            return False
+        (mixed_idx, mixed_call), (final_idx, final_call) = deletes
+        mixed_entries = _verify_delete_batch_receipt(
+            mixed_call, bucket, [key_a], [(key_b, 'PreconditionFailed')]
+        )
+        final_entries = _verify_delete_batch_receipt(final_call, bucket, [key_b], [])
+        if (mixed_entries is None or final_entries is None
+                or set(mixed_entries) != {key_a, key_b} or set(final_entries) != {key_b}):
+            return False
+        mixed_mtime_a = _parse_rfc3339(mixed_entries[key_a].get('LastModifiedTime'))
+        mixed_size_a = mixed_entries[key_a].get('Size')
+        mixed_mtime_b = _parse_rfc3339(mixed_entries[key_b].get('LastModifiedTime'))
+        mixed_size_b = mixed_entries[key_b].get('Size')
+        final_mtime_b = _parse_rfc3339(final_entries[key_b].get('LastModifiedTime'))
+        final_size_b = final_entries[key_b].get('Size')
+        if (mixed_mtime_a is None or type(mixed_size_a) is not int or mixed_size_a <= 0
+                or mixed_mtime_b is None or type(mixed_size_b) is not int
+                or final_mtime_b is None or type(final_size_b) is not int or final_size_b <= 0
+                or mixed_mtime_b != final_mtime_b + timedelta(hours=1)
+                or mixed_size_b != final_size_b + 7):
+            return False
+        mid_gets = [r for r in calls[mixed_idx + 1:final_idx] if r['operation'] == 'get_object']
+        post_gets = [r for r in calls[final_idx + 1:] if r['operation'] == 'get_object']
+        if (len([r for r in calls if r['operation'] == 'get_object']) != len(mid_gets) + len(post_gets)
+                or any(r.get('params', {}).get('Key') not in (key_a, key_b) for r in mid_gets)
+                or any(r.get('params', {}).get('Key') != key_b for r in post_gets)):
+            return False
+        for node in nodes:
+            mid_a = [r for r in mid_gets if r['endpoint'] == node
+                     and r.get('params', {}).get('Bucket') == bucket
+                     and r.get('params', {}).get('Key') == key_a]
+            mid_b = [r for r in mid_gets if r['endpoint'] == node
+                     and r.get('params', {}).get('Bucket') == bucket
+                     and r.get('params', {}).get('Key') == key_b]
+            post_b = [r for r in post_gets if r['endpoint'] == node
+                      and r.get('params', {}).get('Bucket') == bucket
+                      and r.get('params', {}).get('Key') == key_b]
+            if (not mid_a or any(r['http_status'] != 404 or r.get('code') != 'NoSuchKey'
+                                 or r['outcome'] != 'rejected' for r in mid_a)):
+                return False
+            if (not mid_b or any(r['http_status'] != 200 or r['outcome'] != 'acknowledged'
+                                 or r.get('response', {}).get('ContentLength') != final_size_b
+                                 for r in mid_b)):
+                return False
+            if (not post_b or any(r['http_status'] != 404 or r.get('code') != 'NoSuchKey'
+                                  or r['outcome'] != 'rejected' for r in post_b)):
+                return False
+        return True
     if name == 'versioning/suspended':
         return endpoints('get_bucket_versioning') == nodes * 2
     if name.startswith('versioning/'):
@@ -671,4 +906,6 @@ def _complete_checks(data, history):
             return False
         if data['case'] == 's3-clients' and not client_readback(data, row, calls):
             return False
+    if data['case'] == 's3-delete-preconditions' and not _verify_delete_preconditions_cross_check(data, history):
+        return False
     return True

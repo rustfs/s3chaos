@@ -175,7 +175,7 @@ class RustfsOidcAdminClient:
         self.timeout = timeout
 
     def _signed_request(self, method, path, payload=None):
-        from botocore.auth import SigV4Auth
+        from botocore.auth import S3SigV4Auth
         from botocore.awsrequest import AWSRequest
         from botocore.credentials import Credentials
 
@@ -184,7 +184,7 @@ class RustfsOidcAdminClient:
         headers = {'Content-Type': 'application/json'} if payload is not None else {}
         aws_request = AWSRequest(method=method, url=url, data=body, headers=headers)
         creds = Credentials(self._access_key, self._secret_key, self._session_token)
-        SigV4Auth(creds, 's3', self.region).add_auth(aws_request)
+        S3SigV4Auth(creds, 's3', self.region).add_auth(aws_request)
         prepared = aws_request.prepare()
         request = Request(prepared.url, data=body if method in ('PUT', 'POST') else None,
                           headers=dict(prepared.headers), method=method)

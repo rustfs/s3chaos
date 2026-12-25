@@ -593,22 +593,12 @@ pub(super) async fn run_delete_objects_preconditions(
         || s3.delete_objects_conditional(&bucket, &mismatch_entries),
     )
     .await?;
-    ensure!(
-        mismatch_result.deleted.is_empty(),
-        "DeleteObjects with mismatched LastModifiedTime/Size unexpectedly deleted keys: {:?}",
-        mismatch_result.deleted
-    );
-    for expected_key in [&key_a, &key_b] {
-        let matched = mismatch_result
-            .errors
-            .iter()
-            .find(|err| &err.key == expected_key);
-        ensure!(
-            matched.is_some_and(|err| err.code == "PreconditionFailed"),
-            "DeleteObjects mismatch for {expected_key} did not report PreconditionFailed: {:?}",
-            mismatch_result.errors
-        );
-    }
+    ensure_delete_batch_preconditions(
+        &mismatch_result,
+        &[],
+        &[key_a.as_str(), key_b.as_str()],
+        "all-mismatch conditional DeleteObjects",
+    )?;
 
     let preserved_a = expect_eventual_value(
         context,
@@ -658,18 +648,12 @@ pub(super) async fn run_delete_objects_preconditions(
         || s3.delete_objects_conditional(&bucket, &mixed_entries),
     )
     .await?;
-    ensure!(
-        mixed_result.deleted == vec![key_a.clone()],
-        "mixed conditional DeleteObjects expected only {key_a} deleted, got {:?}",
-        mixed_result.deleted
-    );
-    ensure!(
-        mixed_result.errors.len() == 1
-            && mixed_result.errors[0].key == key_b
-            && mixed_result.errors[0].code == "PreconditionFailed",
-        "mixed conditional DeleteObjects expected PreconditionFailed for {key_b}, got {:?}",
-        mixed_result.errors
-    );
+    ensure_delete_batch_preconditions(
+        &mixed_result,
+        &[key_a.as_str()],
+        &[key_b.as_str()],
+        "mixed conditional DeleteObjects",
+    )?;
     expect_error_class(
         context,
         "admin",
@@ -710,10 +694,12 @@ pub(super) async fn run_delete_objects_preconditions(
         || s3.delete_objects_conditional(&bucket, &final_entries),
     )
     .await?;
-    ensure!(
-        final_result.deleted == vec![key_b.clone()] && final_result.errors.is_empty(),
-        "matching conditional DeleteObjects for {key_b} failed: {final_result:?}"
-    );
+    ensure_delete_batch_preconditions(
+        &final_result,
+        &[key_b.as_str()],
+        &[],
+        "final matching conditional DeleteObjects",
+    )?;
     expect_error_class(
         context,
         "admin",
@@ -724,4 +710,36 @@ pub(super) async fn run_delete_objects_preconditions(
         || async { s3.get_object(&bucket, &key_b).await.map(|_| ()) },
     )
     .await
+}
+
+fn ensure_delete_batch_preconditions(
+    result: &crate::protocol::ports::ProtocolDeleteObjectsResult,
+    expected_deleted: &[&str],
+    expected_precondition_failed: &[&str],
+    context_label: &str,
+) -> Result<()> {
+    let mut actual_deleted: Vec<&str> = result.deleted.iter().map(String::as_str).collect();
+    actual_deleted.sort_unstable();
+    let mut want_deleted = expected_deleted.to_vec();
+    want_deleted.sort_unstable();
+    ensure!(
+        actual_deleted == want_deleted,
+        "{context_label}: DeleteObjects Deleted mismatch: expected {want_deleted:?}, got {actual_deleted:?}"
+    );
+    let mut actual_errors: Vec<(&str, &str)> = result
+        .errors
+        .iter()
+        .map(|err| (err.key.as_str(), err.code.as_str()))
+        .collect();
+    actual_errors.sort_unstable();
+    let mut want_errors: Vec<(&str, &str)> = expected_precondition_failed
+        .iter()
+        .map(|key| (*key, "PreconditionFailed"))
+        .collect();
+    want_errors.sort_unstable();
+    ensure!(
+        actual_errors == want_errors,
+        "{context_label}: DeleteObjects Errors mismatch: expected {want_errors:?}, got {actual_errors:?}"
+    );
+    Ok(())
 }

@@ -1,6 +1,8 @@
 """Unit tests for OIDC config update field preservation qualification check."""
 
+from hashlib import sha256
 import unittest
+from unittest.mock import patch
 
 from protocol.oidc import config_preservation as cp
 from protocol.tables.smoke import SmokeFailure
@@ -86,6 +88,57 @@ class OidcConfigPreservationTests(unittest.TestCase):
             cp.verify_oidc_config_preservation(admin, 'temp-oidc-3', 'https://idp.example/realms/ci')
         self.assertEqual(admin.deletes, ['temp-oidc-3'])
         self.assertEqual(admin.providers, {})
+
+    def test_signed_requests_include_s3_content_sha256_on_put_get_and_delete(self):
+        captured = []
+
+        class FakeResponse:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            captured.append(request)
+            if request.get_method() == 'GET':
+                return FakeResponse(200, b'{"providers":[]}')
+            if request.get_method() == 'DELETE':
+                return FakeResponse(204, b'')
+            return FakeResponse(200, b'{}')
+
+        client = cp.RustfsOidcAdminClient(
+            'http://127.0.0.1:9000',
+            'us-east-1',
+            'test-access-key',
+            'test-secret-key',
+        )
+        payload = cp.build_partial_update_payload(
+            display_name='Updated',
+            config_url='https://idp.example/.well-known/openid-configuration',
+            client_id='client-1',
+            scopes=['openid'],
+        )
+        with patch.object(cp, 'urlopen', side_effect=fake_urlopen):
+            client.put_provider('temp-oidc-sign', payload)
+            self.assertEqual(client.get_config(), [])
+            client.delete_provider('temp-oidc-sign')
+
+        self.assertEqual([req.get_method() for req in captured], ['PUT', 'GET', 'DELETE'])
+        for req in captured:
+            headers = {k.lower(): v for k, v in req.header_items()}
+            expected_digest = sha256(req.data or b'').hexdigest()
+            self.assertIn('x-amz-content-sha256', headers, f'{req.get_method()} missing x-amz-content-sha256')
+            self.assertEqual(headers['x-amz-content-sha256'], expected_digest)
+            auth = headers.get('authorization', '')
+            self.assertIn('x-amz-content-sha256', auth, f'{req.get_method()} did not sign x-amz-content-sha256')
 
 
 if __name__ == '__main__':

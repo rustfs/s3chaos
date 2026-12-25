@@ -59,6 +59,7 @@ struct State {
     ignore_multipart_preconditions: bool,
     ignore_delete_preconditions: bool,
     delete_on_rejected_precondition: bool,
+    append_extra_delete_error: bool,
     lookup_part_by_ordinal: bool,
     fail_zero_byte_tail_part_read: bool,
     emit_content_range_on_zero_tail: bool,
@@ -1217,6 +1218,14 @@ impl ProtocolCompatibilityRegressionPort for FakeS3 {
                 deleted.push(entry.key.clone());
             }
         }
+        if state.append_extra_delete_error
+            && let Some(first) = entries.first()
+        {
+            errors.push(ProtocolDeleteObjectError {
+                key: first.key.clone(),
+                code: "AccessDenied".to_string(),
+            });
+        }
         Ok(ProtocolDeleteObjectsResult { deleted, errors })
     }
 
@@ -1916,6 +1925,13 @@ async fn delete_objects_preconditions_detects_ignored_preconditions_and_mutated_
             "object deleted despite PreconditionFailed error",
             State {
                 delete_on_rejected_precondition: true,
+                ..State::default()
+            },
+        ),
+        (
+            "extra AccessDenied error appended to mismatch response",
+            State {
+                append_extra_delete_error: true,
                 ..State::default()
             },
         ),

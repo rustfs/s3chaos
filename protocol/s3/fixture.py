@@ -174,7 +174,16 @@ class Node:
                           response={k: json_safe(reply[k]) for k in ('VersionId', 'ETag', 'DeleteMarker', 'UploadId',
                                                                       'ChecksumSHA256', 'ObjectSize', 'Checksum',
                                                                       'ContentLength', 'ContentRange', 'PartsCount',
-                                                                      'LoggingEnabled') if k in reply})
+                                                                      'LastModified', 'LoggingEnabled') if k in reply})
+            if operation == 'delete_objects' and 'Error' not in reply:
+                record['response']['Deleted'] = [
+                    {k: json_safe(row[k]) for k in ('Key', 'VersionId') if k in row}
+                    for row in reply.get('Deleted', [])
+                ]
+                record['response']['Errors'] = [
+                    {k: json_safe(row[k]) for k in ('Key', 'VersionId', 'Code') if k in row}
+                    for row in reply.get('Errors', [])
+                ]
             if operation == 'get_bucket_versioning':
                 record['response']['configured'] = 'Status' in reply
             if operation == 'list_objects_v2' and args.get('MaxKeys') == 1:
