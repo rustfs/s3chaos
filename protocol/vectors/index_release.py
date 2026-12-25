@@ -127,6 +127,7 @@ def exercise(a, host=None):
         final_usage = quota.usage(a, host, "independent-after", other)
         quota.limit(a, host, "independent-lift", other, None)
     if host:
+        a.nodes[0].close()
         host.stop()
     result = dict(index_files_removed=released, bucket_removed=retired, original_usage=initial, remaining_usage=lower,
                   independent_before=original_usage, independent_after=final_usage)

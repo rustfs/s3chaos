@@ -122,6 +122,27 @@ class RemoteTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(SmokeFailure):
                 remote.verify_location(proof | change, body, endpoint, bucket)
 
+    def test_restore_reprobes_the_interrupted_generation_and_requires_completion(self):
+        active = 'ongoing-request="true"'
+        restored = 'ongoing-request="false", expiry-date="Thu, 01 Jan 2026 00:00:00 GMT"'
+        for status, sequence, count in ((202, [active, active, restored], 1),
+                                        (409, [active, active, '', restored], 2),
+                                        (409, [active, restored, restored], 1),
+                                        (202, ['', restored], 1), (202, [restored, restored], 0)):
+            flow = Mock(nodes=None)
+            flow.call.return_value = dict(http=status, code='RestoreAlreadyInProgress' if status == 409 else None)
+            remote.resume_restore(flow, Mock(side_effect=sequence))
+            self.assertEqual(flow.call.call_count, count)
+            if sequence[0] == active:
+                self.assertEqual(flow.call.call_args_list[0].kwargs['allow'], (409,))
+        flow = Mock(nodes=None)
+        flow.call.return_value = dict(http=409, code='OtherConflict')
+        with self.assertRaises(SmokeFailure):
+            remote.resume_restore(flow, lambda: active)
+        flow.call.return_value = dict(http=202)
+        with self.assertRaisesRegex(SmokeFailure, 'did not converge'):
+            remote.resume_restore(flow, lambda: active)
+
     def test_replay_requires_all_restore_phases(self):
         data = dict(case='s3-archive-cycle', run_id='abc', bucket='qualification-abc',
                     endpoints=['http://node%d:9000' % n for n in range(4)])

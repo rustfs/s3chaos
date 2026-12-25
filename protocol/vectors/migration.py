@@ -62,8 +62,9 @@ def admin(a, host, label, action="list"):
                 payload = response.json()
                 rows = payload if action == "list" else [payload["pool"]]
                 result["pools"] = []
+                paths = host.pool_paths if hasattr(host, "pool_paths") else {name: str(host.root / name) for name in PATHS}
                 for row in rows:
-                    name = next((name for name in PATHS if str(host.root / name) == row["cmdline"]), None)
+                    name = next((name for name, value in paths.items() if value == row["cmdline"]), None)
                     require(name, "Unexpected storage location")
                     info = row.get("decommissionInfo") or {}
                     result["pools"].append(dict(id=row["id"], path=name, status=row["status"],
@@ -71,6 +72,8 @@ def admin(a, host, label, action="list"):
                                                 failed=info.get("failed"), canceled=info.get("canceled"),
                                                 moved=info.get("objectsDecommissioned"),
                                                 errors=info.get("objectsDecommissionedFailed")))
+                    if hasattr(host, "pool_paths"):
+                        result["pools"][-1]["cmdline"] = row["cmdline"]
     else:
         result = a.data["checks"][label]["result"]
         verify(a.trace.end <= result["start_ns"] < result["end_ns"])

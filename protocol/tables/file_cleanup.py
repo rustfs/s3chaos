@@ -59,12 +59,15 @@ def object_call(state, s3, method, key, status=200, body=None):
             data = stream.read()
     meta = reply['ResponseMetadata']
     receipt = dict(method=method, key=key, status=meta['HTTPStatusCode'], request_id=meta.get('RequestId'),
+                   endpoint=s3.meta.endpoint_url, at_ns=time.monotonic_ns(),
                    code=reply.get('Error', {}).get('Code'), retries=meta['RetryAttempts'])
     if data is not None or body is not None:
         receipt['sha256'] = sha256(data if data is not None else body).hexdigest()
     state['observations'].append(receipt)
-    require(receipt['status'] == status and receipt['request_id'] and not receipt['retries']
-            and receipt['code'] == ('NoSuchKey' if status == 404 else None), 'Unexpected object state')
+    allowed = status if isinstance(status, tuple) else (status,)
+    require(receipt['status'] in allowed and receipt['request_id'] and not receipt['retries']
+            and receipt['code'] == ('NoSuchKey' if receipt['status'] == 404 else None)
+            and (method != 'get_object' or (data is None) == (receipt['status'] == 404)), 'Unexpected object state')
     return data
 
 

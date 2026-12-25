@@ -138,6 +138,50 @@ def setup(node, state, path):
     return schedule(node, path, state, 'original')
 
 
+def challenger(identifier):
+    return scheduler.condition('challenger', identifier) | {'expected-attempt': 1}
+
+
+def protect_renewal(node, state, path, named, running, body):
+    """Claim only after the original lease deadline and before the renewed deadline."""
+    job = running['job']
+    receipt = state['renewed'] = dict(before=job['heartbeat_at'], observed_ns=monotonic_ns())
+    sleep(TIMEOUT / 2)
+    receipt['sent_ns'] = monotonic_ns()
+    renewed = rest(node, named + '/heartbeat', 'POST', body)
+    updated = renewed['job']
+    receipt.update(http_status=200, status=updated['status'], heartbeat_at=updated['heartbeat_at'],
+                   event=heartbeat.event_summary(renewed['audit-events'][-1]))
+    heartbeat.validate_renewal(receipt)
+    require(updated == dict(job, heartbeat_at=updated['heartbeat_at'])
+            and renewed['audit-events'][:-1] == running['audit-events'] and rest(node, named) == renewed,
+            'renewal did not preserve the original job')
+    sleep(TIMEOUT / 2 + 0.2)
+    receipt['claim_ns'] = monotonic_ns()
+    blocked = rest(node, path + 'scheduler/run', 'POST', {'scheduler-id': 'challenger'})
+    require(blocked['scheduler']['status'] == 'BACKPRESSURED' and blocked['report'] == renewed,
+            'scheduler took over a renewed lease')
+    error = rest(node, path + 'worker/run', 'POST', challenger(job['job_id']), status=409)['error']
+    require(error['type'] == 'CommitFailedException' and rest(node, named) == renewed
+            and rest(node, path + 'jobs/current') == renewed, 'competing worker changed a renewed lease')
+    receipt.update(scheduler='BACKPRESSURED', worker_status=409, checked_ns=monotonic_ns())
+    return renewed
+
+
+def verify_renewal(receipt, started, finished):
+    heartbeat.validate_renewal(receipt)
+    began, nano = heartbeat.timestamp(started)
+    renewed, renewed_nano = heartbeat.timestamp(receipt['heartbeat_at'])
+    duration = timedelta(seconds=TIMEOUT)
+    require(receipt['before'] == started and (renewed, renewed_nano) < (began + duration, nano)
+            and (renewed + duration, renewed_nano) <= heartbeat.timestamp(finished)
+            and receipt['scheduler'] == 'BACKPRESSURED' and receipt['worker_status'] == 409
+            and 0 < receipt['observed_ns'] < receipt['sent_ns'] < receipt['claim_ns'] < receipt['checked_ns']
+            and receipt['observed_ns'] + TIMEOUT * 10**9 < receipt['claim_ns']
+            and receipt['checked_ns'] < receipt['sent_ns'] + TIMEOUT * 10**9,
+            'takeover attempt outside the renewed lease extension')
+
+
 def recover(node, state, path, identifier):
     jobs = path + 'jobs/'
     named = jobs + identifier
@@ -156,6 +200,9 @@ def recover(node, state, path, identifier):
     blocked = rest(node, path + 'scheduler/run', 'POST', {'scheduler-id': 'blocked'})
     require(blocked['report'] == interrupted and blocked['scheduler'] == busy, 'active lease was taken over')
     state['active'] = busy['status']
+    if state['case'] == 'worker-recovery':
+        with step('reject competing claims during the lease extension'):
+            interrupted = protect_renewal(node, state, path, named, interrupted, renewal)
     state['wait_start'] = monotonic_ns()
     sleep(TIMEOUT + 0.2)
     state['wait_end'] = monotonic_ns()
@@ -176,7 +223,13 @@ def recover(node, state, path, identifier):
                 state['pre_claim'] = dict(status=200, previous=job['heartbeat_at'], updated=result['job']['heartbeat_at'],
                                           event=result['audit-events'][-1]['action'],
                                           scheduler=rest(node, path + 'scheduler')['status'])
-                raise SmokeFailure('RustFS accepted a heartbeat after its worker lease expired')
+                require(result['job'] == dict(job, heartbeat_at=result['job']['heartbeat_at'])
+                        and result['audit-events'][:-1] == interrupted['audit-events'] and rest(node, named) == result,
+                        'expired heartbeat changed unrelated job fields')
+                interrupted = result
+                # Preserve the failure and also collect the independent post-takeover checks.
+                sleep(TIMEOUT + 0.2)
+                require(rest(node, path + 'scheduler')['status'] == 'READY', 'renewed expired lease did not expire')
     replacement = schedule(node, path, state, 'successor')
     require(replacement != identifier, 'scheduler reused an expired job')
     expired = rest(node, named)
@@ -197,6 +250,8 @@ def recover(node, state, path, identifier):
             'completion changed the expired job or left the scheduler busy')
     commits.readback([node], state)
     verify(state)
+    require(state.get('pre_claim', {}).get('status') != 200,
+            'RustFS accepted a heartbeat after its worker lease expired')
 
 
 def run(args, data):
@@ -245,6 +300,8 @@ def verify(state):
             and done == dict(next_job, status='SUCCESSFUL', worker_id=SUCCESSOR, attempt=1, started_at=done['started_at'],
                              finished_at=done['finished_at'], action='WORKER_SUCCEEDED'),
             'wrong lease or replacement job outcome')
+    if state.get('case') == 'worker-recovery':
+        verify_renewal(state['renewed'], running['started_at'], failed['finished_at'])
     began, nano = heartbeat.timestamp(running['started_at'])
     require(state['active'] == 'BACKPRESSURED' and state['expired_status'] == 'READY'
             and state['wait_end'] - state['wait_start'] >= TIMEOUT * 10**9
@@ -351,6 +408,19 @@ def complete(data, history):
         for _ in range(2):
             call('GET', path + 'scheduler')
         before = call('POST', path + 'scheduler/run', {'scheduler-id': 'blocked'})
+        if data['case'] == 'worker-recovery':
+            renewed = data['renewed']
+            response = call('POST', named + '/heartbeat', checksum=token)
+            persisted = call('GET', named)
+            blocked = call('POST', path + 'scheduler/run', {'scheduler-id': 'challenger'})
+            denial = call('POST', worker, challenger(original), 409)
+            unchanged = call('GET', named)
+            current = call('GET', jobs + 'current')
+            require(before['monotonic_end_ns'] < renewed['observed_ns'] < renewed['sent_ns']
+                    < response['monotonic_end_ns'] < persisted['monotonic_end_ns'] < renewed['claim_ns']
+                    < blocked['monotonic_end_ns'] < denial['monotonic_end_ns'] < unchanged['monotonic_end_ns']
+                    < current['monotonic_end_ns'] < renewed['checked_ns'] < data['wait_start'],
+                    'missing running lease challenge evidence')
         after = call('GET', path + 'scheduler')
         require(before['monotonic_end_ns'] < data['wait_start'] < data['wait_end'] < after['monotonic_end_ns'],
                 'wait does not span the active and expired scheduler observations')

@@ -85,6 +85,13 @@ def cold_events(host):
                    parts_loaded=1, index_comparisons=4, plan_summary="ScalarIndex" if uid == SCALAR else "ANNSubIndex")
 
 
+    for stage in ("flat-warm", "flat-cold", "sq-warm", "sq-cold"):
+        for sample in data["checks"][stage+"-recall"]["result"]["samples"]:
+            req = next(r for r in data["requests"] if r["request_id"] == sample["request_id"])
+            yield dict(timestamp=stamp(req["end_ns"]-1), type="plan_run", output_rows=10, indices_loaded=0,
+                       parts_loaded=0, index_comparisons=40, plan_summary="ANNSubIndex")
+
+
 def archive(*, logs=cold_events):
     data = dict(case=storage.CASE, status="failed", processes=[], binary_sha256="b"*64)
     sdk = boto3.Session(aws_access_key_id="fixture", aws_secret_access_key="fixture", region_name="us-east-1")
@@ -141,6 +148,12 @@ class StorageTests(unittest.TestCase):
                     event.update(index_type="IVF_FLAT", index_uuid=FLAT)
                 yield event
 
+        def lost_plan(host):
+            events = list(cold_events(host))
+            yield from events[:-1]
+
+        failed = archive(logs=lost_plan)
+        self.assertEqual(failed["failure"]["observations"], ["missing or ambiguous ANN plan for sq-cold recall samples"])
         failed = archive(logs=stale)
         self.assertEqual(failed["failure"]["observations"], ["missing cold IVF_SQ observation"])
         self.assertEqual(failed["checks"]["physical-reclamation"]["result"], True)
@@ -156,6 +169,7 @@ class StorageTests(unittest.TestCase):
         self.assertIn("sq-warm-recall 0.500 below 0.95", failed["failure"]["observations"])
         for stage in ("sq-reused", "sq-startup", "sq-warm", "sq-cold"):
             self.assertFalse(failed["checks"][stage+"-recall"]["result"]["meets_minimum"])
+            self.assertEqual(failed["checks"][stage+"-recall"]["status"], "failed")
         self.assertTrue(failed["checks"]["physical-reclamation"]["result"])
         self.assertIn("trace", failed["checks"])
         changed = deepcopy(report)

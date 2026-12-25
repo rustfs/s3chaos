@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from protocol.cross_node import OWNER, require
+from protocol.evidence import positive_int
 from protocol.s3 import restart as private_server
 from . import catalog, commits, discovery, heartbeat, restart, revisions, worker_recovery
 from .catalog import rest
@@ -167,6 +168,7 @@ class PublicationTrace:
         self.table = self.tables + '/events'
         native = data['bucket_requests']
         ids = [r['request_id'] for r in [*native, *history]]
+        self.request_ids = set(ids)
         arn = 'arn:aws:s3tables:us-east-1:123456789012:bucket/' + self.bucket
         run = data['run_id']
         require(data['case'] == case and data['status'] == 'passed' and data['phase'] == 'finished'
@@ -175,12 +177,36 @@ class PublicationTrace:
                 and re.fullmatch('[0-9a-f]{64}', data['binary_sha256']) and data['region'] == 'us-east-1'
                 and re.fullmatch(r'http://127\.0\.0\.1:[1-9][0-9]{0,4}', endpoint)
                 and len(data['processes']) == len({p['pid'] for p in data['processes']}) == count + 1
-                and history == data['requests'] and http_receipts(history) and all(ids) and len(set(ids)) == len(ids)
+                and history == data['requests'] and http_receipts(history) and all(ids) and len(self.request_ids) == len(ids)
                 and self.bucket == prefix + run and re.fullmatch('[0-9a-f]{32}', run)
                 and data['prefix'] == f'test-{run}/' and data['location'] == f's3://{self.bucket}/test-{run}/events'
                 and data['namespace'] == 's3chaos_' + run and str(UUID(data['table_uuid'])) == data['table_uuid']
                 and [(r['arn'], r['operation'], r['status']) for r in native]
                 == [(arn, 'create', 200)] + [(arn, 'get', 200)] * count, 'incomplete private catalog report')
+
+    def check_processes(self, codes, *receipts):
+        """Bind serial REST responses to each process and check IDs across auxiliary requests."""
+        processes, history = self.data['processes'], self.history
+        require(processes[0]['request_start'] == 0, 'unassigned catalog requests')
+        stops = [p['request_start'] for p in processes[1:]] + [len(history)]
+        previous = 0
+        for process, code, stop in zip(processes, codes, stops, strict=True):
+            start = process['request_start']
+            require(type(start) is int and 0 <= start < stop <= len(history)
+                    and positive_int(process['pid']) and type(process['returncode']) is int and process['returncode'] == code
+                    and all(positive_int(process[k]) for k in ('start_ns', 'ready_ns', 'stopped_ns'))
+                    and previous < process['start_ns'] < process['ready_ns'] < process['stopped_ns'],
+                    'invalid private process lifetime')
+            previous = process['ready_ns']
+            for event in history[start:stop]:
+                end = event['monotonic_end_ns']
+                require(positive_int(end) and previous < end < process['stopped_ns'],
+                        'out-of-order catalog receipt or request outside private process')
+                previous = end
+            previous = process['stopped_ns']
+        ids = [r['request_id'] for group in receipts for r in group]
+        require(all(isinstance(v, str) and v.strip() for v in ids) and len(set(ids)) == len(ids)
+                and self.request_ids.isdisjoint(ids), 'missing or repeated private request ID')
 
     def call(self, method, route, status=200, body=None, *, error='CommitFailedException'):
         r = self.history[self.at]

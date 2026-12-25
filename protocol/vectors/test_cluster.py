@@ -6,11 +6,12 @@ import io
 import json
 from pathlib import Path
 import signal
+import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -129,6 +130,55 @@ def archive(backend_type=ClusterCatalog):
 
 
 class ClusterTests(unittest.TestCase):
+    def test_early_exit_and_timeout_do_not_hide_other_members(self):
+        processes = [Mock(pid=i+1) for i in cluster.MEMBERS]
+        for i, process in enumerate(processes):
+            process.poll.return_value = 1 if i == 0 else None
+            process.wait.return_value = 1 if i == 0 else 0
+        processes[1].wait.side_effect = [subprocess.TimeoutExpired("test", 30), -signal.SIGKILL]
+        host = SimpleNamespace(nodes=[SimpleNamespace(process=p, launched_ns=1) for p in processes])
+        with patch.object(cluster.recovery, "shutdown_errors", return_value=[]):
+            record = cluster.Cluster.stop(host, cluster.MEMBERS, False)
+        self.assertEqual([r["returncode"] for r in record["members"]], [1, -9, 0, 0])
+        self.assertTrue(record["members"][0]["early_exit"])
+        self.assertTrue(record["members"][1]["timeout"])
+        processes[0].terminate.assert_not_called()
+        processes[1].kill.assert_called_once()
+        processes[3].terminate.assert_called_once()
+
+    @patch.object(cluster, "TEXT_SIZE", 17)
+    @patch.object(cluster, "PAGE", 5)
+    def test_initial_bucket_deletion_error_survives_peer_cleanup(self):
+        class Unavailable(ClusterCatalog):
+            failed = False
+
+            def __call__(self, **event):
+                if event["model"].name == "DeleteVectorBucket" and not self.failed:
+                    query = json.loads(event["params"]["body"])
+                    if query["vectorBucketName"] == self.data["bucket"]:
+                        self.failed = True
+                        self.count += 1
+                        return SimpleNamespace(status_code=503), dict(
+                            Error={"Code": "ServiceUnavailableException", "Message": "Vector Catalog operation failed"},
+                            ResponseMetadata=dict(HTTPStatusCode=503, RequestId=f"request-{self.count}", RetryAttempts=0))
+                return super().__call__(**event)
+
+        result = archive(Unavailable)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["cleanup"], "passed")
+        self.assertEqual(result["failure"]["http_status"], 503)
+        event, = [r for r in result["requests"] if r["request_id"] == result["failure"]["request_id"]]
+        self.assertEqual(event["error_category"], "catalog")
+        self.assertNotIn("Vector Catalog operation failed", json.dumps(event))
+        checks = result["checks"]
+        self.assertEqual(checks["release-main-0"]["result"][0]["http_status"], 503)
+        self.assertEqual(checks["release-main-1"]["result"][0]["http_status"], 200)
+        self.assertIn("release-main-1-owner", checks)
+        self.assertIn("shutdown", checks)
+        result.update(status="passed")
+        del result["failure"]
+        self.assertFalse(cluster.complete(result))
+
     @patch.object(cluster, "TEXT_SIZE", 17)
     @patch.object(cluster, "PAGE", 5)
     def test_recovery_and_membership(self):

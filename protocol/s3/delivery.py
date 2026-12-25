@@ -1,12 +1,13 @@
 """Verify delivery against private receivers and temporary RustFS disks."""
 
 from contextlib import contextmanager
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from threading import Condition, Thread
-from time import sleep
+from time import monotonic_ns, sleep
 from urllib.parse import unquote_plus
 import re
 
@@ -52,7 +53,7 @@ class Receiver(BaseHTTPRequestHandler):
 @contextmanager
 def private(args, data):
     if args.case == 'log-delivery':
-        with restart.private(args, data) as host:
+        with restart.private(args, data, {'RUSTFS_OBS_LOGGER_LEVEL': 'debug'}) as host:
             yield host
         return
     with ThreadingHTTPServer(('127.0.0.1', 0), Receiver) as server:
@@ -266,8 +267,88 @@ def batch(flow):
     return [[obj['Key'], obj['VersionId']] for obj in saved]
 
 
+def delivery_error(event, source, target, requests):
+    """Keep only correlated access-log delivery errors from RustFS JSON diagnostics."""
+    if not isinstance(event, dict) or event.get('level') not in ('WARN', 'ERROR'):
+        return None
+    if isinstance(event.get('fields'), dict):
+        event = dict(event['fields'], level=event['level'])
+    rid = event.get('source_request_id', event.get('request_id'))
+    if (not isinstance(rid, str) or rid not in requests or event.get('source_bucket') != source
+            or event.get('target_bucket') != target or event.get('error_code', event.get('error')) != 'NoSuchBucket'):
+        return None
+    # A target probe or a source GET can also return 404. Require a delivery-specific operation.
+    operation = re.search(r'\b(?:(?:access|bucket)[ _-]?logs?[ _-]?(?:delivery|write)|'
+                          r'(?:deliver|write)[ _-]?(?:access|bucket)[ _-]?logs?)\b',
+                          str(event.get('operation') or event.get('message', '')), re.I)
+    if operation:
+        return dict(level=event['level'], operation=operation[0], source_bucket=source, target_bucket=target,
+                    source_request_id=rid, error_code='NoSuchBucket')
+
+
+def log_offsets(directory):
+    return {path.stat().st_ino: path.stat().st_size for path in directory.glob('*')
+            if path.is_file() and not path.is_symlink()}
+
+
+def read_diagnostics(directory, offsets, source, target, requests):
+    result = dict(files=0, events=0, failures=[])
+    for path in directory.glob('*'):
+        if not path.is_file() or path.is_symlink():
+            continue
+        result['files'] += 1
+        with path.open('rb') as stream:
+            stream.seek(offsets.get(path.stat().st_ino, 0))
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                result['events'] += 1
+                error = delivery_error(event, source, target, requests)
+                if error:
+                    result['failures'].append(dict(error, line_sha256=sha256(line).hexdigest()))
+    return result
+
+
+def outage(flow, target, access):
+    flow.call(0, 'delete_bucket', Bucket=target, expected=204)
+    flow.call(0, 'head_bucket', Bucket=target, error=(404, '404'))
+    setting = {'TargetBucket': target, 'TargetPrefix': 'access/'}
+    require(flow.call(0, 'get_bucket_logging').get('LoggingEnabled') == setting, 'lost log target during outage')
+    if flow.nodes:
+        directory = flow.host.root / 'logs'
+        offsets = log_offsets(directory)
+    access('unavailable')
+    requests = [rid for rid, (key, _, _) in flow.log_requests.items() if key == 'unavailable']
+    require(len(requests) == 3, 'missing outage request identities')
+    flow.call(0, 'get_object', Key='unavailable', error=(404, 'NoSuchKey'))
+    deleted = flow.previous
+    if flow.nodes:
+        # Keep the destination absent for a full delivery observation window before recreating it.
+        sleep(30)
+        proof = read_diagnostics(directory, offsets, flow.bucket, target, requests)
+        flow.row['outage'] = dict(proof, source=flow.bucket, target=target, requests=requests,
+                                  pid=flow.host.child.pid, observed_ns=monotonic_ns())
+    flow.call(0, 'head_bucket', Bucket=target, error=(404, '404'))
+    proof = flow.row.get('outage')
+    if not proof or not proof['failures']:
+        return False
+    require(proof['source'] == flow.bucket and proof['target'] == target and proof['requests'] == requests
+            and proof['files'] > 0 and proof['events'] >= len(proof['failures'])
+            and deleted + 30_000_000_000 <= proof['observed_ns'] <= flow.last_sent,
+            'invalid log outage observation')
+    for error in proof['failures']:
+        require(re.fullmatch('[0-9a-f]{64}', error['line_sha256'])
+                and delivery_error(error, flow.bucket, target, requests)
+                == {k: v for k, v in error.items() if k != 'line_sha256'}, 'uncorrelated log delivery error')
+    return True
+
+
 def logs(flow):
-    # The private deployment and its two target buckets are disposed with the four temporary drives.
+    # All destinations are disposed with the four private drives.
     destinations = [flow.bucket + suffix for suffix in ('-a', '-b')]
     for bucket in destinations:
         flow.call(0, 'create_bucket', Bucket=bucket)
@@ -282,12 +363,16 @@ def logs(flow):
         require(flow.call(0, 'get_bucket_logging').get('LoggingEnabled') == setting, 'wrong log target')
 
     def access(key):
+        def remember(action, status):
+            require(flow.request_id and flow.request_id not in flow.log_requests, 'missing or reused access request ID')
+            flow.log_requests[flow.request_id] = (key, action, status)
+
         flow.call(0, 'put_object', Key=key, Body=b'logged')
-        flow.log_requests[flow.request_id] = (key, 'REST.PUT.OBJECT', 200)
+        remember('REST.PUT.OBJECT', 200)
         flow.read(0, key, b'logged')
-        flow.log_requests[flow.request_id] = (key, 'REST.GET.OBJECT', 200)
+        remember('REST.GET.OBJECT', 200)
         flow.call(0, 'delete_object', Key=key, expected=204)
-        flow.log_requests[flow.request_id] = (key, 'REST.DELETE.OBJECT', 204)
+        remember('REST.DELETE.OBJECT', 204)
 
     def collect(target):
         listing = flow.call(0, 'list_objects_v2', Bucket=target, Prefix='access/')
@@ -321,10 +406,10 @@ def logs(flow):
     temporary = flow.bucket + '-outage'
     flow.call(0, 'create_bucket', Bucket=temporary)
     configure(temporary)
-    flow.call(0, 'delete_bucket', Bucket=temporary, expected=204)
-    flow.call(0, 'head_bucket', Bucket=temporary, error=(404, '404'))
-    access('unavailable')
+    traced = outage(flow, temporary, access)
     flow.call(0, 'create_bucket', Bucket=temporary)
+    require(flow.call(0, 'get_bucket_logging').get('LoggingEnabled') ==
+            {'TargetBucket': temporary, 'TargetPrefix': 'access/'}, 'lost log target after recovery')
     access('restored')
     configure(None)
     pending = set()
@@ -341,7 +426,12 @@ def logs(flow):
                 sleep(.5)
         else:
             pending.update(keys)
-    require(not pending, 'missing log records for ' + ', '.join(sorted(pending)))
+    failures = []
+    if not traced:
+        failures.append('missing correlated RustFS log delivery error for unavailable target (NoSuchBucket)')
+    if pending:
+        failures.append('missing log records for ' + ', '.join(sorted(pending)))
+    require(not failures, ' / '.join(failures))
     return []
 
 
@@ -358,5 +448,7 @@ def run(nodes, args, check):
 def validate(data, row, calls):
     flow = Delivery(data['endpoints'], data['bucket'], row, calls=calls)
     case = data['case'].removeprefix('s3-')
+    if case == 'log-delivery' and row['outage']['pid'] != data['processes'][-1]['pid']:
+        return False
     return (data['bucket'] == 'qualification-' + data['run_id'] and row['keys'] == WORKERS[case](flow)
             and next(flow.calls, None) is None)

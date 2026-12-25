@@ -185,7 +185,10 @@ must replace exactly the selected members. Only these child processes receive si
   node. Resume the original listing across nodes and compare every saved row to the original snapshot.
 - Remove all test resources, require empty listings on each endpoint and verify normal shutdown. The
   offline inspector checks the order of process events, SDK requests, in-flight storage markers and
-  disconnected HTTP exchanges.
+  disconnected HTTP exchanges. An initial HTTP 503 on final DeleteVectorBucket fails the run. For cleanup
+  only, the worker checks the bucket identity, ownership tag and empty index list on a peer before retrying.
+  A successful retry preserves the original failure and request ID. The request receipt records an
+  error category derived from known RustFS messages and excludes the original message.
 
 The control build allows 120 one-second waits. After recovery the worker checks all four nodes in rotation
 for up to 390 one-second waits. Set `S3CHAOS_VECTOR_EXTENDED_LEASE=1` to allow up to 1,260 polls after
@@ -204,6 +207,12 @@ for a new Lance data file. The other members keep optimization disabled. No clie
 discovery. When the new file appears, it pauses the worker and verifies the original manifest inventory.
 Two point reads, a search, a batch insert and overwrite, and a deletion must start before the worker resumes.
 
+A 900-second STS session scoped to GetVectors and QueryVectors on this index reads all 800 source rows and
+opens a 137-neighbor query before maintenance starts. The member serves 100 results and a continuation.
+The remaining 37 must preserve the original coordinates' distances, order and metadata after publication.
+This page includes the overwritten key and the two removed keys. A fresh search by the same session must
+match current data. The report binds request IDs to the session digest and omits the credentials and token.
+
 The worker checks the retained listing and all four members' current contents, including exact coordinates,
 metadata and nearest-neighbor results. A successful run also requires the original dataset, the reserve
 and rewrite versions in addition to both mutations, and a reference to the merged file in the newest
@@ -213,38 +222,56 @@ independent read-only control. This mode starts the same initial rewrite and the
 with no concurrent mutations. The report records the chosen mode in `control`. Candidate versions,
 the newest manifest references and all member exit codes remain available for diagnosis.
 
+Concurrent commits can invalidate a pending rewrite. The worker takes a second four-disk inventory after
+both client mutations and waits up to 390 seconds for publication with no further writes. A replacement
+rewrite must add a new file after this inventory, advance the highest version by at least two and leave
+a reference to that file in the latest manifest. The control requires the original observed file.
+
 ## Searches during a physical index rebuild
 
 ```bash
 python -m protocol.vectors.compaction --case vectors-rebuild --binary "$RUSTFS_BINARY" > vectors-rebuild.json
 ```
 
-Use this mode separately from the read-only control. The report records `observe_build` under
-`vectors-rebuild`. Allow two discovery windows of up to 390 seconds on the private four-member
-cluster. The worker builds an IVF_FLAT index over 1,024 rows, doubles the dataset and changes,
-adds and deletes keys before a second build. Each window needs a new physical index UUID.
-The observer pauses the only member running maintenance after a new index object appears.
-Four peer searches must finish while it is paused, with the preceding manifest inventory still
-visible on all disks. After the worker resumes, the test checks the new files, a newer manifest,
-all rows and the listing. A cold search on the restarted member must open the observed index
-and report an ANN plan inside the same request. Replay checks distances, order and metadata
-against the current dataset and requires mean recall@10 of at least 0.95 separately before
-each build, during observation, while paused, after resume and after restart.
+The report records `observe_build` under `vectors-rebuild`. A four-member cluster builds and refreshes
+IVF_FLAT at 1,024 and 2,048 rows, then IVF_SQ and BTree at 25,000 and 32,000 rows. Each increase also
+overwrites, inserts and deletes keys. Allow up to 390 seconds for each discovery window.
+
+The observer pauses the maintenance member on a new vector index object and again on a new BTree page
+during each large build. Each of the six windows needs its own UUID, matching inventories on four disks,
+four peer point reads and four peer searches completed before resuming the worker. A concurrent
+compaction may add one or two consecutive manifest versions while training. This requires new data files
+and an unfinished index at the pause, with `index.idx` or `page_lookup.lance` still absent for that UUID.
+The unique latest manifest must advance beyond every paused version. After publication the worker checks
+all index files, every row and the complete listing.
+The restarted member must open the observed UUID and execute a matching ANN or scalar plan within the
+corresponding cold request. The before- and after-restart means each include one query per member.
+The inspector checks distances, ordering and metadata against the current rows.
+Mean recall@10 must reach 0.95 separately before each build, during discovery, while paused, after resume
+and after restart. Each phase keeps its score even when another phase misses the threshold.
 
 ## Session lifetime and physical cleanup
 
 ```bash
+python -m protocol.vectors.session_retention --binary "$RUSTFS_BINARY" > vectors-session-retention.json
 python -m protocol.vectors.expiration --binary "$RUSTFS_BINARY" > vectors-expiration.json
 ```
 
-Allow about 80 minutes. The worker uses normal server time. It opens a snapshot over 4,000 rows, deletes
-those rows in batches and writes 20 successive revisions of one new key. Before expiry the original
-continuation must return the entire previous dataset. After 902 seconds, ListVectors must return HTTP 400
-for the old token while all original data and session objects remain on the four disks. A new listing and
-query must return only the latest revision. After at least 3,665 seconds from the last revision, the worker
-restarts the private server with maintenance enabled, polls for reclamation of all original data and session
-objects, rechecks rejection of the old token and reads the surviving row. The report retains object keys
-and sizes. It excludes session contents and continuation tokens.
+Run both checks on private drives using normal server time. Allow about 16 minutes for
+`vectors-session-retention` and 80 minutes for `vectors-expiration`. The first leaves
+maintenance enabled throughout so that early deletion is observable. The second defers
+maintenance until the collection phase to identify the merge and its new files.
+Each opens a snapshot over 4,000 rows, deletes
+those rows in batches and writes 20 revisions plus eight surviving keys. The original continuation must
+return all 4,000 rows before expiry. After 902 seconds the old token must return HTTP 400 while all
+original data and session files remain present on four disks. New reads must return the live records.
+
+At least 3,665 seconds after the final revision, `vectors-expiration` opens another snapshot, updates an unread row
+and enables maintenance on restart. Each poll verifies the retained listing and current rows while writing
+and reading a separate index. The worker refreshes the live listing before its token expires. Evidence
+must show a new merged file referenced in the latest manifest, at least two new versions, retired manifest
+history and removal of the original data and session objects including any remaining parts on all disks.
+After collection the old token must still fail. Reports exclude raw session contents and tokens.
 
 ## Moving a dataset between storage pools
 
@@ -288,6 +315,9 @@ disappear from every disk. The control bucket must retain its exact rows and mea
 window allows up to 390 seconds after the initial 905-second wait. Quota statistics can require extra time.
 Both selectors require a zero exit status for each private process. A nonzero exit after SIGTERM records
 the failed process phase, PID and return code alongside the data checks and cleanup evidence.
+Private shutdown diagnostics retain only recognized RustFS error categories in `shutdown_errors`.
+An empty list means the failure could not be classified. The temporary log files are removed with
+the disks. A nonzero exit still fails the case even if every read and reclamation check succeeds.
 
 `vectors-capacity` requires an empty, dedicated Linux tmpfs named `s3chaos-scratch` in a private mount
 namespace. Set `S3CHAOS_CAPACITY_ROOT` to that absolute mount point and `RUSTFS_BINARY` to the executable.
@@ -323,15 +353,16 @@ samples. The report retains point reads for 25,000 rows at 16 dimensions.
    Check the new row during cleanup and verify the final contents. Each optimization and retirement
    window allows 210 polls spaced two seconds apart.
 
-Set `S3CHAOS_VECTOR_EXTENDED_RETIREMENT=1` to allow up to 660 two-second retirement polls after the
-two optimization windows. This mode records the original 210-poll outcome, per-disk file counts by
+Set `S3CHAOS_VECTOR_EXTENDED_RETIREMENT=1` to allow up to 1,350 two-second retirement polls after the
+two optimization windows. This mode records the 210- and 660-poll outcomes, per-disk file counts by
 object type and pending retirement records under `checks.retirement-progress` and its source checks.
 It ends when both the old bucket directories and pending records are gone. A decline in file counts
 alone cannot satisfy the physical reclamation check.
 
 `checks.trace` retains selected Lance events during GetVectors and QueryVectors. Each required cold read
-must match an index opening and a corresponding execution plan within one request. The UUID must match
-the metadata on all four disks. The first cold search must show IVF_FLAT. The second must show a new
+must match an index opening and a corresponding execution plan within one request. Every warm and cold
+recall sample must have one ANN plan, positive index comparisons and at least ten output rows.
+The UUID must match the metadata on all four disks. The first cold search must show IVF_FLAT. The second must show a new
 IVF_SQ index and the corresponding point read must show BTree. These observations alone cannot identify
 the committed catalog version or exclude every fallback. `checks.physical-reclamation` records whether
 the old bucket was removed before teardown. Low recall, missing index evidence, abnormal process exits

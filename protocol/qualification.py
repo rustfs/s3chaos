@@ -37,6 +37,13 @@ CLEANUP_GRACE_SECONDS = 180
 S3_ORIGINS = {"s3-sse-c": "S3CHAOS_SSE_C_ENDPOINT", "s3-virtual": "S3CHAOS_VIRTUAL_ENDPOINT"}
 
 TABLE_WORKERS = {
+    'mixed-commits': 'mixed_commits',
+    'write-interruption': 'write_interruption',
+    'backup-files': 'backup_files',
+    'auto-quarantine': 'auto_quarantine',
+    'index-recovery': 'index_recovery',
+    'worker-takeover': 'worker_takeover',
+    'catalog-retirement': 'catalog_retirement',
     'compaction': 'compaction',
     'staged-cleanup': 'staged_cleanup',
     'bucket-access': 'bucket_access',
@@ -63,7 +70,7 @@ TABLE_WORKERS = {
     'heartbeat': 'heartbeat', 'heartbeat-ownership': 'heartbeat',
 }
 VECTOR_WORKERS = ('lifecycle', 'concurrency', 'controls', 'sessions', 'retirement', 'recovery', 'storage', 'capacity',
-                  'interruptions', 'expiration', 'quota', 'rankings', 'migration', 'accounts', 'cluster', 'compaction',
+                  'interruptions', 'expiration', 'session-retention', 'quota', 'rankings', 'migration', 'accounts', 'cluster', 'compaction',
                   'compaction-control', 'rebuild', 'index-release')
 
 
@@ -119,7 +126,8 @@ def prerequisites(case):
     if (case["id"] in ("tables-discovery", "tables-directory", "tables-scope") and os.getenv("S3CHAOS_TABLE_WAREHOUSE")
             and os.getenv("S3CHAOS_TABLE_WAREHOUSE") == os.getenv("S3CHAOS_OPERATOR_WAREHOUSE")):
         missing.append("S3CHAOS_OPERATOR_WAREHOUSE")
-    for key in ("S3CHAOS_TIER_CONTROL", "S3CHAOS_REPLICA_CONTROL", "S3CHAOS_RESTORE_CONTROL", "S3CHAOS_FAULT_CONTROL", "S3CHAOS_MEMBER_CONTROL", "RUSTFS_BINARY", "OLD_RUSTFS_BINARY",
+    for key in ("S3CHAOS_TIER_CONTROL", "S3CHAOS_REPLICA_CONTROL", "S3CHAOS_RESTORE_CONTROL", "S3CHAOS_FAULT_CONTROL", "S3CHAOS_MEMBER_CONTROL",
+                "S3CHAOS_TABLE_WORKER_CONTROL", "RUSTFS_BINARY", "OLD_RUSTFS_BINARY",
                 "UPGRADE_IDENTITY", "UPGRADE_TRANSITION"):
         if key in case["env"] and key not in missing:
             path = Path(os.environ[key])
@@ -267,6 +275,9 @@ def complete(case, data, history, *, scheduled=True, root=None):
     if (scheduled and key != "s3-vectors-quality" and "nodes" in case
             and len(set(data["endpoints"])) != case["nodes"]):
         return False
+    if key == "s3-migration-pages":
+        from protocol.s3.migration import complete as migration_complete
+        return migration_complete(data, history)
     if key in ("s3-browser-cors", "s3-interoperability"):
         worker = import_module("protocol.s3.browser" if key == "s3-browser-cors" else "protocol.s3.interoperability")
         if data["case"] != key or root is None or data["run_id"] != root.name:
@@ -312,9 +323,13 @@ def complete(case, data, history, *, scheduled=True, root=None):
                     and bool(data["views"] and data["history"]) and data["bucket_smoke"]["status"] == "passed"
                     and bucket["cleanup"] == "passed" and bucket["blocked_deletes"] >= 2
                     and sorted(r["status"] for r in bucket["create_race"]) == [200, 409]
-                    and sorted(r["status"] for r in bucket["delete_race"]) == [204, 404])
+                    and (import_module("protocol.tables.fresh_bucket").complete(data, history) if fresh
+                         else sorted(r["status"] for r in bucket["delete_race"]) == [204, 404]))
         if key == "tables-maintenance":
             return maintenance_complete(data, history)
+        if key == "tables-engine-mutations":
+            from protocol.tables.engine_mutations import complete as mutations_complete
+            return mutations_complete(data, history)
         return engines_complete(data) and engine_exchanges(data, history)
     if (not vector_history(data) or len({r["request_id"] for r in history}) != len(history)
             or any(r["retries"] != 0 or r["http_status"] not in (200, 400, 404)
@@ -562,7 +577,7 @@ def inspect(path, cases, expected=None, *, require_oidc=False):
     if key == "race" and data.get("scenario") == "replay":
         replay = cases["tables-race"] | {"id": "tables-replay"}
         return snapshot(None, [{"id": replay["id"], **review(replay, path, document=data)}])
-    if key in ("catalog", "race", "maintenance", "engines", "operators", *TABLE_WORKERS):
+    if key in ("catalog", "race", "maintenance", "engines", "engine-mutations", "operators", *TABLE_WORKERS):
         key = "tables-fresh-bucket" if key == "catalog" and "arn" in data else "tables-" + key
     elif key == "member-recovery":
         key = "member-" + data["fault"] + ("-control" if data["healthy"] else "")

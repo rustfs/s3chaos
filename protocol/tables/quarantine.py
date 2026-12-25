@@ -1,11 +1,12 @@
 """Exercise quarantine decisions against a generated v2 fixture in a disposable local catalog."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
 from hashlib import sha256
-from time import sleep
+from time import sleep, time_ns
 import json
 import re
+import secrets
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -146,7 +147,69 @@ def worker(node, path, data, phase, decided, summary):
                                             'deleted_metadata_file_count', 'deleted_object_count')}
 
 
-def decide(node, peer, data, phase, path, injected):
+@contextmanager
+def administrators(process, data):
+    from protocol.s3 import accounts
+    from protocol.s3.cycles import Flow
+
+    flow = Flow(data['endpoints'], data['warehouse'], data, calls=[] if process is None else None)
+    flow.host, flow.region = process, data['region']
+    resource = f"arn:aws:s3:::{data['warehouse']}/namespaces/{data['namespace']}/tables/events"
+    policy = {'Version': '2012-10-17', 'Statement': [
+        {'Effect': 'Allow', 'Action': ['admin:RunTableMaintenance'], 'Resource': [resource]}]}
+    users = {}
+    with ExitStack() as stack:
+        for action in ACTIONS[:2]:
+            user = action.lower() + data['run_id'][:12]
+            secret = secrets.token_hex(24) if process else None
+            accounts.admin(flow, 'add-canned-policy', user, policy=policy)
+            stack.callback(accounts.admin, flow, 'remove-canned-policy', user)
+            accounts.admin(flow, 'add-user', user, secret=secret)
+            stack.callback(accounts.admin, flow, 'remove-user', user)
+            accounts.admin(flow, 'idp/builtin/policy/attach', user)
+            users[action] = dict(aws_access_key_id=user, aws_secret_access_key=secret, aws_session_token=None)
+        yield users
+    if process is None:
+        require(next(flow.probes, None) is None, 'unexpected administrator operation')
+
+
+def signed_decision(data, user, route, action):
+    from protocol.oidc.access import signed
+
+    endpoint, = data['endpoints']
+    path = '/iceberg/v1/' + data['warehouse'] + '/namespaces/' + route
+    account = user['aws_access_key_id']
+    with signed(endpoint, data['region'], 'POST', path, actor=user, payload=command(action)) as response:
+        request = response.request
+        require(('Credential=' + account + '/') in request.headers.get('Authorization', '')
+                and request.url == endpoint + path and request.method == 'POST', 'unexpected quarantine principal')
+        row = dict(node=urlsplit(endpoint).netloc, method=request.method, path=path, operation_id=uuid4().hex,
+                   finished_ns=time_ns(), latency_us=int(response.elapsed.total_seconds() * 1e6),
+                   request_sha256=sha256(request.body).hexdigest(), principal_sha256=sha256(account.encode()).hexdigest(),
+                   **catalog.response_receipt(response))
+        data['requests'].append(row)
+        if response.status_code != 200:
+            raise SmokeFailure('quarantine decision returned HTTP ' + str(response.status_code), row)
+        return response.json()
+
+
+def verify_administrators(data, pair, winner):
+    require_http_overlap(pair)
+    probes = data['probes']
+    require(len(probes) == 10 and sorted(r['status'] for r in pair) == [200, 409] and winner in ACTIONS[:2]
+            and probes[5]['finished_ns'] < min(r['monotonic_end_ns'] for r in pair)
+            <= max(r['monotonic_end_ns'] for r in pair) < probes[6]['sent_ns'],
+            'missing competing decisions or incomplete administrator lifetime')
+    loser, = [a for a in ACTIONS[:2] if a != winner]
+    with administrators(None, data) as users:
+        for r in pair:
+            action = winner if r['status'] == 200 else loser
+            signer = sha256(users[action]['aws_access_key_id'].encode()).hexdigest()
+            require(r['principal_sha256'] == signer and r['request_sha256'] == heartbeat.digest(command(action)),
+                    'wrong quarantine decision signer or payload')
+
+
+def decide(node, process, data, phase, path, injected):
     job_id = data['failed']['job_id']
     jobs = path + 'jobs/'
     route = jobs + job_id + '/quarantine'
@@ -159,9 +222,9 @@ def decide(node, peer, data, phase, path, injected):
             and all(rest(node, jobs + label) == injected for label in (job_id, 'current', 'latest')),
             'restored quarantine state differs from the controlled fixture')
 
-    def issue(session, action):
+    def issue(action, actor=None):
         try:
-            response = rest(session, route, 'POST', command(action))
+            response = signed_decision(data, actor, route, action) if actor else rest(node, route, 'POST', command(action))
         except SmokeFailure as exc:
             require(exc.evidence.get('status') == 409 and exc.evidence.get('error_type') == 'CommitFailedException',
                     'unexpected decision error')
@@ -171,12 +234,13 @@ def decide(node, peer, data, phase, path, injected):
         return {'action': action, 'status': 200, 'report': response['report']}
 
     if phase == 'RACE':
-        outcomes = commits.overlap([lambda: issue(node, 'RELEASE'), lambda: issue(peer, 'ABANDON')])
-        require_http_overlap(data['requests'][-2:])
+        with administrators(process, data) as users:
+            outcomes = commits.overlap([lambda action=a: issue(action, users[action]) for a in ACTIONS[:2]])
         require(sorted(r['status'] for r in outcomes) == [200, 409], 'competing decisions did not select one winner')
         winner, = [r for r in outcomes if r['status'] == 200]
+        verify_administrators(data, data['requests'][-2:], winner['action'])
     else:
-        winner = issue(node, phase)
+        winner = issue(phase)
     action, decided = winner['action'], winner['report']
     event = decided['audit-events'][-1]
     require(decided['audit-events'][:-1] == injected['audit-events'] and event['actor'] == 'OPERATOR'
@@ -317,9 +381,8 @@ def run(args, data):
                         with finish_mutation():
                             process.restart()
                         restart.bucket(data, False)
-                    with closing(discovery.connect(endpoint, data, data['requests'])) as node, \
-                            closing(discovery.connect(endpoint, data, data['requests'])) as peer:
-                        decide(node, peer, data, phase, path, injected)
+                    with closing(discovery.connect(endpoint, data, data['requests'])) as node:
+                        decide(node, process, data, phase, path, injected)
             data['phase'] = 'storage-retry'
             with step('retry a worker after restoring missing metadata'):
                 storage_retry(process, data, path)
@@ -456,17 +519,17 @@ def complete(data, history):
                 require(end['request_start'] == cursor, 'wrong restart position')
                 process = end
             discover()
-            discover()
             call('POST', route, INSPECT)
             call('GET', path + 'scheduler')
             aliases()
             if phase == 'RACE':
                 pair = history[cursor:cursor + 2]
-                require_http_overlap(pair)
-                loser, = [a for a in ACTIONS[:2] if a != row['action']]
-                require(sorted(r['status'] for r in pair) == [200, 409], 'wrong competing decision results')
+                verify_administrators(data, pair, row['action'])
+                require(process['ready_ns'] < data['probes'][0]['sent_ns']
+                        and data['probes'][-1]['finished_ns'] < process['stopped_ns'],
+                        'administrator actions outside the current process')
                 for r in pair:
-                    call('POST', route, command(row['action'] if r['status'] == 200 else loser), r['status'])
+                    call('POST', route, status=r['status'])
             else:
                 call('POST', route, command(phase))
             aliases()

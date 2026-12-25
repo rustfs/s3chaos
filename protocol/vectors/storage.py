@@ -28,7 +28,9 @@ MAX_BYTES = 6 * 1024**3
 # Periodic discovery runs every 300 seconds with up to 30 seconds of jitter.
 POLL_LIMIT = 210
 RETIREMENT_LIMIT = 210
-EXTENDED_LIMIT = 660
+INTERMEDIATE_LIMIT = 660
+# 180 objects need at least six passes at 32 objects per discovery page, plus directory cleanup.
+EXTENDED_LIMIT = 1350
 EXTENDED = "S3CHAOS_VECTOR_EXTENDED_RETIREMENT"
 ANN_OBJECTS = ("index.idx", "auxiliary.idx")
 PAGE = 1000
@@ -137,6 +139,8 @@ def neighbors(a, target, label, rows):
     # Keep a failed score while gathering subsequent cold-read and physical cleanup evidence.
     save(a, label+"-recall", dict(samples=samples, mean_recall=mean, minimum=MIN_RECALL,
                                   meets_minimum=mean >= MIN_RECALL))
+    if mean < MIN_RECALL:
+        a.checks[label+"-recall"]["status"] = "failed"
 
 
 def list_all(a, target, label, rows):
@@ -228,7 +232,7 @@ def retired(a, host, target, old):
         verify(len(set.union(*(set(names) - {old} for names in buckets))) == 1)
         save(a, key, buckets)
         absent = all(old not in names for names in buckets)
-        if extended and (absent or i % 30 == 0 or i+1 in (RETIREMENT_LIMIT, EXTENDED_LIMIT)):
+        if extended and (absent or i % 30 == 0 or i+1 in (RETIREMENT_LIMIT, INTERMEDIATE_LIMIT, EXTENDED_LIMIT)):
             sample = key+"-objects"
             files = ([remaining(disk, old) for disk in host.disks] if host else a.data["checks"][sample]["result"])
             verify(len(files) == 4)
@@ -254,8 +258,11 @@ def retired(a, host, target, old):
         baseline = next(row for row in counts if row["poll"] == RETIREMENT_LIMIT-1 or row["complete"])
         progress = all(a1 < a0 for a0, a1 in zip(counts[0]["objects"], counts[-1]["objects"], strict=True))
         save(a, "retirement-progress", dict(samples=counts, original_window_complete=baseline["complete"],
+                                            complete_by_660=released and i < INTERMEDIATE_LIMIT,
                                             fewer_objects_on_all_disks=progress, complete=released))
     save(a, "physical-reclamation", released)
+    if not released:
+        a.checks["physical-reclamation"]["status"] = "failed"
     if not released and host:
         a.data["retained_objects"] = [remaining(disk, old) for disk in host.disks]
     snapshot(a, "after-retirement", target, {row["key"]: row}, [row["key"], "row-0000000"], (0,))
@@ -290,6 +297,13 @@ def records(host, marker):
                     yield record | record.get("fields", {})
 
 
+def failure_code(event):
+    if event.get("event") == "vector_maintenance_runtime" and event.get("result") == "failed":
+        codes = ("ResourceChanged", "IdentityDenied", "CapacityExceeded", "StorageUnavailable", "Conflict",
+                 "CorruptRecord", "UnknownOutcome", "RetryExhausted", "PartialPublication", "Interrupted")
+        return next((code for code in codes if event.get("first_error") == f"Some({code})"), None)
+
+
 def diagnostics(host):
     """Exclude arbitrary server messages, request bodies and filesystem paths."""
     counts = ("discovered", "queued", "started", "completed", "skipped", "retry_pending", "manual_review", "failed")
@@ -298,6 +312,8 @@ def diagnostics(host):
         kind = event.get("event")
         if kind in ("vector_maintenance_runtime", "vector_maintenance_admission"):
             values = {key: event[key] for key in counts if type(event.get(key)) is int}
+            if code := failure_code(event):
+                values["failure_code"] = code
             events.append(dict(event=kind, **values))
     return dict(events=events[-32:], data_files=[
         len(list(d.glob("rustfs-v-*/.rustfs-table/*/dataset/data/*.lance/xl.meta"))) for d in host.disks],
@@ -384,6 +400,13 @@ def verify_observations(a, host):
             if not any(record["index_type"] == kind and (stage == "flat" or record["uuid"] not in old_vectors)
                        for record in observed[stage]):
                 errors.append("missing cold " + kind + " observation")
+    windows = a.checks["trace"]["result"]["windows"]
+    for label in ("flat-warm", "flat-cold", "sq-warm", "sq-cold"):
+        samples = a.checks[label+"-recall"]["result"]["samples"]
+        plans = [windows.get(sample["request_id"], {}).get("plans", []) for sample in samples]
+        if not all(len(events) == 1 and events[0]["ann"] and events[0]["index_comparisons"] > 0
+                   and events[0]["output_rows"] >= 10 for events in plans):
+            errors.append("missing or ambiguous ANN plan for " + label + " recall samples")
     if not a.checks["physical-reclamation"]["result"]:
         errors.append("old physical bucket still exists")
     for process in a.data["processes"]:
@@ -443,6 +466,7 @@ def exercise(a, host=None):
         start(a, host, "retire")
         retired(a, host, target, buckets[0][0])
     if host:
+        a.nodes[0].close()
         host.stop()
     correlate(a, host)
     verify_observations(a, host)

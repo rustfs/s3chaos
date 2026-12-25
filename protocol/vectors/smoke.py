@@ -68,6 +68,10 @@ def observe_requests(client, history, *, session_id=None, observe_unavailable=Fa
         elif (status is not None and 400 <= status < 500) or (
                 observe_unavailable and status == 503 and record.get("error_code") == "ServiceUnavailableException"):
             record["outcome"] = "rejected"
+            if observe_unavailable and status == 503 and model.name == "DeleteVectorBucket":
+                messages = {"Vector Catalog operation failed": "catalog", "Vector operation failed": "operation",
+                            "Vector service is unavailable": "vector-service", "Service is unavailable": "gateway"}
+                record["error_category"] = messages.get(parsed.get("Error", {}).get("Message"), "unclassified")
 
     def errored(exception, context, **kwargs):
         if "s3chaos_start" in context:

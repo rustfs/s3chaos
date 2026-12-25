@@ -11,6 +11,7 @@ import re
 import secrets
 import signal
 import socket
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -41,6 +42,50 @@ KEYS = ["before", "removed", "after"]
 PATTERN = r"rustfs-v-(?:[0-9a-f]{32}|[0-9a-f]{48})"
 
 
+def shutdown_errors(host, since):
+    """Retain only recognized RustFS shutdown reasons from this process interval."""
+    from . import storage
+    from .lance_evidence import timestamp_ns
+
+    reasons = ("http12_deadline_missed", "http12_child_join_failed", "front task shutdown failed",
+               "catalog background shutdown exceeded", "catalog background shutdown failed",
+               "capacity shutdown exceeded", "capacity shutdown failed", "peer transport",
+               "configured front child retirement unconfirmed", "shutdown_global_guard", "owned worker returned an error",
+               "owned task joined", "owned tasks joined", "actual join unconfirmed", "join_panicked", "join_cancelled")
+    errors = set()
+    # StartupShutdownFailure can reach stderr after the structured logger has been closed.
+    path = host.root / "rustfs.stderr"
+    if path.is_file() and not path.is_symlink():
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if line.startswith("[FATAL] Server runtime failed:"):
+                    errors.update(reason for reason in reasons if reason in line)
+    for event in storage.records(host, "shutdown"):
+        try:
+            if timestamp_ns(event["timestamp"]) < since:
+                continue
+        except (KeyError, ValueError, TypeError):
+            continue
+        if event.get("target") == "rustfs::main":
+            errors.update(reason for reason in reasons if reason in str(event.get("error", "")))
+        if event.get("event") == "background_service_shutdown" and event.get("state") == "stop_failed":
+            errors.add("background service shutdown failed")
+    # A worker can retain a failure from an earlier scheduler pass until it joins.
+    for event in storage.records(host, "vector_maintenance"):
+        try:
+            if timestamp_ns(event["timestamp"]) < getattr(host, "launched_ns", since):
+                continue
+        except (KeyError, ValueError, TypeError):
+            continue
+        if event.get("event") == "vector_maintenance_admission":
+            if "vector maintenance retained a worker failure" in str(event.get("error", "")):
+                errors.add("vector maintenance retained a worker failure")
+        code = storage.failure_code(event)
+        if code:
+            errors.add(code)
+    return sorted(errors)
+
+
 class PrivateServer:
     def __init__(self, binary, directory, endpoint, report):
         self.root = Path(directory)
@@ -56,13 +101,33 @@ class PrivateServer:
             return
         last = self.report["processes"][-1]
         require(self.process.poll() is None, "Private RustFS exited before the requested stop")
+        since = time.time_ns()
         if last["phase"] == "initial":
             self.process.kill()
         else:
             self.process.terminate()
         code = self.process.wait(timeout=30)
-        last.update(returncode=code, stopped_ns=time.time_ns())
+        last.update(returncode=code, stopped_ns=time.time_ns(), stop_requested_ns=since,
+                    signal="SIGKILL" if last["phase"] == "initial" else "SIGTERM")
         self.stack.close()
+        if code != 0 and last["phase"] != "initial":
+            last["shutdown_errors"] = shutdown_errors(self, since)
+
+    def close(self):
+        """Record a context-manager stop when a scenario failed before its normal stop."""
+        if not hasattr(self, "process") or not self.report["processes"]:
+            return
+        last = self.report["processes"][-1]
+        if "returncode" in last or self.process.pid != last["pid"]:
+            return
+        since = time.time_ns()
+        early = self.process.poll() is not None
+        self.stack.close()
+        code = self.process.returncode
+        last.update(returncode=code, stopped_ns=time.time_ns(), stop_requested_ns=since, fallback=True,
+                    signal=None if early else "SIGKILL" if code == -signal.SIGKILL else "SIGTERM")
+        if code:
+            last["shutdown_errors"] = shutdown_errors(self, since)
 
     def start(self, label, *, settings_override=None):
         from fault.local_process_recovery import server
@@ -73,9 +138,13 @@ class PrivateServer:
             settings.update(RUSTFS_KMS_ENABLE="true", RUSTFS_KMS_BACKEND="static",
                             RUSTFS_KMS_STATIC_SECRET_KEY="default:" + self.key)
         settings.update(settings_override or {})
-        entry = dict(phase=label, request_start=len(self.report["requests"]), start_ns=time.time_ns())
+        self.launched_ns = time.time_ns()
+        entry = dict(phase=label, request_start=len(self.report["requests"]), start_ns=self.launched_ns)
+        stderr = subprocess.DEVNULL
+        if self.report["case"] in ("vectors-index-release", "vectors-storage", "vectors-expiration"):
+            stderr = self.stack.enter_context((self.root / "rustfs.stderr").open("wb"))
         self.process = self.stack.enter_context(server(self.binary, self.root, self.endpoint.removeprefix("http://"),
-                                                       self.disks, settings))
+                                                       self.disks, settings, stderr=stderr))
         entry.update(pid=self.process.pid, ready_ns=time.time_ns())
         self.report["processes"].append(entry)
 
@@ -394,6 +463,10 @@ def windows(data, phases):
                    and record["returncode"] == (-signal.SIGKILL if phase == "initial" else 0)
                    and previous < record["start_ns"] < record["ready_ns"] <= calls[0]["start_ns"]
                    and calls[-1]["end_ns"] < record["stopped_ns"] and record["phase"] == phase)
+            if "stop_requested_ns" in record or "signal" in record:
+                verify(record["signal"] == ("SIGKILL" if phase == "initial" else "SIGTERM")
+                       and calls[-1]["end_ns"] <= record["stop_requested_ns"] < record["stopped_ns"])
+            verify("shutdown_errors" not in record and "fallback" not in record)
             previous = record["stopped_ns"]
     except (ValueError, TypeError, KeyError, IndexError):
         return False
@@ -432,6 +505,7 @@ def private_main(case, prefix, description, scenario, inspector, *, scratch=None
                 directory = resources.enter_context(TemporaryDirectory(prefix=prefix, dir=temp_parent))
                 host = PrivateServer(binary, directory, endpoint, report)
                 resources.enter_context(host.stack)
+                resources.callback(host.close)
                 try:
                     scenario(a, host)
                 finally:

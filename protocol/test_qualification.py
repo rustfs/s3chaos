@@ -310,6 +310,17 @@ time.sleep(5)
                 if token.startswith("$"):
                     self.assertIn(token[1:], [*c["env"], "WORK_DIR"])
 
+    def test_private_migration_only_needs_an_explicit_binary(self):
+        case = self.cases["s3-migration-pages"]
+        self.assertNotIn(case, q.selected(self.cases, "s3"))
+        self.assertEqual(case["runner"], "stdout")
+        self.assertEqual(q.selected(self.cases, case=case["id"]), [case])
+        with patch.dict(os.environ, {"RUSTFS_BINARY": sys.executable}, clear=True):
+            self.assertEqual(q.prerequisites(case), [])
+            self.assertEqual(q.command(case, Path("run")),
+                             [sys.executable, "-m", "protocol.s3.migration", "--binary", sys.executable])
+        self.assertFalse(q.complete(case, dict(case=case["id"], status="passed"), [request()]))
+
     def test_browser_and_external_clients_have_isolated_workers(self):
         for key, module, nodes in (("s3-browser-cors", "browser", 1), ("s3-interoperability", "interoperability", 4)):
             case = self.cases[key]
@@ -370,6 +381,7 @@ time.sleep(5)
                "S3CHAOS_TABLE_WAREHOUSE": "one", "S3CHAOS_OPERATOR_WAREHOUSE": "two",
                "S3CHAOS_CAPACITY_ROOT": "/run/s3chaos-scratch",
                "S3CHAOS_TIER_CONTROL": sys.executable, "S3CHAOS_RESTORE_CONTROL": sys.executable,
+               "S3CHAOS_TABLE_WORKER_CONTROL": sys.executable,
                "S3CHAOS_REPLICA_ENDPOINT": "https://destination:9000", "S3CHAOS_ARCHIVE_TIER": "COLD", "S3CHAOS_ARCHIVE_BUCKET": "tier-target",
                "S3CHAOS_REPLICA_ACCESS_KEY_ID": "target", "S3CHAOS_REPLICA_SECRET_ACCESS_KEY": "test",
                "S3CHAOS_REPLICA_CONTROL": sys.executable, "RUSTFS_BINARY": sys.executable, "OLD_RUSTFS_BINARY": sys.executable,

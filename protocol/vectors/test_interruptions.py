@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 import boto3
 
-from . import activity, expiration, interruptions
+from . import activity, compaction, expiration, interruptions, session_retention
 from .readback import digest
 from .test_activity import ConcurrentCatalog
 from .test_storage import DATASET, NEW, OLD, StorageCatalog
@@ -94,7 +94,7 @@ class SessionCatalog(StorageCatalog):
     offset = 0
 
     def execute(self, op, body, url):
-        if op == "ListVectors" and "nextToken" in body and self.offset >= expiration.SESSION_AGE:
+        if op == "ListVectors" and "nextToken" in body and body["maxResults"] == expiration.PAGE and self.offset >= expiration.SESSION_AGE:
             return 400
         return super().execute(op, body, url)
 
@@ -107,6 +107,13 @@ def objects(host):
     if host.offset:
         keys.append("dataset/data/bbb.lance")
     return [dict(slot=i, key=f"{prefix}/{key}", size=500) for key in keys for i in range(4)]
+
+
+def manifests(host, root):
+    collecting = host.phase == "collect"
+    files = [f"b{i}.lance" for i in range(expiration.SURVIVORS)] + (["ccc.lance"] if collecting else ["aaa.lance"])
+    versions = [f"{DATASET}/{i}.manifest" for i in (range(3, 26) if collecting else range(1, 24))]
+    return [dict(bucket=OLD, dataset=DATASET, files=sorted(files), versions=versions) for _ in host.disks]
 
 
 def archive(case, committed=False):
@@ -124,7 +131,9 @@ def archive(case, committed=False):
                 host.offset = seconds+1
 
         def exercise(a):
-            with patch.object(expiration, "objects", objects), patch.object(interruptions, "send_and_discard", discarded):
+            reference = dict(disk=1, manifest=f"{DATASET}/25.manifest", marker="ccc.lance", sha256="1"*64)
+            with (patch.object(expiration, "objects", objects), patch.object(interruptions, "send_and_discard", discarded),
+                  patch.object(compaction, "inventory", manifests), patch.object(compaction, "references", return_value=[reference])):
                 case.exercise(a, backend)
             data["private_disks_removed"] = True
 
@@ -164,6 +173,21 @@ class InterruptionTests(unittest.TestCase):
 
     @patch.object(expiration, "SIZE", 16)
     @patch.object(expiration, "PAGE", 4)
+    def test_active_maintenance_preserves_files_after_cursor_expiry(self):
+        report = archive(session_retention)
+        self.assertEqual(report["status"], "passed", report.get("failure"))
+        self.assertTrue(session_retention.complete(report))
+        self.assertFalse(expiration.complete(report))
+        changed = deepcopy(report)
+        changed["processes"][0]["maintenance"] = "off"
+        self.assertFalse(session_retention.complete(changed))
+        for i in (0, 4, 8):
+            changed = deepcopy(report)
+            changed["checks"]["still-protected"]["result"].pop(i)
+            self.assertFalse(session_retention.complete(changed))
+
+    @patch.object(expiration, "SIZE", 16)
+    @patch.object(expiration, "PAGE", 4)
     def test_expiry_and_file_reclamation(self):
         report = archive(expiration)
         self.assertEqual(report["status"], "passed", (report.get("failure"), list(report["checks"])[-3:]))
@@ -177,6 +201,20 @@ class InterruptionTests(unittest.TestCase):
             change = deepcopy(report)
             change["checks"][key] = change["checks"][copy]
             self.assertFalse(expiration.complete(change))
+        for key in ("collect-0-tail", "collect-0-write", "collect-0-read", "change-current", "before-maintenance"):
+            change = deepcopy(report)
+            del change["checks"][key]
+            self.assertFalse(expiration.complete(change))
+        for field, value in (("marker", "aaa.lance"), ("disk", -1), ("manifest", f"{DATASET}/22.manifest")):
+            change = deepcopy(report)
+            change["checks"]["after-maintenance"]["result"]["references"][0][field] = value
+            self.assertFalse(expiration.complete(change))
+        change = deepcopy(report)
+        change["checks"]["collect-0-residual"]["result"][2] = 1
+        self.assertFalse(expiration.complete(change))
+        change = deepcopy(report)
+        change["checks"]["collect-0-tail"]["result"][0]["response"]["vectors"][0]["metadata"] = {}
+        self.assertFalse(expiration.complete(change))
         for key in ("expired-age-ns", "collect-0-age-ns"):
             change = deepcopy(report)
             change["checks"][key]["result"] = 50

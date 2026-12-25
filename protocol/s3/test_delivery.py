@@ -1,5 +1,9 @@
 """Verify request correlation, target changes and receiver errors in the offline checker."""
 
+import json
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from protocol.cross_node import SmokeFailure
@@ -144,20 +148,90 @@ class DeliveryTests(unittest.TestCase):
                 delivery.log_matches(line.replace(actual, invalid).encode(), 'source', expected)
 
     def test_no_delivery_cannot_pass_with_matching_configuration(self):
-        class EmptyLogs(Replay):
-            def call(self, index, action, **kwargs):
-                self.calls += 1
-                self.request_id = str(self.calls)
-                if action == 'put_bucket_logging':
-                    self.config = kwargs['BucketLoggingStatus']
-                if action == 'get_bucket_logging':
-                    return self.config
-                if action == 'list_objects_v2':
-                    return {'IsTruncated': False}
-
-            def read(self, *args):
-                self.calls += 1
-                self.request_id = str(self.calls)
-
         with self.assertRaisesRegex(SmokeFailure, 'missing log records'):
-            delivery.logs(EmptyLogs())
+            delivery.logs(LogReplay(deliver=False))
+
+    def test_correlated_diagnostics_exclude_target_probe_and_previous_errors(self):
+        event = dict(level='ERROR', operation='AccessLogDelivery', source_request_id='put',
+                     source_bucket='origin', target_bucket='dest', error_code='NoSuchBucket')
+        with TemporaryDirectory() as path:
+            directory = Path(path)
+            active = directory / 'rustfs.log'
+            active.write_text(json.dumps(event) + '\n')
+            offsets = delivery.log_offsets(directory)
+            with active.open('a') as stream:
+                for update in (dict(level='INFO'), dict(operation='HeadBucket'), dict(source_bucket='other'),
+                               dict(target_bucket='other'), dict(source_request_id='probe'), dict(error_code='404')):
+                    print(json.dumps(event | update), file=stream)
+                print('malformed', file=stream)
+            proof = delivery.read_diagnostics(directory, offsets, 'origin', 'dest', ['put'])
+            self.assertEqual(proof, dict(files=1, events=6, failures=[]))
+            line = json.dumps(dict(event, message='private diagnostic text')) + '\n'
+            (directory / 'rolled').write_text(line)
+            proof = delivery.read_diagnostics(directory, offsets, 'origin', 'dest', ['put'])
+            self.assertEqual(proof['failures'], [dict(event, line_sha256=sha256(line.encode()).hexdigest())])
+            traced = dict(level='ERROR', fields=event)
+            self.assertEqual(delivery.delivery_error(traced, 'origin', 'dest', ['put']), event)
+            self.assertIsNone(delivery.delivery_error(dict(traced, level='INFO'), 'origin', 'dest', ['put']))
+
+    def test_delivery_after_recovery_cannot_replace_outage_diagnostics(self):
+        replay = LogReplay()
+        with self.assertRaisesRegex(SmokeFailure, 'missing correlated RustFS'):
+            delivery.logs(replay)
+        source = replay.bucket
+        ids = [rid for rid, (key, _, _) in replay.log_requests.items() if key == 'unavailable']
+        target = source + '-outage'
+        error = dict(level='ERROR', operation='access log delivery', source_request_id=ids[1],
+                     source_bucket=source, target_bucket=target, error_code='NoSuchBucket')
+        with TemporaryDirectory() as path:
+            directory = Path(path)
+            (directory / 'rustfs.log').write_text(json.dumps(error) + '\n')
+            proof = delivery.read_diagnostics(directory, {}, source, target, ids)
+        error, = proof['failures']
+        evidence = dict(proof, source=source, target=target, requests=ids,
+                        observed_ns=replay.deleted_at + 30_000_000_000)
+        self.assertEqual(delivery.logs(LogReplay(evidence)), [])
+        for change in (dict(requests=ids[::-1]), dict(events=0), dict(files=0),
+                       dict(observed_ns=evidence['observed_ns'] - 1), dict(observed_ns=evidence['observed_ns'] + 1),
+                       dict(failures=[dict(error, error_code='404')]), dict(failures=[dict(error, operation='GetObject')]),
+                       dict(failures=[dict(error, line_sha256="bad")]),
+                       dict(failures=[dict(error, source_request_id='another')]), dict(failures=[])):
+            with self.subTest(change=change), self.assertRaises(SmokeFailure):
+                delivery.logs(LogReplay(evidence | change))
+
+
+class LogReplay(Replay):
+    def __init__(self, proof=None, *, deliver=True):
+        super().__init__()
+        self.row['outage'] = proof
+        self.previous = 0
+        self.deliver = deliver
+        self.destination = {}
+
+    def call(self, index, action, **kwargs):
+        self.calls += 1
+        self.request_id = str(self.calls)
+        self.last_sent = self.previous
+        self.previous += 1
+        if action == 'put_bucket_logging':
+            self.config = kwargs['BucketLoggingStatus']
+        if action == 'get_bucket_logging':
+            return self.config
+        if action == 'list_objects_v2':
+            contents = [{'Key': 'access/log'}] if self.deliver else []
+            return dict(IsTruncated=False, Contents=contents)
+        if action == 'get_object' and kwargs.get('Key') == 'access/log':
+            records = [[rid, self.bucket, op, key, status]
+                       for rid, (key, op, status) in self.log_requests.items()
+                       if self.destination.get(rid) == kwargs['Bucket']]
+            return dict(ContentLength=1, body_sha256='x', records=records)
+        if action == 'get_object' and kwargs.get('error') == (404, 'NoSuchKey'):
+            self.deleted_at = self.previous
+        elif action in ('put_object', 'get_object', 'delete_object') and kwargs.get('Key') != 'unavailable':
+            self.destination[self.request_id] = self.config.get('LoggingEnabled', {}).get('TargetBucket')
+        if action == 'head_bucket' and hasattr(self, 'deleted_at'):
+            self.last_sent += 30_000_000_000
+            self.previous += 30_000_000_000
+
+    def read(self, index, key, payload):
+        self.call(index, 'get_object', Key=key)

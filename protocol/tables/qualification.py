@@ -14,16 +14,19 @@ from uuid import uuid4
 from protocol.cross_node import OWNER, client, empty_prefix, require, save
 from protocol.data_smoke import now, sdk_versions
 from . import (activation, backup_integrity, boundaries, catalog, commits, compaction, conflicts, directory, discovery, extensions, heartbeat,
-               namespace_churn, namespace_races, operators, revisions, scheduler, scope)
+               mixed_commits, namespace_churn, namespace_races, operators, revisions, scheduler, scope, worker_takeover)
 from .buckets import bucket_arn, check_status, defer_mutation_interrupt, delete_bucket, finish_mutation, run as bucket_smoke
 from .smoke import SmokeFailure, make_catalog, step
 
 
 PAIRED_CASES = {'discovery': discovery, 'directory': directory, 'scope': scope}
-TABLE_CASES = {'compaction': compaction, 'boundaries': boundaries, 'catalog-conflicts': conflicts, 'backup-integrity': backup_integrity,
+TABLE_CASES = {'mixed-commits': mixed_commits,
+               'worker-takeover': worker_takeover,
+               'compaction': compaction, 'boundaries': boundaries, 'catalog-conflicts': conflicts, 'backup-integrity': backup_integrity,
                'namespace-churn': namespace_churn, 'namespace-races': namespace_races, 'revisions': revisions, 'scheduler': scheduler,
                'heartbeat': heartbeat, 'heartbeat-ownership': heartbeat}
 PRIVATE_CASES = (
+    'auto-quarantine', 'backup-files', 'catalog-retirement', 'index-recovery', 'write-interruption',
     'bucket-access', 'bucket-races', 'catalog-restart', 'disaster-recovery', 'expired-heartbeat',
     'expiry', 'file-cleanup', 'imports', 'missing-files', 'parallel-queues',
     'permissions', 'publication', 'quarantine', 'records', 'restart',
@@ -140,6 +143,17 @@ def managed_bucket(tables, state, denied):
             bucket_race(tables, state, True)
         access_checks(tables, state, denied)
         yield
+        if 'retirement' in state:
+            from . import fresh_bucket
+
+            with step('concurrent deletion and recreation of an empty bucket'):
+                empty = state['empty_bucket'] = dict(warehouse='table-empty-' + state['run_id'])
+                with managed_bucket(tables, empty, False):
+                    require(empty['bucket_owned'], 'missing independent empty bucket')
+            with step('nonempty table bucket after dropping the registrations'):
+                fresh_bucket.protected_deletes(tables, state)
+            # Require final cleanup below even when both expected protection checks succeeded.
+            return
         with step('table bucket deletion and recreation'):
             state['cleanup'] = 'pending'
             with finish_mutation():
@@ -159,7 +173,11 @@ def managed_bucket(tables, state, denied):
                 with step('table bucket cleanup'):
                     if state['cleanup'] != 'failed':
                         state['cleanup'] = 'running'
-                    delete_bucket(tables, state['arn'])
+                    if 'retirement' in state:
+                        from . import fresh_bucket
+                        fresh_bucket.cleanup(tables, state)
+                    else:
+                        delete_bucket(tables, state['arn'])
                 state['bucket_owned'] = False
                 if state['cleanup'] != 'failed':
                     state['cleanup'] = 'passed'
@@ -318,8 +336,13 @@ def run(args, state):
             owned_namespace = True
             if args.case == 'catalog':
                 check = (lambda: blocked_delete(tables, state)) if dedicated else None
+                if dedicated:
+                    from . import fresh_bucket
+                    fresh_bucket.watch(first, state)
                 catalog.lifecycle(first, state, check, args.require_vended)
                 extensions.native_checks(first, state)
+                if dedicated:
+                    fresh_bucket.capture(first, state)
             elif args.case in TABLE_CASES:
                 TABLE_CASES[args.case].run(catalogs, state)
             elif args.case == 'operators':
@@ -339,6 +362,9 @@ def run(args, state):
                     commits.resume(catalogs, state)
                     if state['scenario'] == 'full':
                         commits.maintenance_race(catalogs, state)
+            elif args.case == 'engine-mutations':
+                from . import engine_mutations
+                engine_mutations.run(first, state)
             else:
                 from .engines import engine_matrix
                 engine_matrix(first, state, args.engines)
@@ -372,13 +398,16 @@ def run(args, state):
                         raise SmokeFailure(state['primary_failure'] + ' / ' + str(exc)) from exc
                 if 'primary_failure' not in state:
                     check_interrupt()
+    if dedicated:
+        with step('verify retirement of the catalog after native cleanup'):
+            fresh_bucket.verify_retirement(state)
     state.update(status='cleaned' if args.stage == 'cleanup' else 'passed', phase='finished')
     checkpoint()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=['catalog', *FOUR_NODE_CASES, *PRIVATE_CASES, 'race', 'maintenance', 'engines'])
+    parser.add_argument('case', choices=['catalog', *FOUR_NODE_CASES, *PRIVATE_CASES, 'race', 'maintenance', 'engines', 'engine-mutations'])
     parser.add_argument('--endpoint', action='append')
     parser.add_argument('--binary', help='RustFS executable for the private restart case')
     parser.add_argument('--region', default=os.environ.get('AWS_DEFAULT_REGION', 'us-east-1'))

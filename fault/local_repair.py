@@ -12,6 +12,8 @@ import tempfile
 import time
 from uuid import UUID
 
+from botocore.exceptions import ClientError, IncompleteReadError, ResponseStreamingError
+
 from fault.local_process_recovery import server
 from fault.recovery_data import BUCKET, RecoveryFailure, client, require
 from protocol.evidence import positive_int
@@ -177,6 +179,116 @@ def get_version(s3, expected, explicit, rows):
     require(actual == expected and reply["ContentLength"] == actual["size"], "Version readback differs")
 
 
+def head_versions(s3, versions):
+    heads = []
+    for i, explicit in ((1, False), (0, True), (1, True)):
+        expected = versions[i]
+        requested = expected["version"] if explicit else None
+        reply = s3.head_object(Bucket=BUCKET, Key=KEY, **({"VersionId": requested} if explicit else {}))
+        heads.append(dict(requested=requested, version=reply["VersionId"], etag=reply["ETag"],
+                          size=reply["ContentLength"], metadata=reply["Metadata"], http=receipt(reply)))
+    return heads
+
+
+def check_excess_loss(binary, root, disks, address, record, checkpoint):
+    """Only move current-version files from the stopped, disposable 2+2 deployment."""
+    record["phase"] = "excess-loss"
+    step = record["excess"] = dict(moved=[], failures=[], historical=[])
+    versions = record["versions"]
+    baseline = record["steps"][0]["inventory"]
+    controls = root / "excess"
+    controls.mkdir()
+    for index in (1, 2, 3):
+        relative, expected = target(baseline, index, 1)
+        path, saved = root / relative, controls / str(index)
+        original = fingerprint(path)
+        require(original == dict(expected, inode=original["inode"]) and not os.path.lexists(saved),
+                "Current shard changed before isolation")
+        path.rename(saved)
+        require(not os.path.lexists(path) and fingerprint(saved) == original, "Lost isolation control")
+        step["moved"].append(dict(path=relative, original=original, removed_ns=time.time_ns()))
+    checkpoint()
+    with server(binary, root, address, disks) as process, closing(client("s3", "http://" + address)) as s3:
+        step.update(pid=process.pid, ready_ns=time.time_ns())
+        for requested in (None, versions[1]["version"]):
+            try:
+                result = s3.get_object(Bucket=BUCKET, Key=KEY, **({"VersionId": requested} if requested else {}))
+            except ClientError as exc:
+                meta = exc.response["ResponseMetadata"]
+                failed = dict(requested=requested, status=meta["HTTPStatusCode"], code=exc.response["Error"]["Code"],
+                              request_id=meta.get("RequestId"), retries=meta["RetryAttempts"])
+            else:
+                failed = dict(requested=requested, **receipt(result), code=None, received=0)
+                # An erasure read may fail after sending HTTP headers. A truncated
+                # body must raise an explicit streaming error at the SDK boundary.
+                with closing(result["Body"]) as body:
+                    failed["declared"] = result["ContentLength"]
+                    failed["version"] = result["VersionId"]
+                    try:
+                        for chunk in body.iter_chunks():
+                            failed["received"] += len(chunk)
+                    except (IncompleteReadError, ResponseStreamingError) as exc:
+                        failed["code"] = type(exc).__name__
+            step["failures"].append(failed)
+            checkpoint()
+        get_version(s3, versions[0], True, step["historical"])
+        step["verified_ns"] = time.time_ns()
+        require(process.poll() is None, "RustFS exited during the excess-loss check")
+    step.update(returncode=process.returncode, stopped_ns=time.time_ns(),
+                retained=[fingerprint(controls / str(i)) for i in (1, 2, 3)])
+    checkpoint()
+
+
+def valid_excess(record, receipts):
+    versions, steps, step = record["versions"], record["steps"], record["excess"]
+    heads = steps[-1]["heads"]
+    if len(heads) != 3:
+        return False
+    for head, i, explicit in zip(heads, (1, 0, 1), (False, True, True)):
+        expected = {k: v for k, v in versions[i].items() if k != "sha256"}
+        if head != dict(expected, requested=expected["version"] if explicit else None, http=head["http"]):
+            return False
+        receipts.append(head["http"])
+    if (len(step["moved"]) != 3 or len(step["failures"]) != 2 or len(step["historical"]) != 1
+            or step["retained"] != [item["original"] for item in step["moved"]]
+            or not positive_int(step["pid"]) or step["pid"] in {s["pid"] for s in steps}
+            or type(step["returncode"]) is not int or step["returncode"] != 0):
+        return False
+    previous = steps[-1]["verified_ns"]
+    inodes = {item["inode"] for item in steps[-1]["isolated"].values()}
+    for i, moved in enumerate(step["moved"], 1):
+        path, expected = target(steps[0]["inventory"], i, 1)
+        inode = moved["original"]["inode"]
+        if (not positive_int(inode) or inode in inodes or moved["path"] != path
+                or moved["original"] != dict(expected, inode=inode)
+                or not positive_int(moved["removed_ns"]) or not previous < moved["removed_ns"]):
+            return False
+        previous = moved["removed_ns"]
+        inodes.add(inode)
+    if (not all(positive_int(step[k]) for k in ("ready_ns", "verified_ns", "stopped_ns"))
+            or not previous < step["ready_ns"] < step["verified_ns"] < step["stopped_ns"]):
+        return False
+    old = step["historical"][0]
+    if old != dict(versions[0], requested=versions[0]["version"], http=old["http"]):
+        return False
+    receipts.append(old["http"])
+    ids = {item["request_id"] for item in receipts}
+    for obs, requested in zip(step["failures"], (None, versions[1]["version"])):
+        rid = obs["request_id"]
+        if (obs["requested"] != requested or type(obs["retries"]) is not int or obs["retries"] != 0
+                or type(obs["status"]) is not int or rid in ids or not re.fullmatch(r"[a-zA-Z0-9._-]+", rid)):
+            return False
+        ids.add(rid)
+        if obs["status"] == 200:
+            if (obs["code"] not in ("ResponseStreamingError", "IncompleteReadError")
+                    or obs["version"] != versions[1]["version"] or obs["declared"] != versions[1]["size"]
+                    or type(obs["received"]) is not int or not 0 <= obs["received"] < obs["declared"]):
+                return False
+        elif (obs["status"], obs["code"]) != (503, "SlowDownRead"):
+            return False
+    return True
+
+
 def check_acknowledged(endpoint, versions, sample):
     """An ambiguous later PUT may change the latest flag without invalidating an earlier receipt."""
     sample.update(reads=[], errors=[])
@@ -311,6 +423,8 @@ def _run(binary, root, record, checkpoint):
             else:
                 step["readback"] = {}
                 readback(s3, versions, step["readback"])
+                if name == "verify" and record["scenario"] == "shard-corruption":
+                    step["heads"] = head_versions(s3, versions)
             require(process.poll() is None, "RustFS exited during verification")
         step.update(returncode=process.returncode, stopped_ns=time.time_ns())
         require(process.returncode == 0, "RustFS did not stop cleanly")
@@ -319,6 +433,8 @@ def _run(binary, root, record, checkpoint):
         checkpoint()
         require(step["inventory"] == record["steps"][0]["inventory"], "Stopped-server files differ from baseline")
         require(step["isolated"] == retained, "Isolated controls changed")
+    if record["scenario"] == "shard-corruption":
+        check_excess_loss(binary, root, disks, address, record, checkpoint)
     record.update(phase="complete")
     require(complete(dict(record, status="passed"), record["scenario"]), "Incomplete local repair evidence")
     record["status"] = "passed"
@@ -434,6 +550,8 @@ def complete(record, scenario="shard-repair"):
             if step["isolated"] != isolated:
                 return False
             previous = step["verified_ns"]
+        if scenario == "shard-corruption" and not valid_excess(record, receipts):
+            return False
         return (len({r["request_id"] for r in receipts}) == len(receipts)
                 and all(type(r["status"]) is type(r["retries"]) is int and r["status"] == 200 and r["retries"] == 0
                         and re.fullmatch(r"[a-zA-Z0-9._-]+", r["request_id"])

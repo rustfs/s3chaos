@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from protocol.cross_node import OWNER, require
 from protocol.s3 import restart as private_server
-from . import backup_integrity as backup, catalog, commits, discovery, heartbeat, operators, restart
+from . import backup_integrity as backup, catalog, commits, discovery, heartbeat, operators, restart, worker_recovery
 from .buckets import finish_mutation
 from .catalog import rest
 from .evidence import http_receipts, two_snapshot_history
@@ -120,7 +120,61 @@ def target(node, state, created, body, payloads):
                 'preparation failed to restore the exact file')
         ref.update(prepare_sha256=heartbeat.digest(prepare), prepared_sha256=receipt['sha256'])
     require(not node.list_namespaces(), 'file preparation published the catalog')
+
+
+def entry_paths(state):
+    prefix = worker_recovery.root(state['warehouse']) + 'namespaces/'
+    return [prefix + f['namespace'] + '/tables/events/table-entry.json/xl.meta' for f in state['tables']]
+
+
+def progress(process, state):
+    result = {}
+    for path in entry_paths(state):
+        copies = [disk / path for disk in process.disks]
+        result[path] = [sha256(copy.read_bytes()).hexdigest() if copy.is_file() else None for copy in copies]
+    return result
+
+
+def check_progress(state):
+    paths = entry_paths(state)
+    trial = state['partial_restore']
+    marker = trial['marker']
+    require(marker in paths and trial['before'] == [None]*4 and len(trial['after']) == 4
+            and all(len(pair) == 2 and min(pair) > 0 for pair in trial['after']), 'no first restored table')
+    other, = set(paths) - {marker}
+    before, after = trial['pending'], trial['completed']
+    require(set(before) == set(after) == set(paths) and before[marker] == after[marker]
+            and before[other] == [None]*4 and all(len(row) == 4 and all(re.fullmatch('[0-9a-f]{64}', v) for v in row)
+            for row in after.values()), 'missing interrupted destination or rewritten restored entry')
+
+
+def resume(process, node, state, created):
+    request = restore_request(state)
+    trial = state['partial_restore'] = {}
+    candidates = []
+    for path in entry_paths(state):
+        proof = {}
+        candidates.append((worker_recovery.publication_marker(process, proof, path, new=True), proof))
+
+    def first_table():
+        for changed, proof in candidates:
+            if changed():
+                trial.update(proof)
+                return True
+        return False
+
+    route = f"/iceberg/v1/{state['warehouse']}/catalog/restore"
+    worker_recovery.publish(process, state, route, request, first_table)
+    trial['pending'] = progress(process, state)
+    for f in state['tables']:
+        reply = rest(node, f['namespace'] + '/tables/events', status=503)
+        require(reply['error']['type'] == 'RESTException', 'partially restored catalog allowed reads')
+    other = dict(request, **{'restore-id': state['run_id'] + '-other'})
+    require(rest(node, 'restore', 'POST', other, warehouse=True, status=503)['error']['type'] == 'RESTException',
+            'competing restore acquired the pending destination')
     receipt = rest(node, 'restore', 'POST', request, warehouse=True)
+    trial['completed'] = progress(process, state)
+    check_progress(state)
     require(receipt['status'] == 'RESTORED' and receipt['restored_snapshot_etag'] == created['catalog_fingerprint']
             and receipt['previous_snapshot_etag'] != receipt['restored_snapshot_etag']
             and all(receipt[k] == created[k] for k in ('backup_id', 'table_bucket', 'object_count',
@@ -137,7 +191,7 @@ def run(args, state):
                  requests=restart.Exchanges(), status='running', phase='boot', cleanup='pending')
     try:
         for initial in (True, False):
-            server = {'requests': 0}
+            server = {'requests': len(state['requests'])}
             state['servers'].append(server)
             with private_server.private(args, server, {'RUSTFS_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED': 'true'}) as process:
                 state.update(endpoints=server['endpoints'], region=server['region'])
@@ -149,7 +203,9 @@ def run(args, state):
                             created, body, payloads = source(node, state)
                         continue
                     with step('import and prepare missing external files in the empty destination'):
-                        receipt = target(node, state, created, body, payloads)
+                        target(node, state, created, body, payloads)
+                    with step('interrupt a partially applied restore, verify isolation and resume the same request'):
+                        receipt = resume(process, node, state, created)
                 with step('verify restore replay after an abrupt destination restart'):
                     server['requests'] = len(state['requests'])
                     with finish_mutation():
@@ -238,6 +294,7 @@ def complete(data, history):
                 [(arn, 'create', 200), (arn, 'create', 200), (arn, 'get', 200)]):
             return False
         check_inventory(data)
+        check_progress(data)
         root = '/iceberg/v1/' + bucket
         admin, namespaces = root + '/catalog/', root + '/namespaces'
         full = data['archives']['full']
@@ -266,7 +323,7 @@ def complete(data, history):
                 for path in (ns, ns + '/tables', ns + '/views', ns + '/views/view_a', table + '/refs', table):
                     call('GET', path)
 
-        for server, codes in ((source_server, (0,)), (target_server, (-9, 0))):
+        for server, codes in ((source_server, (0,)), (target_server, (-9, -9, 0))):
             endpoint, = server['endpoints']
             require(server['region'] == 'us-east-1' and server['private_disks_removed'] is True
                     and re.fullmatch(r'http://127\.0\.0\.1:[1-9][0-9]{0,4}', endpoint), 'invalid private server')
@@ -274,11 +331,12 @@ def complete(data, history):
             for local, (process, code) in enumerate(zip(server['processes'], codes, strict=True)):
                 require(process['returncode'] == code and process['pid'] > 0 and process['pid'] not in pids
                         and previous < process['start_ns'] < process['ready_ns'] < process['stopped_ns']
-                        and process['request_start'] == (cursor if local else 0), 'incorrect private process lifetime')
+                        and process['request_start'] == cursor, 'incorrect private process lifetime')
                 pids.add(process['pid'])
                 previous = process['ready_ns']
-                require(call('GET', '/iceberg/v1/config')['config'] == dict(warehouse=bucket, prefix=bucket,
-                        base=discovery.ROOT, endpoints=discovery.ADVERTISED), 'incorrect discovery')
+                if server is source_server or local != 1:
+                    require(call('GET', '/iceberg/v1/config')['config'] == dict(warehouse=bucket, prefix=bucket,
+                            base=discovery.ROOT, endpoints=discovery.ADVERTISED), 'incorrect discovery')
                 if server is source_server:
                     for f in data['tables']:
                         ns = namespaces + '/' + f['namespace']
@@ -302,6 +360,19 @@ def complete(data, history):
                     for r in data['inventory']:
                         call('POST', admin + 'backup/prepare', checksum=r['prepare_sha256'])
                     call('GET', namespaces)
+                    start = server['processes'][0]['request_start']
+                    processes = [dict(p, request_start=p['request_start'] - start) for p in server['processes']]
+                    worker_recovery.verify_interruption(dict(data, processes=processes), history[start:],
+                                                        admin + 'restore', restore_request(data))
+                    previous = process['stopped_ns']
+                    continue
+                elif local == 1:
+                    for fixture in data['tables']:
+                        route = namespaces + '/' + fixture['namespace'] + '/tables/events'
+                        require(call('GET', route, 503)['error_type'] == 'RESTException', 'restore read missing')
+                    other = dict(restore_request(data), **{'restore-id': data['run_id'] + '-other'})
+                    require(call('POST', admin + 'restore', 503, heartbeat.digest(other))['error_type'] == 'RESTException',
+                            'competing restore was not fenced')
                     post('restore', restore_request(data))
                 else:
                     post('restore', restore_request(data))

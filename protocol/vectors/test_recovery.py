@@ -148,6 +148,38 @@ def archive():
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_shutdown_reasons_exclude_log_payloads_and_prior_processes(self):
+        with tempfile.TemporaryDirectory() as root:
+            host = SimpleNamespace(root=Path(root))
+            (host.root / "rustfs.stderr").write_text(
+                "arbitrary error: capacity shutdown failed\n"
+                "[FATAL] Server runtime failed: front task shutdown failed; s3: server task shutdown "
+                "http12_deadline_missed user-supplied text\n")
+            logs = host.root / "logs"
+            logs.mkdir()
+            old = dict(timestamp="2026-01-01T01:02:03Z", target="rustfs::main", error="catalog background shutdown failed")
+            current = dict(timestamp="2026-01-01T01:03:00Z", event="background_service_shutdown", state="stop_failed")
+            failed = dict(timestamp=current["timestamp"], event="vector_maintenance_runtime", result="failed",
+                          first_error="Some(StorageUnavailable)")
+            unknown = dict(failed, first_error="Some(untrusted text)")
+            stale = dict(failed, first_error="Some(Conflict)", timestamp=old["timestamp"])
+            (logs / "server.log").write_text("\n".join(map(json.dumps, [old, current, failed, unknown, stale])))
+            start = int(datetime(2026, 1, 1, 1, 2, 45, tzinfo=timezone.utc).timestamp())*10**9
+            self.assertEqual(recovery.shutdown_errors(host, start), [
+                "StorageUnavailable", "background service shutdown failed", "front task shutdown failed",
+                "http12_deadline_missed"])
+
+    def test_failed_scenario_retains_the_final_process_exit(self):
+        with tempfile.TemporaryDirectory() as root:
+            report = dict(processes=[dict(pid=42)])
+            host = recovery.PrivateServer(None, root, None, report)
+            host.process = SimpleNamespace(pid=42, poll=lambda: None)
+            host.stack.callback(setattr, host.process, "returncode", 1)
+            host.close()
+            row = report["processes"][0]
+            self.assertEqual((row["signal"], row["returncode"], row["shutdown_errors"]), ("SIGTERM", 1, []))
+            self.assertTrue(row["fallback"])
+
     def test_restart_control_data_and_failure_windows(self):
         report = archive()
         self.assertEqual(report["status"], "passed", (report.get("failure"), list(report["checks"])[-4:]))

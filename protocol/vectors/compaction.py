@@ -1,6 +1,7 @@
 """Overlap cross-member reads, inserts, updates and deletes with a private Lance file rewrite."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
 import os
 import re
@@ -8,7 +9,7 @@ import signal
 import sys
 import time
 
-from . import cluster, recovery
+from . import cluster, recovery, sessions
 from .concurrency import READ, ranked
 from .interruptions import save
 from .lance_evidence import UUID
@@ -29,19 +30,24 @@ MEMBER = 3
 CONTROL = "vectors-compaction-control"
 BUILD = "vectors-rebuild"
 CASES = (CASE, CONTROL, BUILD)
+# The overwritten key and both deletions rank after the first 100 neighbors.
+RANKING = dict(topK=137, queryVector={"float32": [60.25, 0.0]}, returnDistance=True, returnMetadata=True)
 
 
-def datasets(host):
+def datasets(host, root=None):
     folders = []
     for disk in host.disks:
-        folder, = disk.glob("rustfs-v-*/.rustfs-table/*/dataset")
+        if root is None:
+            folder, = disk.glob("rustfs-v-*/.rustfs-table/*/dataset")
+        else:
+            folder = disk / root[0] / ".rustfs-table" / root[1] / "dataset"
         folders.append(folder)
     return folders
 
 
-def inventory(host):
+def inventory(host, root=None):
     reports = []
-    for disk, folder in zip(host.disks, datasets(host), strict=True):
+    for disk, folder in zip(host.disks, datasets(host, root), strict=True):
         bucket, _, dataset, _ = folder.relative_to(disk).parts
         data = sorted(path.parent.name for path in folder.glob("data/*.lance/xl.meta"))
         manifests = sorted(path.parent.relative_to(folder / "_versions").as_posix()
@@ -150,49 +156,71 @@ def overlap(a, host, target, original, event):
     ranked(replies[2]["response"], {row["key"]: row}, query)
 
 
-def committed(host, event, control):
-    from fault.local_cluster import wait_ready, erasure_set
-
-    wait_ready(host.nodes)
-    latest = inventory(host)
-    # With concurrent mutations, require two additional versions beyond the reserve and rewrite.
-    for _ in range(30):
-        if all(max(int(v.split("/")[1].split(".")[0]) for v in i["versions"]) >= FRAGMENTS+(3 if control else 5)
-               for i in latest):
-            break
-        time.sleep(1)
-        latest = inventory(host)
+def references(host, latest, candidates, root=None):
+    """Look for exact file names in the newest manifest shards, without saving their contents."""
     refs = []
-    for slot, folder in enumerate(datasets(host)):
+    for slot, folder in enumerate(datasets(host, root)):
         version = max(latest[slot]["versions"], key=lambda v: int(v.split("/")[1].split(".")[0]))
         manifest = folder / "_versions" / version
         for path in (manifest / "xl.meta", *manifest.glob("*/part.*")):
             if path.is_file() and not path.is_symlink():
                 with path.open("rb") as stream:
                     data = stream.read(1024*1024)
-                if event["marker"].encode() in data:
-                    refs.append(dict(disk=slot, manifest=version, sha256=hashlib.sha256(data).hexdigest()))
-    return dict(files=latest, references=refs, identity=erasure_set(host.nodes), pids=[n.process.pid for n in host.nodes])
+                for name in sorted(candidates):
+                    if name.encode() in data:
+                        refs.append(dict(disk=slot, manifest=version, marker=name, sha256=hashlib.sha256(data).hexdigest()))
+    return refs
 
 
-def finish(a, host, pids):
-    record = host.stop(cluster.MEMBERS, False) if host else a.data["checks"]["shutdown"]["result"]
-    verify([(r["member"], r["pid"]) for r in record["members"]] == list(enumerate(pids)))
-    cluster.advance(a, "shutdown", record, "stopped_ns")
-    return [r for r in record["members"] if r["returncode"] != 0]
+def committed(host, event, control):
+    from fault.local_cluster import wait_ready, erasure_set
+
+    wait_ready(host.nodes)
+    # A writer can win publication after the first rewrite created its candidate. Once both
+    # mutations have returned, only the maintenance member can create additional data files.
+    deadline = time.monotonic()+LIMIT
+    settled = inventory(host)
+    while not all(item == settled[0] for item in settled) and time.monotonic() < deadline:
+        time.sleep(.1)
+        settled = inventory(host)
+    started = time.time_ns()
+    latest = settled
+    while True:
+        candidates = {event["marker"]}
+        if not control:
+            candidates.update(set(latest[0]["files"]) - set(settled[0]["files"]))
+        refs = references(host, latest, candidates)
+        minimum = FRAGMENTS + (3 if control else 5)
+        if all(item == latest[0] for item in latest) and refs and all(
+                int(r["manifest"].split("/")[1].split(".")[0]) >= minimum for r in refs):
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1)
+        latest = inventory(host)
+    return dict(settled=settled, observed_ns=started, files=latest, references=refs,
+                identity=erasure_set(host.nodes), pids=[n.process.pid for n in host.nodes], finished_ns=time.time_ns())
 
 
 def verify_result(a, event, result, exits):
     startup = a.checks["startup"]["result"]
     base, before = validate_inventory(a.checks["initial"]["result"])
+    settled, middle = validate_inventory(result["settled"])
     final, after = validate_inventory(result["files"])
     verify(result["identity"] == startup["identity"] and result["pids"] == startup["pids"][:3]+[event["pid"]])
     verify(base["bucket"] == final["bucket"] and base["dataset"] == final["dataset"]
            and event["marker"] in final["files"] and set(base["files"]) < set(final["files"]))
+    verify(settled["bucket"] == base["bucket"] and settled["dataset"] == base["dataset"]
+           and set(base["files"]) | {event["marker"]} <= set(settled["files"]) <= set(final["files"])
+           and set(base["versions"]) <= set(settled["versions"]) <= set(final["versions"]))
     refs = result["references"]
     for ref in refs:
-        verify(ref["disk"] in cluster.MEMBERS and re.fullmatch("[a-f0-9]{64}", ref["sha256"])
+        verify(type(ref["disk"]) is int and ref["disk"] in cluster.MEMBERS and re.fullmatch("[a-f0-9]{64}", ref["sha256"])
                and ref["manifest"] in final["versions"] and ref["manifest"].endswith(f"/{after}.manifest"))
+        if ref["marker"] != event["marker"]:
+            verify(not a.data["control"] and middle >= before+2 and after >= middle+2
+                   and len(settled["files"]) >= len(base["files"])+2
+                   and ref["marker"] in set(final["files"])-set(settled["files"]))
     errors = []
     if not all(i["versions"] == base["versions"] for i in event["pending"]):
         errors.append("a candidate manifest was present before the requests")
@@ -221,6 +249,33 @@ def readback(a, target, current):
         ranked(a.call(f"nearest-{n}", n, "QueryVectors", target | params), current, params)
 
 
+def open_ranking(a, clients, target, index, original):
+    sessions.bind(a, clients, 1, "reader", index["arn"], ["GetVectors", "QueryVectors"])
+    keys = sorted(original)
+    for i in range(0, len(keys), 100):
+        group = keys[i:i+100]
+        reply = a.call(f"source-{i}", "reader", "GetVectors", dict(target, keys=group, **READ))
+        check_vectors("Authorized source rows", reply["vectors"], {k: original[k] for k in group})
+    first = a.call("ranked-first", "reader", "QueryVectors", target | RANKING, issue="ranking")
+    require(len(first["vectors"]) == 100 and first["distanceMetric"] == "euclidean", "Invalid initial query page")
+    return first
+
+
+def check_ranking(a, target, first, original, current):
+    tail = a.call("ranked-last", "reader", "QueryVectors", target | RANKING, resume="ranking")
+    require(tail["distanceMetric"] == first["distanceMetric"] and len(tail["vectors"]) == 37,
+            "Invalid query continuation after compaction")
+    ranked(dict(first, vectors=first["vectors"]+tail["vectors"]), original, RANKING)
+    probe = dict(RANKING, topK=8, queryVector={"float32": [0.0, 0.0]})
+    ranked(a.call("ranked-current", "reader", "QueryVectors", target | probe), current, probe)
+    session = a.sessions["reader"]
+    grant, = [r for r in a.data["requests"] if r["operation"] == "AssumeRole" and r["issued_session"] == session]
+    calls = [r for r in a.data["requests"] if r.get("session_id") == session]
+    require(len(calls) == (len(original)+99)//100 + 3 and grant["end_ns"] <= calls[0]["start_ns"]
+            and calls[-1]["end_ns"] < grant["expires_at"]*10**9,
+            "Ranked continuation outlived its authorized session")
+
+
 def exercise(a, host=None):
     case = a.data["case"]
     verify(case in CASES)
@@ -238,9 +293,10 @@ def exercise(a, host=None):
     original = {r["key"]: r for r in rows}
     current = {k: row for k, row in original.items() if k not in REMOVED}
     current.update((r["key"], r) for r in CHANGED)
-    with a.fixture(0), a.fixture(0, "records"):
+    with a.fixture(0), a.fixture(0, "records") as index, ExitStack() as clients:
         for i in range(FRAGMENTS):
             a.call(f"seed-{i}", 0, "PutVectors", dict(target, vectors=rows[i*BATCH:(i+1)*BATCH]))
+        ranked_page = open_ranking(a, clients, target, index, original)
         params = dict(target, maxResults=len(rows)//2, **READ)
         first = a.call("first", 0, "ListVectors", params, issue="snapshot")["vectors"]
         try:
@@ -252,10 +308,26 @@ def exercise(a, host=None):
                 host.nodes[MEMBER].process.send_signal(signal.SIGCONT)
         result = committed(host, event, control) if host else a.data["checks"]["committed"]["result"]
         save(a, "committed", result)
-        rest = a.call("last", 2, "ListVectors", params, resume="snapshot")["vectors"]
-        check_vectors("Original snapshot during file rewrite", first+rest, original)
-        readback(a, target, original if control else current)
-    exits = finish(a, host, result["pids"])
+        if not host:
+            verify(a.trace.end < result["observed_ns"] < result["finished_ns"])
+            a.trace.end = result["finished_ns"]
+        expected = original if control else current
+        # Exercise both cursors even when a server error invalidates one of them.
+        first_error = None
+        try:
+            rest = a.call("last", 2, "ListVectors", params, resume="snapshot")["vectors"]
+            check_vectors("Original snapshot during file rewrite", first+rest, original)
+        except Exception as exc:
+            first_error = exc
+        try:
+            check_ranking(a, target, ranked_page, original, expected)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+        readback(a, target, expected)
+        if first_error is not None:
+            raise first_error
+    exits = cluster.stop(a, host, result["pids"], abrupt=False)
     verify_result(a, event, result, exits)
 
 

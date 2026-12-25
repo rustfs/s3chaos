@@ -1,6 +1,8 @@
 """Commit real file rewrites and read each retained Iceberg snapshot from independent members."""
 
 from collections import Counter
+from hashlib import sha256
+import json
 import re
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -96,6 +98,46 @@ def prepare(table, trial):
                 note(list(range(1, i+2)))
 
 
+def avro_diagnostic(table, uri, exc):
+    """Keep only safe schema facts from the failed read, never arbitrary exception text."""
+    signatures = ('Cannot convert field, missing field-id', 'Cannot convert array-type, missing element-id',
+                  'Unsupported codec', 'No schema found in Avro file headers', 'Expected sync bytes',
+                  'Field is required, and there is no write default', 'Expected record type')
+    report = dict(reason=next((s for s in signatures if str(exc).startswith(s)), 'unclassified'))
+    try:
+        from pyiceberg.avro.codecs import AVRO_CODEC_KEY, KNOWN_CODECS
+        from pyiceberg.avro.file import AvroFile, AvroFileHeader, META_SCHEMA, construct_reader, new_decoder
+        from pyiceberg.table import TableProperties
+
+        with table.io.new_input(uri).open() as stream:
+            body = stream.read()
+        report.update(size_bytes=len(body), sha256=sha256(body).hexdigest())
+        header = construct_reader(META_SCHEMA, {-1: AvroFileHeader}).read(new_decoder(body))
+        declared = header.meta.get(AVRO_CODEC_KEY)
+        fallback = TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT
+        report.update(codec=declared if declared in KNOWN_CODECS else 'absent' if declared is None else 'unknown',
+                      reader_default=fallback, default_supported=fallback in KNOWN_CODECS)
+        fields = json.loads(header.meta['avro.schema'])['fields']
+        arrays = [kind for field in fields for kind in
+                  (field['type'] if isinstance(field['type'], list) else [field['type']])
+                  if isinstance(kind, dict) and kind.get('type') == 'array']
+        report.update(fields=len(fields), field_ids=[f.get('field-id') for f in fields
+                                                    if type(f.get('field-id')) is int],
+                      arrays=len(arrays), element_ids=[a['element-id'] for a in arrays
+                                                       if type(a.get('element-id')) is int])
+        if declared is None and report['reason'] == 'Unsupported codec':
+            # Avro's default is null. A separate reader counts the uncompressed records
+            # for diagnosis only. The original PyIceberg failure still fails the trial.
+            with AvroFile(table.io.new_input(uri)) as reader:
+                require(reader.header.meta == header.meta, 'Avro header changed during diagnosis')
+                reader.header.meta[AVRO_CODEC_KEY] = 'null'
+                report['uncompressed_records'] = sum(1 for _ in reader)
+    except Exception as diagnostic:
+        # The primary decode failure must survive a second I/O or parsing failure.
+        report['diagnostic_error'] = type(diagnostic).__name__
+    return report
+
+
 def inspect(table, snapshot, trial, progress=None):
     progress = {} if progress is None else progress
     progress['stage'] = 'snapshot'
@@ -164,6 +206,11 @@ def compact(node, path):
             terms = (r'(?i)\b(?:partition(?:ed|ing|s)?|spec|deletes?|manifest|unsupported|not|supported|'
                      r'compaction|rewrite|mixed|different|sort|order|schema|specs|identity|transform)\b')
             receipt['diagnostic'] = re.findall(terms, message)[:24]
+            for reason in ('compaction input parquet schemas must match',
+                           'compaction manifest partition schemas must match', 'compaction has no safe rewrite candidates',
+                           'compaction currently does not support deleted manifest entries'):
+                if reason in message:
+                    receipt['reason'] = reason
         return receipt
 
 
@@ -221,6 +268,8 @@ def exercise(nodes, trial):
                     if manifest and re.fullmatch(r'\.rustfs-table/warehouses/[\w.-]+/namespaces/' +
                                                  trial['namespace'] + r'/tables/events/metadata/[\w.-]+\.avro', manifest):
                         failure['manifest'] = manifest
+                    if progress['stage'] == 'manifest-list-decode':
+                        read.setdefault('avro', []).append(dict(id=s['id'], **avro_diagnostic(table, manifest, exc)))
                     read['unreadable'].append(failure)
     verify(trial)
 

@@ -10,6 +10,7 @@ from . import catalog, commits, discovery, heartbeat, permissions, records, rest
 from .buckets import finish_mutation
 from .evidence import http_receipts, two_snapshot_history
 from .smoke import SmokeFailure
+from .write_interruption import staged_parquet, staged_snapshot
 
 
 @contextmanager
@@ -46,11 +47,14 @@ def check(node, state, f, label, method, body, before):
     after = catalog.rest(node, base + '/metadata-location')
     outcome.update(before=before, after=after)
     require(outcome['request_id'] and outcome['status'] in (200, 400, 404, 409, 422), 'Unclassified publication error')
-    if after == before and label == 'manifest':
+    if after == before and label in ('manifest', 'new_parquet'):
         catalog.check_history(catalog.load(node, f), f)
     if label == 'parquet':
         try:
-            catalog.load(node, f).scan().to_arrow()
+            table = catalog.load(node, f)
+            outcome['snapshot_id'] = table.current_snapshot().snapshot_id
+            require(outcome['snapshot_id'] == f['history'][-1]['id'], 'Unexpected snapshot changed')
+            table.scan().to_arrow()
         except OSError as exc:
             outcome['scan'] = type(exc).__name__
         else:
@@ -65,18 +69,29 @@ def staged(node, host, state, f):
     route = f['namespace'] + '/tables/events'
     before = catalog.rest(node, route + '/metadata-location')
     intent = commits.prepare(table, 'append', 3)
-    snapshot, = [u['snapshot'] for u in intent['payload']['updates'] if u['action'] == 'add-snapshot']
+    snapshot = staged_snapshot(intent)
+    state['new_parquet'] = staged_parquet(table, intent)
     state['commit_digest'] = heartbeat.digest(intent['payload'])
     state['staged'] = snapshot['manifest-list']
     state['staged_id'] = snapshot['snapshot-id']
     with missing(host, state, f, state['staged'], 'manifest'):
         check(node, state, f, 'manifest', 'POST', intent['payload'], before)
     if 'manifest' not in state['violations']:
+        # Hold the submitted change fixed. Only the missing dependency differs between attempts.
+        catalog.check_history(catalog.load(node, f), f)
+        with missing(host, state, f, state['new_parquet'], 'parquet'):
+            check(node, state, f, 'new_parquet', 'POST', intent['payload'], before)
+    if not state['violations']:
         result = commits.submit(node, route, intent)
         require(result['status'] == 200 and result['snapshot_id'] == snapshot['snapshot-id'], 'Valid retry failed')
         state['retry'] = result
-    require(catalog.load(node, f).current_snapshot().snapshot_id == snapshot['snapshot-id'],
-            'Restoring the staged manifest did not yield the correct snapshot')
+    restored = catalog.load(node, f)
+    model = dict(f, history=list(f['history']))
+    commits.apply(model, intent)
+    catalog.check_history(restored, model)
+    state['appended'] = model['history'][-1]
+    require(set(state['appended']['files']) - set(f['history'][-1]['files']) == {state['new_parquet']},
+            'Unexpected Parquet after repair')
 
 
 def republish(node, host, state, f):
@@ -138,13 +153,15 @@ def verify_publications(data, history):
     endpoint, = data['endpoints']
     host = urlsplit(endpoint).netloc
     processes = data['processes']
-    require(len(processes) == 5 and len({r['pid'] for r in processes}) == 5
-            and [p['request_start'] for p in processes] == [0, 25, 28, 36, 39]
-            and len(history) == 42 and len({r['request_id'] for r in history}) == len(history)
+    control = 'new_parquet' in data
+    starts = [0, 25, 28, 29, 32, 40, 43] if control else [0, 25, 28, 36, 39]
+    require(len(processes) == len({r['pid'] for r in processes}) == len(starts)
+            and [p['request_start'] for p in processes] == starts
+            and len(history) == starts[-1] + 3 and len({r['request_id'] for r in history}) == len(history)
             and all(a['monotonic_end_ns'] < b['monotonic_end_ns']
                                           for a, b in zip(history, history[1:])), 'Incomplete request sequence')
     for i, p in enumerate(processes):
-        end = processes[i+1]['request_start'] if i < 4 else len(history)
+        end = processes[i+1]['request_start'] if i+1 < len(processes) else len(history)
         require(all(p['ready_ns'] < row['monotonic_end_ns'] < p['stopped_ns']
                     for row in history[p['request_start']:end]), 'Request outside process lifetime')
     cursor = 0
@@ -197,6 +214,26 @@ def verify_publications(data, history):
         call(verb, path, check['status'], digest)
         call('GET', location)
         call('GET', table)
+        if control and label == 'manifest':
+            call('GET', table)
+            control_check = data['checks']['new_parquet']
+            parent = left['history'][-1]
+            require(control_check['before'] == check['before'] == control_check['after']
+                    and control_check['offset'] == cursor
+                    and (control_check['status'], control_check['error_type']) in (
+                        (400, 'BadRequestException'), (404, 'NoSuchResourceException'),
+                        (409, 'CommitFailedException'), (422, 'UnprocessableEntityException'))
+                    and history[cursor]['error_type'] == control_check['error_type']
+                    and re.fullmatch(re.escape(left['location']) + r'/data/[\w.-]+\.parquet', data['new_parquet'])
+                    and data['new_parquet'] not in parent['files']
+                    and data['appended'] == dict(id=data['staged_id'], parent=parent['id'],
+                        files={**parent['files'], data['new_parquet']: 1},
+                        rows=catalog.seed_rows(left) + [dict(id=3, value='writer-3')]),
+                    'Invalid missing Parquet control or readback')
+            require(call(verb, path, control_check['status'], digest) == control_check['request_id'],
+                    'Wrong staged Parquet rejection receipt')
+            call('GET', location)
+            call('GET', table)
         retry = call(verb, path, digest=digest)
         if label == 'manifest':
             require(data['retry']['status'] == 200 and data['retry']['request_id'] == retry
@@ -217,9 +254,12 @@ def complete(data, history):
                 or not all(two_snapshot_history(f, data['endpoints'], 1) for f in (a, b))
                 or not all(p['returncode'] == 0 for p in processes)):
             return False
+        require(data['new_parquet'] and data['checks']['parquet']['snapshot_id'] == b['history'][-1]['id'],
+                'Missing unchanged snapshot evidence')
         verify_publications(data, history)
         item, = set(b['history'][1]['files']) - set(b['history'][0]['files'])
-        for i, (move, uri) in enumerate(zip(data['moves'], (data['staged'], data['staged'], item, item), strict=True)):
+        targets = (data['staged'],)*2 + (data['new_parquet'],)*2 + (item,)*2
+        for i, (move, uri) in enumerate(zip(data['moves'], targets, strict=True)):
             if (move['action'] != ('restore' if i % 2 else 'remove') or move['key'] != uri[5:] or move['drives'] != 4
                     or not processes[i]['stopped_ns'] < move['at_ns'] < processes[i+1]['start_ns']):
                 return False

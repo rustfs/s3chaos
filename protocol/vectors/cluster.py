@@ -56,7 +56,7 @@ class Cluster:
     def process(self):
         return self.nodes[0].process
 
-    def launch(self, node, *, maintenance=True):
+    def launch(self, node, *, maintenance=True, explicit_host=False):
         env = dict(HOME=str(node.root), PATH=os.defpath, RUSTFS_ADDRESS=node.address,
                    RUSTFS_ACCESS_KEY=os.environ["AWS_ACCESS_KEY_ID"], RUSTFS_SECRET_KEY=os.environ["AWS_SECRET_ACCESS_KEY"],
                    RUSTFS_CONSOLE_ENABLE="false", RUSTFS_TABLE_CATALOG_BACKING="object",
@@ -64,10 +64,15 @@ class Cluster:
                    RUSTFS_RUNTIME_WORKER_THREADS="2", RUSTFS_S3VECTORS_ENABLE="true",
                    RUSTFS_S3VECTORS_MAINTENANCE_ENABLE="on" if maintenance else "off",
                    RUSTFS_OBS_LOGGER_LEVEL="warn,rustfs_table_catalog::maintenance=debug")
+        if explicit_host:
+            env.update(RUSTFS_LOCAL_ENDPOINT_HOST=node.address.split(":")[0],
+                       RUSTFS_STARTUP_TOPOLOGY_WAIT_MODE="orchestrated")
         if hasattr(self, "log_level"):
             env.update(RUSTFS_OBS_LOGGER_LEVEL=self.log_level, RUST_LOG=self.log_level)
-        node.process = subprocess.Popen([self.binary, "server", *self.volumes], cwd=node.root, env=env,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        node.launched_ns = time.time_ns()
+        with (node.root / "rustfs.stderr").open("wb") as stderr:
+            node.process = subprocess.Popen([self.binary, "server", *self.volumes], cwd=node.root, env=env,
+                                            stdout=subprocess.DEVNULL, stderr=stderr)
 
     def start(self, members, *, maintenance=True):
         from fault.local_cluster import wait_ready, erasure_set
@@ -83,24 +88,44 @@ class Cluster:
 
     def stop(self, members, abrupt):
         start_ns = time.time_ns()
+        stopped = []
         for i in members:
             child = self.nodes[i].process
-            require(child.poll() is None, "Private member exited early", member=i)
-            if abrupt:
+            row = dict(member=i, pid=child.pid)
+            stopped.append(row)
+            if child.poll() is not None:
+                row["early_exit"] = True
+            elif abrupt:
                 child.kill()
             else:
                 child.terminate()
-        stopped = [dict(member=i, pid=self.nodes[i].process.pid, returncode=self.nodes[i].process.wait(timeout=30))
-                   for i in members]
-        return dict(start_ns=start_ns, members=stopped, stopped_ns=time.time_ns())
+        deadline = time.monotonic()+30
+        for row in stopped:
+            child = self.nodes[row["member"]].process
+            try:
+                row["returncode"] = child.wait(timeout=max(0, deadline-time.monotonic()))
+            except subprocess.TimeoutExpired:
+                child.kill()
+                row.update(timeout=True, returncode=child.wait(timeout=15))
+        result = dict(start_ns=start_ns, members=stopped, stopped_ns=time.time_ns())
+        for row in stopped:
+            if row.get("early_exit") or (not abrupt and row["returncode"] != 0):
+                node = self.nodes[row["member"]]
+                since = node.launched_ns if row.get("early_exit") else start_ns
+                row["shutdown_errors"] = recovery.shutdown_errors(node, since)
+        return result
 
-    def close(self):
-        for node in self.nodes:
+    def close(self, report):
+        forced = []
+        for member, node in enumerate(self.nodes):
             if node.process is not None and node.process.poll() is None:
+                forced.append(dict(member=member, pid=node.process.pid, signal="SIGKILL", start_ns=time.time_ns()))
                 node.process.kill()
-        for node in self.nodes:
-            if node.process is not None:
-                node.process.wait(timeout=15)
+        if forced:
+            report["emergency_shutdown"] = forced
+        for entry in forced:
+            child = self.nodes[entry["member"]].process
+            entry.update(returncode=child.wait(timeout=15), stopped_ns=time.time_ns())
 
 
 def advance(a, label, record, end):
@@ -131,12 +156,21 @@ def start(a, host, label, members, previous=None, *, maintenance=True):
 def stop(a, host, pids, *, abrupt):
     members = OFFLINE if abrupt else MEMBERS
     label = "lost-quorum" if abrupt else "shutdown"
+    if host and not abrupt:
+        for client in a.nodes.values():
+            client.close()
     record = host.stop(members, abrupt) if host else a.data["checks"][label]["result"]
     if host:
         a.data["checks"][label] = dict(status="failed", result=record)
-    require(record["members"] == [dict(member=i, pid=pids[i], returncode=-signal.SIGKILL if abrupt else 0)
-                                  for i in members], "Unexpected member stop results", members=record["members"])
+    verify([(r["member"], r["pid"]) for r in record["members"]] == [(i, pids[i]) for i in members])
     advance(a, label, record, "stopped_ns")
+    code = -signal.SIGKILL if abrupt else 0
+    failed = [r for r in record["members"] if type(r["returncode"]) is not int or
+              r != dict(member=r["member"], pid=r["pid"], returncode=code)]
+    if failed:
+        a.checks[label]["status"] = "failed"
+        require(not abrupt, "Unexpected quorum loss results", members=failed)
+    return failed
 
 
 def interrupted(a, host, operation, params, anchor, pids):
@@ -315,13 +349,37 @@ def text_recovery(a, host, entry, pids):
     return pids
 
 
+def release_bucket(a, target, owner):
+    """After a 503, diagnose visibility on peers and clean up only the same owned bucket."""
+    for node in MEMBERS:
+        label = f"release-main-{node}"
+        if node:
+            if a.nodes is not None:
+                time.sleep(1)
+            state = a.group(label+"-lookup", (node, "GetVectorBucket", target, (200, 404, 503)))[0]
+            if state["http_status"] == 404:
+                return
+            if state["http_status"] == 503:
+                continue
+            bucket = state["response"]["vectorBucket"]
+            require(bucket["vectorBucketName"] == owner["bucket"] and bucket["vectorBucketArn"] == owner["arn"],
+                    "The cleanup target changed after a service error")
+            check_tags(a, label+"-owner", node, owner)
+            require(a.call(label+"-indexes", node, "ListIndexes", target)["indexes"] == [],
+                    "Indexes remain visible after deletion")
+        reply = a.group(label, (node, "DeleteVectorBucket", target, (200, 503)))[0]
+        if reply["http_status"] == 200:
+            return
+    require(False, "The owned vector bucket could not be removed after the initial 503")
+
+
 def exercise(a, host=None):
     if host:
         setting = os.getenv(EXTENDED, "0")
         require(setting in ("0", "1"), "Expected 0 or 1 for the lease observation")
         a.data["extended_lease"] = setting == "1"
     pids = start(a, host, "startup", MEMBERS)
-    with a.fixture(0) as main:
+    with a.fixture(0, retire=lambda target: release_bucket(a, target, main)) as main:
         parent = dict(vectorBucketName=a.name)
         a.call("set-default", 0, "PutVectorBucketDefaultIndexMode", dict(parent, defaultIndexMode="ENHANCED"))
         anchor, = interruptions.volumes(host.disks[0]) if host else a.data["checks"]["anchor"]["result"]
@@ -342,13 +400,17 @@ def exercise(a, host=None):
             snapshot(a, "final", target, {r["key"]: r for r in BASE if r["key"] in ("stable", "far")}, KEYS)
     for n in MEMBERS:
         require(a.call(f"empty-{n}", n, "ListVectorBuckets", {})["vectorBuckets"] == [], "Leaked public bucket")
-    stop(a, host, pids, abrupt=False)
-    require(a.checks["recovered-active"]["result"], "Recovered text build did not reach ACTIVE within the discovery window")
+    exits = stop(a, host, pids, abrupt=False)
+    first = a.checks["release-main-0"]["result"][0]
+    active = a.checks["recovered-active"]["result"]
+    require(first["http_status"] == 200 and active and not exits,
+            "Text recovery, initial DeleteVectorBucket or shutdown failed",
+            http_status=first["http_status"], request_id=first["request_id"], recovered_active=active, members=exits)
 
 
 def complete(data, case=CASE, prefix=PREFIX, scenario=exercise):
     try:
-        verify(data["private_disks_removed"] is True and re.fullmatch("[a-f0-9]{64}", data["binary_sha256"])
+        verify(data["private_disks_removed"] is True and "emergency_shutdown" not in data and re.fullmatch("[a-f0-9]{64}", data["binary_sha256"])
                and all(re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", url) for url in data["endpoints"]))
     except (ValueError, TypeError, KeyError):
         return False
@@ -377,7 +439,7 @@ def main(case=CASE, prefix=PREFIX, description=__doc__, scenario=exercise, inspe
             os.environ.pop(variable, None)
         directory = stack.enter_context(TemporaryDirectory(prefix=prefix))
         host = Cluster(binary, Path(directory))
-        stack.callback(host.close)
+        stack.callback(host.close, report)
         args.endpoint, args.region = [n.endpoint for n in host.nodes], recovery.REGION
 
         def private(a):

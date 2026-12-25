@@ -15,21 +15,36 @@ from uuid import uuid4
 import boto3
 
 from . import activity, compaction
+from .test_activity import SessionsCatalog
 from .test_cluster import ClusterCatalog
 from .test_storage import OLD, DATASET
 
 
 class RewriteCatalog(ClusterCatalog):
     marker = "merged.lance"
+    issue = SessionsCatalog.issue
+    client = SessionsCatalog.client
 
     def __init__(self, data, endpoint, directory):
         super().__init__(data, endpoint, directory)
+        self.claims = {}
         self.disks = [directory / f"member-{i}" for i in range(4)]
         self.nodes = [SimpleNamespace(process=SimpleNamespace(pid=pid+1)) for pid in self.pids]
         self.commit = str(uuid4())
         for i in range(compaction.FRAGMENTS):
             self.write(f"data/file-{i}.lance", b"seed")
         self.versions(1, compaction.FRAGMENTS+1)
+
+    def execute(self, op, body, url):
+        reply = super().execute(op, body, url)
+        if op == "QueryVectors" and "nextToken" in reply:
+            if body["topK"] <= 100:
+                del reply["nextToken"]
+            else:
+                token = reply["nextToken"]
+                generation, tail = self.queries[token]
+                self.queries[token] = generation, tail[:body["topK"]-100]
+        return reply
 
     def write(self, key, content):
         for disk in self.disks:
@@ -70,12 +85,30 @@ def archive(backend_type=RewriteCatalog, case=compaction.CASE):
 
         with patch.object(compaction.os, "waitpid", return_value=(42, signal.SIGSTOP << 8 | 127)), patch(
                 "fault.local_cluster.wait_ready"), patch("fault.local_cluster.erasure_set", return_value=backend.identity):
-            activity.run(nodes, data, compaction.PREFIX, exercise, compaction.complete, observe_unavailable=True)
+            with patch.object(boto3, "client", backend.client):
+                activity.run(nodes, data, compaction.PREFIX, exercise, compaction.complete, observe_unavailable=True)
     return json.loads(json.dumps(data))
 
 
 class CompactionTests(unittest.TestCase):
-    @patch.object(compaction, "BATCH", 5)
+    @patch.object(compaction, "BATCH", 18)
+    def test_listing_error_preserves_ranked_continuation_and_current_reads(self):
+        call = activity.Activity.call
+
+        def fail_listing(a, label, *args, **kwargs):
+            if label == "last":
+                raise ValueError("list cursor failed")
+            return call(a, label, *args, **kwargs)
+
+        with patch.object(activity.Activity, "call", fail_listing):
+            report = archive()
+        self.assertEqual(report["status"], "failed")
+        self.assertFalse(compaction.complete(report))
+        self.assertEqual(report["failure"]["error"], "ValueError")
+        for label in ("ranked-last", "ranked-current", "all-2", "nearest-3"):
+            self.assertIn(label, report["checks"])
+
+    @patch.object(compaction, "BATCH", 18)
     def test_merged_file_and_recovered_rows(self):
         report = archive()
         self.assertEqual(report["status"], "passed", (report.get("failure"), list(report["checks"])[-5:]))
@@ -84,10 +117,21 @@ class CompactionTests(unittest.TestCase):
             changed = deepcopy(report)
             changed["checks"]["rewrite"]["result"][field] = None
             self.assertFalse(compaction.complete(changed))
-        for label in ("last", "all-2", "point-1-0", "nearest-3"):
+        tail = report["checks"]["ranked-last"]["result"][0]["response"]["vectors"]
+        self.assertTrue(set(compaction.REMOVED+["row-0000"]) <= {r["key"] for r in tail})
+        for label in ("last", "all-2", "point-1-0", "nearest-3", "ranked-first", "ranked-last", "ranked-current",
+                      "source-0", "source-100"):
             changed = deepcopy(report)
             changed["checks"][label]["result"][0]["response"]["vectors"].pop()
             self.assertFalse(compaction.complete(changed))
+        changed = deepcopy(report)
+        rid = changed["checks"]["ranked-last"]["result"][0]["request_id"]
+        request = next(r for r in changed["requests"] if r["request_id"] == rid)
+        request["session_id"] = "0"*64
+        self.assertFalse(compaction.complete(changed))
+        changed = deepcopy(report)
+        changed["checks"]["ranked-first"]["result"][0]["next_request_sha256"] = "a"*64
+        self.assertFalse(compaction.complete(changed))
         changed = deepcopy(report)
         changed["checks"]["resumed"]["result"] = report["checks"]["rewrite"]["result"]["paused_ns"]
         self.assertFalse(compaction.complete(changed))
@@ -98,7 +142,42 @@ class CompactionTests(unittest.TestCase):
         changed["checks"]["rewrite"]["result"]["pending"][1]["versions"].pop()
         self.assertFalse(compaction.complete(changed))
 
-    @patch.object(compaction, "BATCH", 5)
+    @patch.object(compaction, "BATCH", 18)
+    def test_replacement_after_a_conflict_needs_a_new_file_and_two_new_versions(self):
+        class Conflict(RewriteCatalog):
+            def control(self, action):
+                if action == signal.SIGCONT:
+                    self.write("data/update.lance", b"write")
+                    self.marker = "update.lance"
+                    self.versions(compaction.FRAGMENTS+2, compaction.FRAGMENTS+3)
+
+        inventory = compaction.inventory
+
+        def observe(host):
+            items = inventory(host)
+            if host.marker == "update.lance":
+                host.marker = "retry.lance"
+                host.write("data/retry.lance", b"second rewrite")
+                host.versions(compaction.FRAGMENTS+4, compaction.FRAGMENTS+5)
+            return items
+
+        with patch.object(compaction, "inventory", observe):
+            report = archive(Conflict)
+        self.assertTrue(compaction.complete(report), report.get("failure"))
+        result = report["checks"]["committed"]["result"]
+        self.assertEqual({ref["marker"] for ref in result["references"]}, {"retry.lance"})
+        for name in ("update.lance", "missing.lance"):
+            changed = deepcopy(report)
+            changed["checks"]["committed"]["result"]["references"][0]["marker"] = name
+            self.assertFalse(compaction.complete(changed))
+        changed = deepcopy(report)
+        changed["checks"]["committed"]["result"]["settled"] = result["files"]
+        self.assertFalse(compaction.complete(changed))
+        changed = deepcopy(report)
+        changed["checks"]["committed"]["result"]["observed_ns"] = result["finished_ns"]
+        self.assertFalse(compaction.complete(changed))
+
+    @patch.object(compaction, "BATCH", 18)
     def test_control_omits_mutations_and_requires_a_clean_stop(self):
         report = archive(case=compaction.CONTROL)
         self.assertTrue(compaction.complete(report), report.get("failure"))
@@ -108,6 +187,9 @@ class CompactionTests(unittest.TestCase):
         self.assertFalse(compaction.complete(changed))
         changed = deepcopy(report)
         changed["control"] = False
+        self.assertFalse(compaction.complete(changed))
+        changed = deepcopy(report)
+        changed["checks"]["shutdown"]["result"]["members"][3]["shutdown_errors"] = ["Conflict"]
         self.assertFalse(compaction.complete(changed))
         changed = deepcopy(report)
         changed["checks"]["shutdown"]["result"]["members"][3]["returncode"] = 1

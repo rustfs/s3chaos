@@ -48,7 +48,7 @@ def check_receipts(data, row, calls):
         if row['versions'] != versions or any(d['cleanup'] != 'passed' for d in row['targets']):
             return False
     elif selector == 'archive-restart':
-        if row['version'] != restart(flow) or row['control'] != ['stop', 'start']:
+        if row['version'] != restart(flow) or row['control'] != ['stop', 'start'] * 2:
             return False
     elif selector == 'archive-history':
         if row['versions'] != historical(flow):
@@ -697,6 +697,21 @@ CHECKS = {'replication-retention': 'locked', 'replication-cycle': 'rules', 'repl
           'archive-location': 'backend', 'archive-cycle': 'restore', 'archive-history': 'version', 'archive-restart': 'interrupted'}
 
 
+def resume_restore(flow, head):
+    # A HEAD can keep advertising the interrupted generation. A new RestoreObject
+    # probes the distributed worker lock before replacing an orphan.
+    state = head()
+    if 'ongoing-request="true"' in state:
+        reply = flow.call(0, 'restore_object', expected=202, allow=(409,),
+                          Key=ARCHIVE_KEY, RestoreRequest={'Days': 1})
+        if reply['http'] == 409:
+            require(reply['code'] == 'RestoreAlreadyInProgress', 'unexpected restore conflict')
+            state = poll(flow, head, lambda x: 'ongoing-request="true"' not in x, 'active restore')
+    if not state:
+        flow.call(0, 'restore_object', expected=202, Key=ARCHIVE_KEY, RestoreRequest={'Days': 1})
+    poll(flow, head, lambda x: 'ongoing-request="false"' in x and 'expiry-date=' in x, 'restore after restart')
+
+
 def restart(flow):
     original = transition(flow)
 
@@ -721,11 +736,10 @@ def restart(flow):
         ids = flow.row['incarnations']
         require(len(ids) == len(set(ids)) == 2 and all(re.fullmatch('[A-Za-z0-9+/]{43}=', v) for v in ids),
                 'restart unverified')
-    state = poll(flow, head, lambda x: 'ongoing-request="true"' not in x, 'interrupted restore')
-    if not state:
-        flow.call(0, 'restore_object', expected=202, Key=ARCHIVE_KEY, RestoreRequest={'Days': 1})
-    poll(flow, head, lambda x: 'ongoing-request="false"' in x and 'expiry-date=' in x, 'restore after restart')
-    for i in flow.indices:
-        flow.read(i, ARCHIVE_KEY, ARCHIVE, tag=original['ETag'])
+    resume_restore(flow, head)
+    with unavailable(flow):
+        for i in flow.indices:
+            reply = flow.read(i, ARCHIVE_KEY, ARCHIVE, tag=original['ETag'])
+            require(reply['Metadata'] == {'origin': 'archive'}, 'restore changed object metadata')
     flow.call(0, 'delete_bucket_lifecycle', expected=204)
     return original.get('VersionId') or 'null'

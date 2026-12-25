@@ -12,6 +12,8 @@ outputs. All examples below run from the repository root.
 python -m unittest protocol.tables.test_buckets protocol.tables.test_smoke \
   protocol.tables.test_duckdb_readback protocol.tables.test_qualification \
   protocol.tables.test_operators protocol.tables.test_heartbeat \
+  protocol.tables.test_worker_lifecycle protocol.tables.test_catalog_cases \
+  protocol.tables.test_engine_mutations \
   protocol.tables.test_discovery protocol.tables.test_workflows protocol.tables.test_restart
 python -m protocol.tables.qualification catalog > catalog.json
 python -m protocol.tables.qualification maintenance > maintenance.json
@@ -437,7 +439,8 @@ The runner removes its temporary data when each case exits.
 
 ```sh
 export RUSTFS_BINARY=/path/to/rustfs
-for case_name in expiry disaster-recovery records quarantine worker-recovery \
+for case_name in auto-quarantine backup-files catalog-retirement index-recovery \
+                 write-interruption expiry disaster-recovery records quarantine worker-recovery \
                  publication catalog-restart unpublished expired-heartbeat \
                  bucket-races bucket-access permissions parallel-queues \
                  imports missing-files file-cleanup staged-cleanup
@@ -463,8 +466,9 @@ done
 * `imports` tests occupied names, unavailable files and foreign warehouses.
   It restarts a server during an import, retries and verifies the complete
   history. A corrupted Parquet file must fail import or fail an actual scan.
-* `missing-files` temporarily moves a staged manifest list and a referenced
-  Parquet object while the server is stopped. Both publications must fail
+* `missing-files` temporarily moves a staged manifest list, a new Parquet file
+  and a previously published Parquet file while the server is stopped.
+  Each publication referencing a missing file must fail
   without advancing the pointer. The worker restores each file and checks
   the retry against the original request body and the new process lifetime.
 * `file-cleanup` and `staged-cleanup` wait for the server's actual safety
@@ -485,15 +489,6 @@ done
   to expire and checks that the unrelated control key still exists.
   Both table snapshots remain readable with the same Parquet versions,
   file digests and active metadata.
-* `disaster-recovery` exports two namespaces, each with a table, a view,
-  two snapshots, a branch and a tag. It closes a streaming export after
-  64 bytes and checks that a retry returns the complete original. A
-  second server creates an empty bucket with the same name and imports
-  the archive twice. The missing external files must block restore and
-  leave the catalog unpublished. The test prepares all 22 files after
-  verifying their source bytes and digests. It checks every view,
-  reference, snapshot and row before and after an abrupt destination
-  restart and restore replay.
 * `records` captures a keyed commit and a backup. With the child stopped,
   it moves individual generated object directories on all four drives.
   RustFS must repair a missing idempotency index once, request manual
@@ -503,13 +498,6 @@ done
   warehouse index records. Two backfill attempts must reject the
   conflict and preserve the original bytes. After restoration the
   original backup must match and a new commit must advance one generation.
-* `worker-recovery` interrupts a conditional worker after all drives
-  publish its running job. It verifies backpressure until the five-second
-  lease expires, a distinct successor, an expiry audit event, rejection
-  of stale workers and one successful replacement despite replay.
-  `expired-heartbeat` separately requires HTTP 409 for an expired lease
-  before another worker is scheduled. A successful renewal fails this
-  case and records the observed timestamps and scheduler state.
 * `publication` interrupts one append before the table pointer changes,
   a second append after publication, and a rollback before finalization.
   It checks the recovery classification, repeated recovery and replay,
@@ -520,18 +508,12 @@ done
   after startup recovery. Only the destination may expose the original
   UUID, metadata and two snapshots. A new table at the original name
   receives a separate row and is deleted before the last historical scan.
-* `unpublished` interrupts view creation, view replacement and table
-  creation after new metadata files appear on all four drives. Each
-  restart checks the previously published view and two table snapshots.
-  The two unfinished creates must remain invisible. Retrying table
-  creation must create an empty table with its own identity.
 * `quarantine` triggers a failed maintenance DELETE with deletion disabled.
   This job has no quarantined objects and must reject RELEASE, RETRY and
   ABANDON. To exercise these actions on an active quarantine, the test
   creates a separate v2 backup fixture from that job. It sets the count
   to one in the named record and both aliases and updates their audit
   metadata. This tests administrative decisions on an imported fixture.
-  Automatic quarantine after repeated failures needs separate coverage.
   The test checks decision history, competing sessions, conditional worker
   replay and snapshot integrity. The last step queues a real DELETE job,
   stops the server and moves its active metadata off all four drives.
@@ -540,6 +522,106 @@ done
   succeed on attempt two and retain the failure audit. Replaying either
   claim must leave the report unchanged. Only private recovery cases use
   `allow-replace=true` to restore a generated test catalog.
+
+### Catalog recovery and file verification
+
+| Worker | Required environment | Evidence |
+|---|---|---|
+| `tables-catalog-retirement` | Private RustFS binary | Populate a default warehouse with 33 tables. Read all ten snapshots across eight appends and an overwrite. Require nonempty-bucket conflicts. Replace the table, wait out the server's retention period and run a real DELETE worker. Check the ten retired metadata files, compare every unregistered data and manifest object with its original SHA-256, then remove only those files. Retire the empty catalog, delete and recreate the bucket, reject the old job ID and read the original control table in a separate bucket. |
+| `tables-unpublished` | Private RustFS binary | Interrupt view creation, view replacement and table creation after metadata is written. Confirm no partial publication. Create the candidate, write a row, drop it and recreate it immediately with the same name and location. Reclaim three retired metadata files and three data/manifest files after the safety window. Check all four drives and verify the replacement and control table. |
+| `tables-index-recovery` | Private RustFS binary | With the server stopped, remove a single warehouse index entry on all four drives. Backfill twice and compare the replacement with a fresh backup. Check the same files under S3-only and table-scoped access. Start a directory page, observe the first durable candidate, disable the directory before consuming the older response, then check that the disabled state persists across a restart. |
+| `tables-backup-files` | Private RustFS binary | Compare 12 references by kind, size and SHA-256 against four metadata revisions, two manifest lists, two manifests, one data file, one position delete, one Puffin statistics file and one partition statistics Parquet file. Check rows before and after the delete and repeat the export. |
+| `tables-disaster-recovery` | Separate source and target processes with private drives | Interrupt a real restore after exactly one of two table entries is durable. Require 503 for both table reads and a competing restore ID. Resume the original operation, verify the first entry's four digests are unchanged, then check both tables, views, references and replay. |
+| `tables-write-interruption` | Private RustFS binary | Interrupt an in-flight Parquet PUT, an Avro manifest-list PUT and publication of generated metadata. Verify partial writes are invisible and the prior catalog pointer is unchanged. Retry the exact bytes and submit each commit twice. Require one new snapshot and one commit record per phase. Use alongside `tables-publication` and `tables-records` for catalog and commit-record interruption. |
+| `tables-mixed-commits` | Four direct endpoints and an isolated table bucket | Overlap four independent append, overwrite, delete and schema commits with a fifth HTTP request for a real rewrite. Rebase conflicts, verify snapshot ancestry and file inventories, and scan current and historical rows from every member. An unreadable rewrite or a failed retry fails the case. |
+
+Allow at least 1,200 seconds each for `tables-catalog-retirement` and `tables-unpublished`. Each waits for the safety window reported by the server (900 seconds on 23bb12f). All drive manipulation is restricted to owned temporary processes.
+
+Use a disposable deployment for `tables-fresh-bucket`. It checks 204 and
+404 responses from competing deletes on a separate empty bucket. While a
+custom warehouse still has protected table and view metadata, both deletes
+must return nonempty conflicts. After confirming an empty catalog, the
+worker requests catalog cleanup, re-enables a successfully retired bucket
+and verifies native deletion. A retained warehouse fails the cleanup check.
+
+### Maintenance across dedicated hosts
+
+Run `worker-takeover` on a disposable four-host deployment, with a test-only
+warehouse in `S3CHAOS_TABLE_WAREHOUSE` and no competing scheduler. Use
+four distinct private IP addresses
+in endpoint order. Allow at least 25 minutes for both file eligibility and
+service recovery. This case interrupts the service on the first host.
+
+```sh
+S3CHAOS_TABLE_WORKER_CONTROL=/absolute/path/to/isolated-controller \
+  python -B -m protocol.tables.qualification worker-takeover \
+    --warehouse "$S3CHAOS_TABLE_WAREHOUSE" \
+    --endpoint "$NODE_1" --endpoint "$NODE_2" \
+    --endpoint "$NODE_3" --endpoint "$NODE_4" > worker-takeover.json
+```
+
+Supply an executable controller restricted to the first host's dedicated
+RustFS test service. The controller must verify service ownership and the
+current PID before interruption. Each command writes one JSON object.
+The controller has 15 seconds for status or interruption and 90 seconds
+for recovery. Configure the service to restart automatically if the
+controller becomes unavailable.
+
+| Command | Required response |
+| --- | --- |
+| `status` | `endpoint` matching the first origin and the running service's integer `pid` |
+| `interrupt <pid>` | `stopped_pid` confirming the assigned process exited abruptly |
+| `recover <old_pid>` | The same `endpoint` and a new `pid` after readiness, including after an automatic restart |
+
+The case creates 96 detached Parquet copies and waits for the safety window
+reported by RustFS. Host 2 compares all 96 files with the original.
+Host 1 claims a DELETE. The controller interrupts the outstanding request
+after 3.5 seconds and restores host 1. The test requires a lost response,
+a persisted `RUNNING` job and an independent check of all 96 files from
+host 2. Some files must return `NoSuchKey` and the others must still contain
+the original bytes. If the worker finishes before interruption or every
+file has the same result, the case fails. After lease expiry, host 2 explicitly
+queues and claims only the surviving candidates.
+Host 1 must reject stale work and a stale heartbeat with HTTP 409. Replaying
+the replacement must preserve its single success and exact deletion list.
+Host 4 verifies all detached objects are gone and the retained file's digest
+is unchanged. All four hosts read the original snapshots and rows.
+
+### Private maintenance cases
+
+* `worker-recovery` interrupts a private conditional worker once all four
+  drives publish its running job. The original worker and lease renew with
+  HTTP 200 and a `WORKER_HEARTBEAT` event. Between the original deadline
+  and the extended deadline, another scheduler must report `BACKPRESSURED`
+  and a conditional claim for the observed attempt must return HTTP 409.
+  Named and current reports must remain unchanged. After the extended
+  deadline a distinct job must complete once despite replay.
+* `expired-heartbeat` requires HTTP 409 after the scheduler reports
+  `READY` and before takeover. If renewal succeeds, it records both
+  timestamps and scheduler state, waits for the new deadline and checks
+  stale requests after replacement. The post-expiry renewal still fails
+  the case.
+* `quarantine` tests operator decisions on an isolated imported failure
+  with one quarantined object. Two generated IAM users receive
+  `admin:RunTableMaintenance` on that table. Their signed RELEASE and
+  ABANDON requests must overlap, with one HTTP 200, one HTTP 409 and one
+  matching operator audit event. The report keeps signer hashes, policy
+  hashes and cleanup receipts. A separate real storage failure exercises a
+  successful retry of the same job after repairing its metadata.
+* `auto-quarantine` uses a private RustFS binary and the actual file safety
+  window. Allow at least 25 minutes. It ages one detached Parquet file,
+  queues a DELETE and temporarily moves the table's current metadata off
+  the four stopped private drives. Two conditional attempts must fail on
+  the same job. The case queries running and failed states, checks retry
+  backoff and inspects the scheduler's quarantine count. After restoring
+  the metadata it checks the candidate bytes, pre-decision rejection and
+  the operator's RETRY. Success requires automatic quarantine, audit
+  continuity, a successful retry on that job and exactly one deletion.
+  RustFS `23bb12f` supports [operator actions on an existing quarantine](https://github.com/rustfs/rustfs/blob/23bb12f5ab4af57800b001cf167566be94ef99a9/docs/architecture/s3-tables-support-matrix.md#L157-L159).
+  [Exhausting a retry budget](https://github.com/rustfs/rustfs/blob/23bb12f5ab4af57800b001cf167566be94ef99a9/crates/table-catalog/src/maintenance/worker.rs#L207-L225)
+  clears the next retry time and leaves the quarantine count at zero.
+  This case tests a requested capability beyond that support and fails
+  when the job does not enter quarantine.
 
 ## Concurrent and interrupted commits
 
@@ -604,6 +686,7 @@ before mutating tables. The supplied warehouse is preserved.
 ```sh
 python -m protocol.tables.qualification engines --engines duckdb > duckdb.json
 python -m protocol.tables.qualification engines --engines duckdb spark trino > engines.json
+python -m protocol.tables.qualification engine-mutations > engine-mutations.json
 ```
 
 The following packages match the RustFS engine compatibility profiles.
@@ -649,6 +732,19 @@ timestamps, nulls, Unicode and nested fields after rename and partition
 changes. PyIceberg checks the first snapshot again after each append.
 Missing clients, extensions or results fail the selected run. Record the
 exact selected engines when reporting a subset.
+
+Use `tables-engine-mutations` for row changes and import. All four clients
+must access the same generated namespace. PyIceberg creates the table and
+writes two rows. Trino appends a third row, Spark updates the second and
+Trino deletes the third. Each change must advance the snapshot, preserve its
+parent and return the expected ordered rows in all four clients.
+
+The case exports the owned table, drops its registration, verifies absence
+and imports the original metadata location. PyIceberg compares the UUID,
+schema, metadata and the rows of every snapshot. Spark and Trino read each
+snapshot by ID. DuckDB, Spark and Trino repeat the current read after import.
+The request log records the instrumented REST calls. The SQL results are
+checked separately in `engines`.
 
 The [AWS S3 Tables API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_s3Buckets_CreateTableBucket.html)
 and the [Iceberg REST specification](https://iceberg.apache.org/rest-catalog-spec/)
