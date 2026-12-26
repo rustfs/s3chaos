@@ -61,6 +61,18 @@ pub fn suite_path(resources: &Path, kind: &str, selection: &str) -> Result<PathB
         .join(kind)
         .join("examples")
         .join(format!("{selection}.yaml"));
+    if path.is_file() {
+        return Ok(path);
+    }
+    if kind == "fault" {
+        let express_path = resources
+            .join("suites")
+            .join("express")
+            .join(format!("{selection}.yaml"));
+        if express_path.is_file() {
+            return Ok(express_path);
+        }
+    }
     ensure!(
         path.is_file(),
         "unknown {kind} suite {selection:?}; provide an existing suite YAML path or run s3chaos list suites"

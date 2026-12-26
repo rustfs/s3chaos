@@ -1,0 +1,41 @@
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: FaultSuite
+metadata:
+  name: rustfs-express-mpu-pressure
+budgets:
+  maxDuration: 60m
+  stopOnFirstFailure: true
+  continueOnSeverities: []
+  maxClientDisruptions: 512
+  recoveryStableWindowSeconds: 60
+observability:
+  chaosDashboard: disabled
+artifacts:
+  required: strict
+workloadProfiles:
+  express-mpu:
+    objects: 96
+    concurrency: 8
+    payloadDistribution:
+      - sizeBytes: 0
+        weight: 10
+      - sizeBytes: 4096
+        weight: 30
+      - sizeBytes: 8388608
+        weight: 60
+scenarios:
+  - name: express-mpu-pressure
+    repetitions: 1
+    faultDuration: 60s
+    workloadProfile: express-mpu
+    params:
+      kind: express
+      backend: ssh_spot
+      zoneId: use1-az4
+      region: us-east-1
+      domain: rustfs.local
+      encryptionVariants:
+        - sse-s3
+        - sse-kms
+      mpuConcurrency: 8
+      spotLeaseSeconds: 300

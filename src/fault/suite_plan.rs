@@ -461,6 +461,23 @@ impl FaultSuitePlan {
                         "fault suite plan has an invalid credential-rotation execution"
                     );
                 }
+                Some(FaultRunExecutionSpec::Express {
+                    case_id,
+                    params,
+                    operation_timeout_seconds,
+                    ..
+                }) => {
+                    ensure!(
+                        attempt.faults.is_empty()
+                            && case_id.scenario() == attempt.scenario
+                            && *operation_timeout_seconds > 0
+                            && !attempt.workload.versioning,
+                        "fault suite plan attempt {} ({}) has an invalid express execution",
+                        attempt.index,
+                        attempt.scenario
+                    );
+                    params.validate_for_scenario(&attempt.scenario)?;
+                }
             }
             let run_id = attempt.run_id.as_deref().with_context(|| {
                 format!(
@@ -633,6 +650,12 @@ impl FaultSuitePlanAttempt {
                 }
                 ExecutionPlan::StorageRecovery(plan) => FaultRunExecutionSpec::StorageRecovery {
                     case: plan.case,
+                    operation_timeout_seconds: plan.operation_timeout.as_secs(),
+                },
+                ExecutionPlan::Express(plan) => FaultRunExecutionSpec::Express {
+                    case_id: plan.case_id,
+                    backend: plan.backend,
+                    params: plan.params.clone(),
                     operation_timeout_seconds: plan.operation_timeout.as_secs(),
                 },
             }),
@@ -956,6 +979,7 @@ fn workload_mode_name(mode: FaultWorkloadMode) -> &'static str {
         FaultWorkloadMode::S3MixedWithWarp => "s3-mixed-with-warp",
         FaultWorkloadMode::AckTriggeredQuietMutation => "ack-triggered-quiet-mutation",
         FaultWorkloadMode::CredentialRotation => "credential-rotation",
+        FaultWorkloadMode::S3ExpressUnversioned => "s3-express-unversioned",
     }
 }
 

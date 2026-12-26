@@ -1,0 +1,40 @@
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: FaultSuite
+metadata:
+  name: rustfs-express-rename-kill
+budgets:
+  maxDuration: 45m
+  stopOnFirstFailure: true
+  continueOnSeverities: []
+  maxClientDisruptions: 256
+  recoveryStableWindowSeconds: 60
+observability:
+  chaosDashboard: disabled
+artifacts:
+  required: strict
+workloadProfiles:
+  express-standard:
+    objects: 96
+    concurrency: 8
+    payloadDistribution:
+      - sizeBytes: 0
+        weight: 15
+      - sizeBytes: 4096
+        weight: 45
+      - sizeBytes: 8388608
+        weight: 40
+scenarios:
+  - name: express-rename-kill
+    repetitions: 1
+    faultDuration: 60s
+    workloadProfile: express-standard
+    params:
+      kind: express
+      backend: ssh_spot
+      zoneId: use1-az4
+      region: us-east-1
+      domain: rustfs.local
+      encryptionVariants:
+        - sse-s3
+        - sse-kms
+      spotLeaseSeconds: 300

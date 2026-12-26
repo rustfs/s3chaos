@@ -438,6 +438,17 @@ impl FaultSuite {
                     .all(|scenario| scenario.storage_recovery_case.is_none()),
             "storage-recovery suites require budgets.maxDuration"
         );
+        if scenarios.iter().any(|scenario| {
+            scenario.name == crate::fault::scenarios::EXPRESS_UNVERSIONED_BITROT_SCENARIO
+        }) {
+            let max_seconds = budget_duration.context(
+                "express-unversioned-bitrot suite requires budgets.maxDuration (<= 90m)",
+            )?;
+            ensure!(
+                max_seconds <= crate::fault::express_scenarios::MAX_EXPRESS_STORAGE_BUDGET_SECONDS,
+                "express-unversioned-bitrot budgets.maxDuration ({max_seconds}s) exceeds 90m limit (5400s)"
+            );
+        }
 
         Ok(ResolvedFaultSuite {
             api_version: self.api_version.clone(),
@@ -584,6 +595,9 @@ impl ResolvedFaultSuiteScenario {
         );
         if let Some(params) = &scenario.params {
             params.validate_explicit_for_schema(spec.param_schema)?;
+            if let FaultInjectionParameters::Express(express) = params {
+                express.validate_for_scenario(&scenario.name)?;
+            }
         }
         let fault_duration_seconds = scenario
             .fault_duration
@@ -626,6 +640,8 @@ impl ResolvedFaultSuiteScenario {
                 "admin"
             } else if scenario.storage_recovery_case.is_some() {
                 "storage-recovery"
+            } else if crate::fault::express_scenarios::is_express_scenario(&scenario.name) {
+                "express"
             } else {
                 "injection"
             }

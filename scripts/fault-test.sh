@@ -263,15 +263,38 @@ require_cli_runtime() {
   fi
 }
 
+is_ssh_spot_suite_yaml() {
+  local suite="$1"
+  [[ -f "$suite" ]] \
+    && grep -Eq '^[[:space:]]*backend:[[:space:]]*ssh_spot([[:space:]]|$)' "$suite" \
+    && ! grep -Eq '^[[:space:]]*backend:[[:space:]]*kubernetes([[:space:]]|$)' "$suite"
+}
+
+is_ssh_spot_suite_plan() {
+  local plan_path="$1"
+  jq -e '
+    (.attempts | length > 0)
+    and all(.attempts[];
+      .execution.type == "express"
+      and (.execution.backend == "ssh_spot" or .expectedBackend == "ssh_spot"))
+  ' "$plan_path" >/dev/null
+}
+
 validate_startup_inputs() {
-  local name tool
+  local mode="${1:-k8s}" name tool
   local -a missing=()
-  for name in RUSTFS_FAULT_TEST_SERVER_IMAGE RUSTFS_FAULT_TEST_STORAGE_CLASS; do
-    [[ -n "${!name:-}" ]] || missing+=("$name is required")
-  done
-  for tool in jq kubectl nice ps awk setsid timeout; do
-    command -v "$tool" >/dev/null 2>&1 || missing+=("required command not found: $tool")
-  done
+  if [[ "$mode" != "ssh_spot" ]]; then
+    for name in RUSTFS_FAULT_TEST_SERVER_IMAGE RUSTFS_FAULT_TEST_STORAGE_CLASS; do
+      [[ -n "${!name:-}" ]] || missing+=("$name is required")
+    done
+    for tool in jq kubectl nice ps awk setsid timeout; do
+      command -v "$tool" >/dev/null 2>&1 || missing+=("required command not found: $tool")
+    done
+  else
+    for tool in jq ssh nice ps awk setsid timeout; do
+      command -v "$tool" >/dev/null 2>&1 || missing+=("required command not found: $tool")
+    done
+  fi
   if [[ -z "${S3CHAOS_BINARY:-}" ]]; then
     command -v cargo >/dev/null 2>&1 || missing+=("required command not found: cargo")
   elif [[ ! -x "$S3CHAOS_BINARY" ]]; then
@@ -1847,8 +1870,14 @@ analyze_qualification() {
 
 preflight_suite() {
   local suite="$1" plan_path="$2" mode="${3:-general}" scenario crd tool
-  ensure_inherited_kubeconfig
-  s3chaos_cli fault-suite-plan "$suite" >"$plan_path"
+  if is_ssh_spot_suite_yaml "$suite"; then
+    RUSTFS_FAULT_TEST_SERVER_IMAGE="${RUSTFS_FAULT_TEST_SERVER_IMAGE:-ssh-spot-bypass}" \
+      RUSTFS_FAULT_TEST_STORAGE_CLASS="${RUSTFS_FAULT_TEST_STORAGE_CLASS:-ssh-spot-bypass}" \
+      s3chaos_cli fault-suite-plan "$suite" >"$plan_path"
+  else
+    ensure_inherited_kubeconfig
+    s3chaos_cli fault-suite-plan "$suite" >"$plan_path"
+  fi
   if [[ "$mode" == "chaos" ]]; then
     require_ordinary_chaos_suite_plan "$plan_path"
   elif [[ "$mode" == "ack-calibration" ]]; then
@@ -1858,6 +1887,13 @@ preflight_suite() {
   fi
   scenario="$(jq -r '.attempts[0].scenario // empty' "$plan_path")"
   [[ -n "$scenario" ]] || die "fault suite plan contains no attempts: $suite"
+  if is_ssh_spot_suite_plan "$plan_path"; then
+    while IFS= read -r tool; do
+      [[ -n "$tool" ]] || continue
+      require_command "$tool"
+    done < <(jq -r '.requiredTools[]?' "$plan_path")
+    return 0
+  fi
   if [[ "$scenario" == "fresh-volume-replacement" || "$scenario" == "on-disk-bitrot" || "$scenario" == "network-partition-during-heal" || "$scenario" == "metadata-shard-corruption" ]]; then
     RUSTFS_FAULT_TEST_STORAGE_RECOVERY_CASE="$(jq -er '.attempts[0].execution.case' "$plan_path")" preflight "$scenario"
   else
@@ -1893,7 +1929,10 @@ require_non_static_suite_plan() {
   jq -e '.requiresStaticStorage == false or
     ((.attempts | length) == 1 and
      (.attempts[0].scenario == "fresh-volume-replacement" or .attempts[0].scenario == "on-disk-bitrot" or .attempts[0].scenario == "network-partition-during-heal" or .attempts[0].scenario == "metadata-shard-corruption") and
-     .attempts[0].execution.type == "storage-recovery")' "$plan_path" >/dev/null \
+     .attempts[0].execution.type == "storage-recovery") or
+    ((.attempts | length) == 1 and
+     .attempts[0].scenario == "express-unversioned-bitrot" and
+     .attempts[0].execution.type == "express")' "$plan_path" >/dev/null \
     || die "fault-suite-run does not execute device-mapper suites; run exactly one scenario in the foreground with make fault-dm-run SCENARIO=<name>"
 }
 
@@ -1945,30 +1984,39 @@ suite_requires_chaos() {
 }
 
 run_suite() {
-  local suite="$1" mode="${2:-general}" run_root rc suite_plan suite_name
+  local suite="$1" mode="${2:-general}" run_root rc suite_plan suite_name spot_only=false
   local baseline_ready_nodes baseline_tenants current_time health_checks require_chaos
   local health_status health_safe health_message health_reason
   local consecutive_health_failures will_abort
-  validate_startup_inputs
   [[ -f "$suite" ]] || die "suite yaml file not found: $suite"
+  if is_ssh_spot_suite_yaml "$suite"; then
+    validate_startup_inputs ssh_spot
+  else
+    validate_startup_inputs k8s
+  fi
   run_root="$(new_run_root)"
   mkdir -p "$run_root"
   run_root="$(cd "$run_root" && pwd -P)"
   suite_plan="$run_root/suite-plan-preview.json"
   build_fault_binary "$run_root" "fault-suite-run"
   preflight_suite "$suite" "$suite_plan" "$mode"
+  if is_ssh_spot_suite_plan "$suite_plan"; then
+    spot_only=true
+  fi
   start_workflow_session "$run_root"
   suite_name="$(jq -r '.suite // empty' "$suite_plan")"
   [[ -n "$suite_name" ]] || suite_name="$suite"
-  baseline_ready_nodes="$(kubectl_cluster get nodes -o json | jq -r '[.items[] | select(any(.status.conditions[]; .type == "Ready" and .status == "True"))] | length')"
-  baseline_tenants="$run_root/baseline-non-fault-tenants.tsv"
-  list_non_fault_tenants >"$baseline_tenants"
-  if suite_requires_chaos "$suite_plan"; then
-    require_chaos=true
-  else
-    require_chaos=false
+  if [[ "$spot_only" == "false" ]]; then
+    baseline_ready_nodes="$(kubectl_cluster get nodes -o json | jq -r '[.items[] | select(any(.status.conditions[]; .type == "Ready" and .status == "True"))] | length')"
+    baseline_tenants="$run_root/baseline-non-fault-tenants.tsv"
+    list_non_fault_tenants >"$baseline_tenants"
+    if suite_requires_chaos "$suite_plan"; then
+      require_chaos=true
+    else
+      require_chaos=false
+    fi
+    capture_cluster_snapshot "$run_root" before
   fi
-  capture_cluster_snapshot "$run_root" before
   prepare_host_mutation_state "$run_root"
 
   echo "starting suite=$suite artifacts=$run_root"
@@ -1988,38 +2036,40 @@ run_suite() {
   health_checks=0
   consecutive_health_failures=0
 
-  while kill -0 "$ACTIVE_PID" 2>/dev/null; do
-    current_time="$(date -u +%FT%TZ)"
-    health_checks=$((health_checks + 1))
-    health_status="$(health_status_json "$baseline_ready_nodes" "$baseline_tenants" "$require_chaos")"
-    health_safe="$(jq -r '.safe' <<<"$health_status")"
-    health_message="$(jq -r '.message' <<<"$health_status")"
-    health_reason="$(jq -r '.reason' <<<"$health_status")"
-    if [[ "$health_safe" == "true" ]]; then
-      consecutive_health_failures=0
-      append_health_watch_log "$run_root/health-watch.log" "$current_time" true "$health_checks" "$health_reason" "$health_message" "$consecutive_health_failures" "$HEALTH_GUARD_FAILURE_THRESHOLD" false
-      write_health_watch_event "$run_root/health-watch.jsonl" "$current_time" suite "$suite_name" true "$health_checks" "$health_message" "$health_reason" "$health_status" "$consecutive_health_failures" "$HEALTH_GUARD_FAILURE_THRESHOLD" false \
-        || warn_artifact_write_failed "health-watch.jsonl" "$run_root/health-watch.jsonl"
-      if (( health_checks % 6 == 0 )); then
-        echo "suite=$suite running safe=true time=$current_time"
+  if [[ "$spot_only" == "false" ]]; then
+    while kill -0 "$ACTIVE_PID" 2>/dev/null; do
+      current_time="$(date -u +%FT%TZ)"
+      health_checks=$((health_checks + 1))
+      health_status="$(health_status_json "$baseline_ready_nodes" "$baseline_tenants" "$require_chaos")"
+      health_safe="$(jq -r '.safe' <<<"$health_status")"
+      health_message="$(jq -r '.message' <<<"$health_status")"
+      health_reason="$(jq -r '.reason' <<<"$health_status")"
+      if [[ "$health_safe" == "true" ]]; then
+        consecutive_health_failures=0
+        append_health_watch_log "$run_root/health-watch.log" "$current_time" true "$health_checks" "$health_reason" "$health_message" "$consecutive_health_failures" "$HEALTH_GUARD_FAILURE_THRESHOLD" false
+        write_health_watch_event "$run_root/health-watch.jsonl" "$current_time" suite "$suite_name" true "$health_checks" "$health_message" "$health_reason" "$health_status" "$consecutive_health_failures" "$HEALTH_GUARD_FAILURE_THRESHOLD" false \
+          || warn_artifact_write_failed "health-watch.jsonl" "$run_root/health-watch.jsonl"
+        if (( health_checks % 6 == 0 )); then
+          echo "suite=$suite running safe=true time=$current_time"
+        fi
+      else
+        consecutive_health_failures=$((consecutive_health_failures + 1))
+        will_abort=false
+        if health_failure_is_immediate "$health_reason" || (( consecutive_health_failures >= 10#$HEALTH_GUARD_FAILURE_THRESHOLD )); then
+          will_abort=true
+        fi
+        append_health_watch_log "$run_root/health-watch.log" "$current_time" false "$health_checks" "$health_reason" "$health_message" "$consecutive_health_failures" "$HEALTH_GUARD_FAILURE_THRESHOLD" "$will_abort"
+        write_health_watch_event "$run_root/health-watch.jsonl" "$current_time" suite "$suite_name" false "$health_checks" "$health_message" "$health_reason" "$health_status" "$consecutive_health_failures" "$HEALTH_GUARD_FAILURE_THRESHOLD" "$will_abort" \
+          || warn_artifact_write_failed "health-watch.jsonl" "$run_root/health-watch.jsonl"
+        if [[ "$will_abort" == "true" ]]; then
+          touch "$run_root/health-guard-failed"
+          terminate_process_group "$ACTIVE_PID" "$ACTIVE_PROCESS_GROUP" "$ACTIVE_HOST_MUTATION_STATE_FILE" "$ACTIVE_HOST_MUTATION_STATE_TOKEN" "$run_root"
+          break
+        fi
       fi
-    else
-      consecutive_health_failures=$((consecutive_health_failures + 1))
-      will_abort=false
-      if health_failure_is_immediate "$health_reason" || (( consecutive_health_failures >= 10#$HEALTH_GUARD_FAILURE_THRESHOLD )); then
-        will_abort=true
-      fi
-      append_health_watch_log "$run_root/health-watch.log" "$current_time" false "$health_checks" "$health_reason" "$health_message" "$consecutive_health_failures" "$HEALTH_GUARD_FAILURE_THRESHOLD" "$will_abort"
-      write_health_watch_event "$run_root/health-watch.jsonl" "$current_time" suite "$suite_name" false "$health_checks" "$health_message" "$health_reason" "$health_status" "$consecutive_health_failures" "$HEALTH_GUARD_FAILURE_THRESHOLD" "$will_abort" \
-        || warn_artifact_write_failed "health-watch.jsonl" "$run_root/health-watch.jsonl"
-      if [[ "$will_abort" == "true" ]]; then
-        touch "$run_root/health-guard-failed"
-        terminate_process_group "$ACTIVE_PID" "$ACTIVE_PROCESS_GROUP" "$ACTIVE_HOST_MUTATION_STATE_FILE" "$ACTIVE_HOST_MUTATION_STATE_TOKEN" "$run_root"
-        break
-      fi
-    fi
-    sleep 10
-  done
+      sleep 10
+    done
+  fi
 
   rc=0
   wait "$ACTIVE_PID" 2>/dev/null || rc=$?
@@ -2029,13 +2079,17 @@ run_suite() {
   [[ ! -f "$run_root/health-guard-failed" ]] || rc=90
   echo "$rc" >"$run_root/suite-exit-code"
   if [[ "$rc" -ne 0 ]]; then
-    finalize_failed_run suite "$suite_name" "$run_root" "$rc"
+    if [[ "$spot_only" == "false" ]]; then
+      finalize_failed_run suite "$suite_name" "$run_root" "$rc"
+    fi
     clear_active_run_state
     echo "suite failed: $suite rc=$rc log=$run_root/suite.log" >&2
     return "$rc"
   fi
-  capture_cluster_snapshot "$run_root" after
-  capture_fault_logs "$run_root"
+  if [[ "$spot_only" == "false" ]]; then
+    capture_cluster_snapshot "$run_root" after
+    capture_fault_logs "$run_root"
+  fi
   clear_active_run_state
   echo "suite passed: $suite"
   echo "run artifacts: $run_root"

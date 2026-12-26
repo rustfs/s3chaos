@@ -16,6 +16,7 @@ pub mod chaos_mesh;
 pub mod host;
 mod host_command;
 pub(in crate::fault) mod lifecycle;
+pub mod ssh_spot;
 
 pub(in crate::fault) mod runtime;
 

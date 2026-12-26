@@ -31,6 +31,9 @@ use crate::fault::{
 };
 
 mod read_failure;
+pub use crate::fault::express_scenarios::{
+    ExpressScenarioEvidence, ExpressScenarioVerdict, verify_express_scenario_evidence,
+};
 pub use read_failure::CommittedReadFailure;
 
 const MAX_WARNING_SAMPLES: usize = 50;
@@ -5584,6 +5587,256 @@ fn record_object(record: &OperationRecord) -> Option<(String, ExpectedObject)> {
             size_bytes: record.size_bytes?,
         },
     ))
+}
+
+/// Verifies an S3 Express single-page `ListObjectsV2` snapshot for an atomic
+/// `RenameObject` from `source_key` to `dest_key`.
+///
+/// Per `FAULT_TEST_PLAN.md`, double-key visibility may ONLY be asserted on a
+/// single complete LIST page (never stitched across separate requests):
+/// - If `source_recreated == false`, `source_key` and `dest_key` must never
+///   coexist in the same complete LIST page after an atomic rename of a unique
+///   source into an absent target (unless `source_key == dest_key`).
+pub fn verify_express_single_page_rename_view(
+    page_keys: &[String],
+    is_truncated: bool,
+    source_key: &str,
+    dest_key: &str,
+    target_existed_before: bool,
+    source_recreated: bool,
+    rename_committed: bool,
+) -> Result<()> {
+    ensure!(
+        !is_truncated,
+        "express double-key rename assertion requires a single complete (non-truncated) LIST page"
+    );
+    let set = page_keys
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        set.len() == page_keys.len(),
+        "express single LIST page contains duplicate keys"
+    );
+    let has_src = set.contains(source_key);
+    let has_dst = set.contains(dest_key);
+    if source_key == dest_key {
+        ensure!(
+            has_src,
+            "self-rename key {source_key:?} disappeared from complete LIST page"
+        );
+        return Ok(());
+    }
+    if !rename_committed {
+        ensure!(
+            has_src && (has_dst == target_existed_before),
+            "uncommitted atomic rename must preserve source ({source_key:?}) and prior dest state (expected dst={target_existed_before}), saw src={has_src} dst={has_dst}"
+        );
+    } else if !source_recreated {
+        ensure!(
+            !has_src && has_dst,
+            "committed atomic rename without source recreation must expose only dest ({dest_key:?}), saw src={has_src} dst={has_dst}"
+        );
+    } else {
+        ensure!(
+            has_src && has_dst,
+            "committed atomic rename with source recreation must expose both src ({source_key:?}) and dest ({dest_key:?}), saw src={has_src} dst={has_dst}"
+        );
+    }
+    Ok(())
+}
+
+/// Verifies monotonic offset progression and exact-once delta application for
+/// S3 Express `PutObject` with `x-amz-write-offset-bytes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpressAppendStep {
+    pub offset: u64,
+    pub payload: Vec<u8>,
+    pub accepted: bool,
+    pub observed_object_size: Option<u64>,
+    pub error_code: Option<String>,
+}
+
+pub fn verify_express_append_offset_history(
+    steps: &[ExpressAppendStep],
+    final_bytes: &[u8],
+) -> Result<()> {
+    let mut expected = Vec::new();
+    for (idx, step) in steps.iter().enumerate() {
+        let cur_len = expected.len() as u64;
+        if step.accepted {
+            ensure!(
+                step.offset == cur_len,
+                "append step {idx} accepted out-of-order offset {} when current logical length was {cur_len}",
+                step.offset
+            );
+            expected.extend_from_slice(&step.payload);
+            if let Some(size) = step.observed_object_size {
+                ensure!(
+                    size == expected.len() as u64,
+                    "append step {idx} reported x-amz-object-size {size}, expected {}",
+                    expected.len()
+                );
+            }
+        } else if step.offset != cur_len && !step.payload.is_empty() {
+            ensure!(
+                step.error_code.as_deref() == Some("InvalidWriteOffset"),
+                "stale-offset non-empty append step {idx} must return InvalidWriteOffset, got {:?}",
+                step.error_code
+            );
+        }
+    }
+    ensure!(
+        final_bytes == expected.as_slice(),
+        "final appended object bytes ({} bytes) disagree with accepted append history ({} bytes)",
+        final_bytes.len(),
+        expected.len()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod express_checker_tests {
+    use super::*;
+
+    #[test]
+    fn single_page_rename_checker_rejects_truncated_and_double_key_views() {
+        assert!(
+            verify_express_single_page_rename_view(
+                &["dst".to_string()],
+                false,
+                "src",
+                "dst",
+                false,
+                false,
+                true,
+            )
+            .is_ok()
+        );
+        // Uncommitted rename into absent target must keep only src.
+        assert!(
+            verify_express_single_page_rename_view(
+                &["src".to_string()],
+                false,
+                "src",
+                "dst",
+                false,
+                false,
+                false,
+            )
+            .is_ok()
+        );
+        // Negative: uncommitted rename exposing both src and dst (illegal copy+delete visibility)
+        assert!(
+            verify_express_single_page_rename_view(
+                &["src".to_string(), "dst".to_string()],
+                false,
+                "src",
+                "dst",
+                false,
+                false,
+                false,
+            )
+            .is_err()
+        );
+        // Negative: uncommitted rename losing source data
+        assert!(
+            verify_express_single_page_rename_view(&[], false, "src", "dst", false, false, false,)
+                .is_err()
+        );
+        // Committed + recreated source must expose BOTH src and dst.
+        assert!(
+            verify_express_single_page_rename_view(
+                &["src".to_string(), "dst".to_string()],
+                false,
+                "src",
+                "dst",
+                false,
+                true,
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_express_single_page_rename_view(
+                &["src".to_string()],
+                false,
+                "src",
+                "dst",
+                false,
+                true,
+                true,
+            )
+            .is_err()
+        );
+        // Negative: truncated page cannot assert atomic double-key view
+        assert!(
+            verify_express_single_page_rename_view(
+                &["dst".to_string()],
+                true,
+                "src",
+                "dst",
+                false,
+                false,
+                true,
+            )
+            .is_err()
+        );
+        // Negative: both src and dst visible without source recreation (copy+delete window!)
+        assert!(
+            verify_express_single_page_rename_view(
+                &["src".to_string(), "dst".to_string()],
+                false,
+                "src",
+                "dst",
+                false,
+                false,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn append_offset_checker_rejects_duplicate_delta_and_stale_offset_accept() {
+        let valid = vec![
+            ExpressAppendStep {
+                offset: 0,
+                payload: b"aaa".to_vec(),
+                accepted: true,
+                observed_object_size: Some(3),
+                error_code: None,
+            },
+            ExpressAppendStep {
+                offset: 3,
+                payload: b"bbb".to_vec(),
+                accepted: true,
+                observed_object_size: Some(6),
+                error_code: None,
+            },
+            ExpressAppendStep {
+                offset: 3,
+                payload: b"bbb".to_vec(),
+                accepted: false,
+                observed_object_size: None,
+                error_code: Some("InvalidWriteOffset".to_string()),
+            },
+        ];
+        assert!(verify_express_append_offset_history(&valid, b"aaabbb").is_ok());
+
+        // Negative: missing error code (e.g. transport timeout/500) must NOT pass as InvalidWriteOffset
+        let mut missing_code = valid.clone();
+        missing_code[2].error_code = None;
+        assert!(verify_express_append_offset_history(&missing_code, b"aaabbb").is_err());
+
+        // Negative: duplicate delta materialized in final bytes
+        assert!(verify_express_append_offset_history(&valid, b"aaabbbbbb").is_err());
+
+        // Negative: stale-offset non-empty retry erroneously accepted
+        let mut stale_ok = valid;
+        stale_ok[2].accepted = true;
+        assert!(verify_express_append_offset_history(&stale_ok, b"aaabbbbbb").is_err());
+    }
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@ test:
 
 fault-check: check
 	bash -n $(FAULT_SCRIPT)
-	+@for suite in $(CURDIR)/fault/examples/*.yaml; do bash $(FAULT_SCRIPT) suite-validate "$$suite"; done
+	+@for suite in $(CURDIR)/fault/examples/*.yaml $(CURDIR)/suites/express/*.yaml; do bash $(FAULT_SCRIPT) suite-validate "$$suite"; done
 
 fault-list:
 	+@bash $(FAULT_SCRIPT) list

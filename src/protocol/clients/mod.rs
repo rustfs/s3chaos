@@ -16,5 +16,6 @@ pub mod admin;
 pub(crate) mod console_login;
 pub mod keycloak;
 pub mod s3;
+pub mod s3_express;
 pub mod sts;
 pub mod web_identity;
