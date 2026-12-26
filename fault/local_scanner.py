@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import http.client
 import json
+import math
 import os
 import signal
 import socket
@@ -25,6 +26,9 @@ CONTROL = b"cold"
 SETTINGS = {"RUSTFS_SCANNER_ENABLED": "true", "RUSTFS_SCANNER_START_DELAY_SECS": "2",
             "RUSTFS_SCANNER_CYCLE": "1", "RUSTFS_SCANNER_SPEED": "fastest",
             "RUSTFS_SCANNER_DISK_IO_BUDGET_IOPS": "400", "RUSTFS_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC": "off"}
+# Bound the interval from starting the final progress read to SIGKILL to half
+# of one 1s scanner cycle so the sampled partial traversal stays credible.
+MAX_PROGRESS_TO_KILL_SECONDS = 0.5
 
 
 def key(index):
@@ -78,23 +82,43 @@ def usage(address):
     return view, data.get("initial_scan_progress", {}).get(HOT, {})
 
 
-def sample(address, written):
+def sample(address, written, on_progress=None):
     # Bracket AccountInfo with two reads of the publication. Progress may
     # advance independently. Never compare across a sidecar or epoch change.
     before, progress = usage(address)
     rows = admin(address, "accountinfo")["buckets"]
+    progress_read_at = time.monotonic()
     after, progress_after = usage(address)
     if before != after:
         return None
     require(sorted(row["name"] for row in rows) == [COLD, HOT], "missing or duplicate account bucket")
     fields = ("objects", "size", "usage_updated_at", "usage_value_state", "observed_usage", "initial_scan", "scan_progress")
     account = {row["name"]: {k: row[k] for k in fields if k in row} for row in rows}
+    if on_progress is not None:
+        on_progress(progress_read_at)
     return dict(written=written, before=before, account=account, after=after,
                 progress=progress, progress_after=progress_after)
 
 
 def natural(value):
     return type(value) is int and value >= 0
+
+
+def monotonic_value(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def check_kill_delay(record):
+    started = record.get("progress_read_monotonic")
+    killed = record.get("kill_monotonic")
+    delay = record.get("progress_to_kill_seconds")
+    require(monotonic_value(started) and monotonic_value(killed) and monotonic_value(delay),
+            "missing or invalid SIGKILL timing evidence")
+    elapsed = killed - started
+    require(elapsed >= 0 and math.isclose(elapsed, delay, rel_tol=0.0, abs_tol=1e-6),
+            "inconsistent SIGKILL timing interval")
+    require(delay <= MAX_PROGRESS_TO_KILL_SECONDS and elapsed <= MAX_PROGRESS_TO_KILL_SECONDS,
+            f"SIGKILL delayed {delay:.3f}s after final progress read")
 
 
 def millis(clock):
@@ -187,6 +211,7 @@ def verify(record):
     require(positive_int(record["pid"]) and positive_int(record["restarted_pid"])
             and record["pid"] != record["restarted_pid"] and record["returncode"] == -signal.SIGKILL,
             "no confirmed SIGKILL and process replacement")
+    check_kill_delay(record)
     before, after = record["pre_crash"], record["restarted"]
     require(len(before) >= 2 and len(after) >= 2 and reset(before[-1])
             and full(before[0]["before"]) and full(before[-1]["before"]) and full(after[-1]["before"]),
@@ -234,7 +259,8 @@ def churn(s3, address, frames, checkpoint, prior=None):
     while True:
         put(s3, written)
         written += 1
-        frame = sample(address, written)
+        progress_at = []
+        frame = sample(address, written, progress_at.append)
         if frame:
             view = frame["before"]
             require(HOT not in view["measured"], "fixture already certified under writes")
@@ -242,12 +268,16 @@ def churn(s3, address, frames, checkpoint, prior=None):
             if prior or frames or (observed and full(view) and HOT in view["pending"]):
                 if not frames or any(frame[k] != frames[-1][k] for k in ("before", "account", "progress", "progress_after")):
                     frames.append(frame)
-                    checkpoint()
+                    # Defer checkpoint I/O on the reset frame until after SIGKILL.
+                    if not (not prior and len(frames) >= 2 and full(view) and reset(frame)):
+                        checkpoint()
                 if len(frames) >= 2 and full(view):
                     if not prior and reset(frame):
-                        return
+                        require(len(progress_at) == 1 and monotonic_value(progress_at[0]),
+                                "missing final progress read timestamp")
+                        return progress_at[0]
                     if prior and observed and observed["objects"] > prior["written"]:
-                        return
+                        return None
         time.sleep(0.4)
 
 
@@ -271,11 +301,15 @@ def trial(binary, root, record, checkpoint):
     with server(binary, root, address, [disk], SETTINGS) as proc, closing(client("s3", endpoint)) as s3:
         record.update(phase="hot-writes", pid=proc.pid)
         checkpoint()
-        churn(s3, address, record["pre_crash"], checkpoint)
+        progress_at = churn(s3, address, record["pre_crash"], checkpoint)
         proc.kill()
-        record.update(phase="restart", returncode=proc.wait(timeout=15))
+        killed_at = time.monotonic()
+        record.update(phase="restart", progress_read_monotonic=progress_at, kill_monotonic=killed_at,
+                      progress_to_kill_seconds=killed_at - progress_at)
+        record["returncode"] = proc.wait(timeout=15)
         checkpoint()
         require(record["returncode"] == -signal.SIGKILL, "RustFS did not terminate on SIGKILL")
+        check_kill_delay(record)
 
     with server(binary, root, address, [disk], SETTINGS) as recovered, closing(client("s3", endpoint)) as s3:
         record.update(phase="resumed-writes", restarted_pid=recovered.pid)

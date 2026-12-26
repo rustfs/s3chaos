@@ -41,8 +41,20 @@ def scenario():
              frame(SEED + 5, 2, 1, SEED + 3, 110)]
     quiet = frame(SEED + 5, 2, 2, SEED + 5, 120, quiet=True)
     return dict(pid=10, restarted_pid=11, returncode=-signal.SIGKILL, pre_crash=pre, restarted=after, quiet=quiet,
+                progress_read_monotonic=100.0, kill_monotonic=100.05, progress_to_kill_seconds=0.05,
                 phase="complete", status="passed", duration_seconds=90,
                 listed={HOT: dict(objects=SEED + 5, size=(SEED + 5) * 1024), COLD: dict(objects=1, size=4)})
+
+
+def sample_sequence(frames, stamp=100.0):
+    items = iter(frames)
+
+    def fake(_address, _written, on_progress=None):
+        if on_progress is not None:
+            on_progress(stamp)
+        return next(items)
+
+    return fake
 
 
 def change(frame, **fields):
@@ -78,6 +90,17 @@ class ScannerRestartTests(unittest.TestCase):
             mutants = {
                 "same process": lambda t: t.update(restarted_pid=t["pid"]),
                 "clean exit": lambda t: t.update(returncode=0),
+                "missing progress timestamp": lambda t: t.pop("progress_read_monotonic"),
+                "missing kill timestamp": lambda t: t.pop("kill_monotonic"),
+                "missing kill delay": lambda t: t.pop("progress_to_kill_seconds"),
+                "boolean kill delay": lambda t: t.update(progress_to_kill_seconds=True),
+                "nan kill delay": lambda t: t.update(progress_to_kill_seconds=float("nan")),
+                "inf kill delay": lambda t: t.update(progress_to_kill_seconds=float("inf")),
+                "negative kill delay": lambda t: t.update(kill_monotonic=99.9, progress_to_kill_seconds=-0.1),
+                "inconsistent kill delay": lambda t: t.update(progress_to_kill_seconds=0.01),
+                "delayed kill": lambda t: t.update(
+                    kill_monotonic=100.0 + scanner.MAX_PROGRESS_TO_KILL_SECONDS + 0.01,
+                    progress_to_kill_seconds=scanner.MAX_PROGRESS_TO_KILL_SECONDS + 0.01),
                 "first progress only": lambda t: t["pre_crash"][-1].pop("progress_after"),
                 "missing progress reset": lambda t: t["pre_crash"][-1].update(progress_after={}),
                 "sweep ended before kill": lambda t: t["pre_crash"][-1]["progress_after"].update(stage="completed"),
@@ -112,6 +135,14 @@ class ScannerRestartTests(unittest.TestCase):
                     trial = scenario()
                     mutate(trial)
                     self.assertEqual(inspect(trial), "incomplete")
+
+    def test_kill_delay_accepts_tight_bound_and_rejects_over_bound(self):
+        trial = scenario()
+        bound = scanner.MAX_PROGRESS_TO_KILL_SECONDS
+        trial.update(progress_read_monotonic=100.0, kill_monotonic=100.0 + bound, progress_to_kill_seconds=bound)
+        self.assertTrue(scanner.complete(trial))
+        trial.update(kill_monotonic=100.0 + bound + 0.001, progress_to_kill_seconds=bound + 0.001)
+        self.assertFalse(scanner.complete(trial))
 
     def test_epoch_change_requires_the_original_timestamp_even_within_one_millisecond(self):
         trial = scenario()
@@ -169,9 +200,72 @@ class ScannerRestartTests(unittest.TestCase):
         history = []
         next_sweep = dict(advanced, written=SEED + 3, progress_after=dict(reset["progress_after"], updated_at=103000))
         with (patch.object(scanner.time, "sleep"),
-              patch.object(scanner, "sample", side_effect=[first, advanced, next_sweep])):
+              patch.object(scanner, "sample", side_effect=sample_sequence([first, advanced, next_sweep]))):
             scanner.churn(Mock(), "localhost", history, Mock())
         self.assertEqual([f["written"] for f in history], [SEED + 1, SEED + 2, SEED + 3])
+
+    def test_churn_defers_reset_checkpoint_and_trial_rejects_delayed_sigkill(self):
+        trial_data = scenario()
+        events = []
+        checkpoint = Mock(side_effect=lambda: events.append("checkpoint"))
+        history = []
+        with (patch.object(scanner.time, "sleep"),
+              patch.object(scanner, "sample", side_effect=sample_sequence(trial_data["pre_crash"], 42.5))):
+            progress_at = scanner.churn(Mock(), "localhost", history, checkpoint)
+        self.assertEqual(progress_at, 42.5)
+        self.assertEqual(history, trial_data["pre_crash"])
+        self.assertEqual(checkpoint.call_count, 1)
+
+        events.clear()
+        proc = Mock(pid=10)
+        proc.kill.side_effect = lambda: events.append("kill")
+        proc.wait.return_value = -signal.SIGKILL
+        seed_server = Mock()
+        seed_server.__enter__ = Mock(return_value=Mock())
+        seed_server.__exit__ = Mock(return_value=False)
+        hot_server = Mock()
+        hot_server.__enter__ = Mock(return_value=proc)
+        hot_server.__exit__ = Mock(return_value=False)
+        s3_ctx = Mock()
+        s3_ctx.close = Mock()
+        record = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            with (patch.object(scanner, "server", side_effect=[seed_server, hot_server]),
+                  patch.object(scanner, "client", return_value=s3_ctx),
+                  patch.object(scanner, "put"),
+                  patch.object(scanner, "churn", return_value=100.0),
+                  patch.object(scanner.time, "monotonic",
+                               return_value=100.0 + scanner.MAX_PROGRESS_TO_KILL_SECONDS + 0.01)):
+                with self.assertRaisesRegex(RecoveryFailure, "delayed"):
+                    scanner.trial("rustfs", Path(tmp), record, checkpoint)
+        self.assertEqual(events[-2:], ["kill", "checkpoint"])
+        self.assertGreater(record["progress_to_kill_seconds"], scanner.MAX_PROGRESS_TO_KILL_SECONDS)
+
+    def test_sample_reports_monotonic_time_before_final_progress_read(self):
+        expected = scenario()["pre_crash"][-1]
+        view = expected["before"]
+        usage = dict(snapshot_view=True, scanner_epoch=1, scanner_cycle=0, buckets_usage=view["measured"],
+                     usage_snapshot_complete=True, usage_snapshot_partial=False, usage_snapshot_converged=False,
+                     usage_snapshot_pending_buckets=[HOT], unmeasured_buckets=[HOT],
+                     objects_total_count=1, objects_total_size=4, observed_buckets={HOT: view["observed"]},
+                     initial_scan_progress={HOT: expected["progress"]})
+        account = dict(buckets=[dict(row, name=name) for name, row in expected["account"].items()])
+        events = []
+
+        def fake_admin(_address, route):
+            events.append(route)
+            return usage if route == "datausageinfo" else account
+
+        def fake_monotonic():
+            events.append("monotonic")
+            return 55.25
+
+        stamps = []
+        with (patch.object(scanner, "admin", side_effect=fake_admin),
+              patch.object(scanner.time, "monotonic", side_effect=fake_monotonic)):
+            scanner.sample("localhost", expected["written"], stamps.append)
+        self.assertEqual(events, ["datausageinfo", "accountinfo", "monotonic", "datausageinfo"])
+        self.assertEqual(stamps, [55.25])
 
     def test_sidecar_race_is_not_an_account_regression(self):
         sample = scenario()["pre_crash"][0]
@@ -185,7 +279,8 @@ class ScannerRestartTests(unittest.TestCase):
         s3 = Mock()
         before, after = [], []
         with (patch.object(scanner.time, "sleep"),
-              patch.object(scanner, "sample", side_effect=trial["pre_crash"] + trial["restarted"])):
+              patch.object(scanner, "sample",
+                           side_effect=sample_sequence(trial["pre_crash"] + trial["restarted"]))):
             scanner.churn(s3, "localhost", before, Mock())
             scanner.churn(s3, "localhost", after, Mock(), before[-1])
         self.assertEqual([call.kwargs["Key"] for call in s3.put_object.call_args_list],
