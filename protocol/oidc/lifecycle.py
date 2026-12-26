@@ -112,7 +112,7 @@ def providers(args, report):
         expected.add(args.secondary_provider)
     with browser_session() as http:
         inventory = []
-        for node in args.endpoint:
+        for node in args.admin_endpoint:
             ids = provider_inventory(http, node, report)
             require(expected <= set(ids), 'provider missing on ' + node)
             inventory.append(ids)
@@ -121,7 +121,7 @@ def providers(args, report):
 
 def authorize_probe(http, args, service, report, phase):
     """Check the restarted process directly. The provider list describes UI configuration only."""
-    node = args.endpoint[3]
+    node = args.admin_endpoint[3]
     path = ROOT + 'authorize/default'
     entry = {'operation': 'discovery_authorize', 'operation_id': uuid4().hex, 'node': node, 'method': 'GET',
              'path': path, 'provider': 'default', 'phase': phase, 'started': now()}
@@ -179,8 +179,8 @@ class Lifecycle:
         self.stack = stack
         self.provider = Keycloak()
         stack.callback(self.provider.http.close)
-        self.provider.discovery()
         providers(args, report)
+        self.provider.discovery()
         self.resources = []
         self.subjects = []
         self.policies = []
@@ -189,6 +189,7 @@ class Lifecycle:
             stack.callback(cleanup_fixture, path)
             fixture.run('prepare', path, args.endpoint)
             state = json.loads(path.read_text())
+            state['admin_endpoint'] = args.admin_endpoint[0]
             self.resources.append(state)
             policy = self.add_policy(stack, state, 'oidc-', name == 'writer')
             self.policies.append(policy)
@@ -334,7 +335,7 @@ class Lifecycle:
     def recovery(self, stack):
         existing = self.token_session(self.provider.grant(self.subjects[0]))
         self.verify(existing, 'before-keycloak-outage')
-        stats = self.report['startup_discovery'] = {'node': self.args.endpoint[3], 'recovery_attempts': 0,
+        stats = self.report['startup_discovery'] = {'node': self.args.admin_endpoint[3], 'recovery_attempts': 0,
                                                    'status': 'checking'}
         with browser_session() as probe:
             authorize_probe(probe, self.args, self.provider, self.report, 'baseline')
@@ -348,7 +349,7 @@ class Lifecycle:
             control(self.args, self.report, 'restart-node-4')
             unavailable(self.provider.http, self.provider.discovery_url)
             with browser_session() as probe:
-                visible = provider_inventory(probe, self.args.endpoint[3], self.report)
+                visible = provider_inventory(probe, self.args.admin_endpoint[3], self.report)
                 require(visible == self.report['requests'][3]['provider_ids'], 'node four provider configuration changed')
                 authorize_probe(probe, self.args, self.provider, self.report, 'restarted')
                 stats['status'] = 'provider_not_discovered'
@@ -384,6 +385,10 @@ def cleanup_fixture(path):
 
 def configure(args):
     args.endpoint = fixture.origins(args.endpoint)
+    admin = args.admin_endpoint
+    if not admin and os.getenv('S3CHAOS_ADMIN_NODES'):
+        admin = os.environ['S3CHAOS_ADMIN_NODES'].split(',')
+    args.admin_endpoint = fixture.origins(admin) if admin else args.endpoint
     args.public_url = base(args.public_url)
     require(not urlsplit(args.public_url).path and re.fullmatch(r'(/[a-zA-Z0-9_-]+)*', args.console_prefix),
             'invalid public origin or Console prefix')
@@ -402,6 +407,8 @@ def configure(args):
 
 def run(args, report):
     configure(args)
+    report['data_endpoints'] = args.endpoint
+    report['admin_endpoints'] = args.admin_endpoint
     selected = args.case or CASES
     required = {'switch': args.switch_nodes, 'rotation': args.rotate_keys, 'recovery': args.control,
                 'providers': args.secondary_provider}
@@ -444,7 +451,8 @@ def run(args, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--endpoint', action='append', required=True, help='four direct nodes in order')
-    parser.add_argument('--public-url', required=True)
+    parser.add_argument('--admin-endpoint', action='append', help='four trusted management origins in data node order')
+    parser.add_argument('--public-url', required=True, help='public RustFS Console and OIDC origin')
     parser.add_argument('--console-prefix', default='/rustfs/console')
     parser.add_argument('--work-dir', type=Path, required=True, help='new private fixture and output directory')
     parser.add_argument('--case', action='append', choices=CASES)

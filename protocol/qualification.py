@@ -97,7 +97,7 @@ def selected(cases, domain=None, profile=None, case=None, *, listing=False):
 
 def prerequisites(case):
     """Check local prerequisites only. The workers verify actual service capabilities."""
-    override = S3_ORIGINS.get(case["id"])
+    override = "S3CHAOS_ADMIN_ENDPOINT" if case["runner"] == "oidc" else S3_ORIGINS.get(case["id"])
     required = [override if key == "S3CHAOS_ENDPOINT" and override and os.getenv(override) else key
                 for key in case["env"]]
     missing = [key for key in required if not os.getenv(key)]
@@ -596,6 +596,8 @@ def inspect(path, cases, expected=None, *, require_oidc=False):
 
 def command(case, directory):
     variables = {key: os.environ[key] for key in case["env"] if key in os.environ}
+    if case["runner"] == "oidc" and os.getenv("S3CHAOS_ADMIN_ENDPOINT"):
+        variables["S3CHAOS_ENDPOINT"] = os.environ["S3CHAOS_ADMIN_ENDPOINT"]
     variables["WORK_DIR"] = str(directory / "fixtures")
     args = [variables[token[1:]] if token.startswith("$") else token for token in shlex.split(case["command"])]
     override = S3_ORIGINS.get(case["id"])

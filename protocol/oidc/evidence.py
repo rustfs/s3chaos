@@ -212,7 +212,7 @@ def oidc_recovery(data, rows, by_op, nodes):
     return True
 
 
-def oidc_identity(name, data, rows, nodes):
+def oidc_identity(name, data, rows, nodes, admin_nodes):
     # Keycloak form submissions identify the provider. Console requests carry proxy backend labels.
     by_op = {}
     for row in rows:
@@ -220,7 +220,7 @@ def oidc_identity(name, data, rows, nodes):
         by_op.setdefault(op, []).append(row)
         if op in ("providers", "AssumeRoleWithWebIdentity"):
             method, status = ("GET" if op == "providers" else "POST"), 200
-            if row["node"] not in nodes:
+            if row["node"] not in (admin_nodes if op == "providers" else nodes):
                 return False
         elif op == "discovery_authorize" and name == "recovery":
             method, status = "GET", row["status"]  # Phase-specific status is checked by oidc_recovery.
@@ -257,7 +257,7 @@ def oidc_identity(name, data, rows, nodes):
     if name == "rotation":
         return data["key_provider"]["cleanup"] == "passed"
     if name == "recovery":
-        return oidc_recovery(data, rows, by_op, nodes)
+        return oidc_recovery(data, rows, by_op, admin_nodes)
     return True
 
 
@@ -267,10 +267,16 @@ def oidc_complete(name, data, history):
             or not oidc_ranges(data["cases"], history)):
         return False
     discovery = history[:4]
-    nodes = [r["node"] for r in discovery]
+    # Older reports recorded a single origin per node in the provider inventory.
+    observed = [r["node"] for r in discovery]
+    admin_nodes = data.get("admin_endpoints", observed)
+    nodes = data.get("data_endpoints", observed)
+    if admin_nodes != observed or ("admin_endpoints" in data) != ("data_endpoints" in data):
+        return False
     try:
+        origins(admin_nodes)
         origins(nodes)
-    except SmokeFailure:
+    except (SmokeFailure, ValueError, TypeError):
         return False
     start = check["first_request"]
     rows = history[start:start + check["requests"]]
@@ -291,4 +297,4 @@ def oidc_complete(name, data, history):
     return (all(r["operation"] == "providers" and r["method"] == "GET" and r["status"] == 200
                 and r["default_visible"] is True for r in discovery)
             and oidc_access(name, [r for r in rows if "actor" in r], nodes)
-            and oidc_identity(name, data, [r for r in rows if "actor" not in r], nodes))
+            and oidc_identity(name, data, [r for r in rows if "actor" not in r], nodes, admin_nodes))

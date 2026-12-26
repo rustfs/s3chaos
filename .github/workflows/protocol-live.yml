@@ -510,6 +510,8 @@ jobs:
       - name: Check session and policy lifecycle
         if: ${{ !cancelled() }}
         env:
+          S3CHAOS_ADMIN_ENDPOINT: ${{ secrets.S3CHAOS_ADMIN_ENDPOINT }}
+          S3CHAOS_ADMIN_NODES: ${{ secrets.S3CHAOS_ADMIN_NODES }}
           RUSTFS_PROTOCOL_OIDC_ISSUER: ${{ secrets.RUSTFS_PROTOCOL_OIDC_ISSUER }}
           RUSTFS_PROTOCOL_OIDC_ADMIN_URL: ${{ secrets.RUSTFS_PROTOCOL_OIDC_ADMIN_URL }}
           RUSTFS_PROTOCOL_OIDC_REALM: ${{ secrets.RUSTFS_PROTOCOL_OIDC_REALM }}
@@ -523,7 +525,7 @@ jobs:
           RUSTFS_PROTOCOL_OIDC_SECONDARY_CLIENT_SECRET: ${{ secrets.RUSTFS_PROTOCOL_OIDC_SECONDARY_CLIENT_SECRET }}
         run: |
           rc=0
-          python3 -m protocol.oidc.lifecycle --work-dir target/distributed/identity --public-url "$S3CHAOS_ENDPOINT" \
+          python3 -m protocol.oidc.lifecycle --work-dir target/distributed/identity --public-url "${S3CHAOS_ADMIN_ENDPOINT:-$S3CHAOS_ENDPOINT}" \
             --endpoint "$NODE_1" --endpoint "$NODE_2" --endpoint "$NODE_3" --endpoint "$NODE_4" \
             --control "$S3CHAOS_FAULT_CONTROL" --rotate-keys --secondary-provider secondary --switch-nodes n1 n2 || rc=$?
           python3 -m protocol.qualification inspect --require-oidc target/distributed/identity/report.json

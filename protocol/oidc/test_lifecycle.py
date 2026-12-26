@@ -25,6 +25,7 @@ class LifecycleTests(unittest.TestCase):
         self.report = {'requests': []}
         self.args = SimpleNamespace(public_url='https://app.test', console_prefix='/rustfs/console',
                                     backends=['n1', 'n2', 'n3', 'n4'], endpoint=[f'http://n{i}' for i in range(1, 5)])
+        self.args.admin_endpoint = self.args.endpoint
         self.env = {'ISSUER': 'https://id.test/realms/qa', 'REALM': 'qa', 'ADMIN_URL': 'https://id.test',
                     'CLIENT_ID': 'test', 'CLIENT_SECRET': 'client-test-only', 'ADMIN_USERNAME': 'operator',
                     'ADMIN_PASSWORD': 'test-only', 'BACKENDS': 'n1,n2,n3,n4'}
@@ -53,6 +54,72 @@ class LifecycleTests(unittest.TestCase):
             self.response(302, self.callback + '?state=state-test-only&code=code-test-only')]
         return self.response(302, auth)
 
+    def test_explicit_admin_nodes_and_legacy_bootstrap_stop_on_first_error(self):
+        admin = [f'https://admin{i}:9001' for i in range(1, 5)]
+        for mode in ('legacy', 'flags', 'environment'):
+            with self.subTest(mode=mode), TemporaryDirectory() as folder, ExitStack() as mocks:
+                argv = ['lifecycle', '--work-dir', folder + '/run', '--public-url', self.args.public_url]
+                for endpoint in self.args.endpoint:
+                    argv.extend(['--endpoint', endpoint])
+                if mode == 'flags':
+                    for endpoint in admin:
+                        argv.extend(['--admin-endpoint', endpoint])
+                nodes = ','.join(admin) if mode == 'environment' else ''
+                mocks.enter_context(patch.dict(os.environ, S3CHAOS_ADMIN_NODES=nodes))
+                mocks.enter_context(patch.object(lifecycle.sys, 'argv', argv))
+                mocks.enter_context(patch('builtins.print'))
+                request = mocks.enter_context(patch.object(requests.Session, 'request', return_value=self.response(307)))
+                self.assertEqual(lifecycle.main(), 1)
+                first = 'http://n1:80' if mode == 'legacy' else admin[0]
+                request.assert_called_once_with('GET', first + provider.ROOT + 'providers',
+                                                timeout=(5, 20), allow_redirects=False)
+
+    def test_partial_or_unsafe_admin_origins_fail_before_network(self):
+        for value in ('https://node1', 'https://a,https://a,https://b,https://c',
+                      'https://a,https://b,https://c,https://user:password@node4',
+                      'https://a,https://b,https://c,https://node4/path'):
+            with self.subTest(value=value), TemporaryDirectory() as folder, ExitStack() as mocks:
+                argv = ['lifecycle', '--work-dir', folder + '/run', '--public-url', self.args.public_url]
+                for endpoint in self.args.endpoint:
+                    argv.extend(['--endpoint', endpoint])
+                mocks.enter_context(patch.dict(os.environ, S3CHAOS_ADMIN_NODES=value))
+                mocks.enter_context(patch.object(lifecycle.sys, 'argv', argv))
+                output = mocks.enter_context(patch('builtins.print'))
+                request = mocks.enter_context(patch.object(requests.Session, 'request'))
+                self.assertEqual(lifecycle.main(), 1)
+                request.assert_not_called()
+                self.assertNotIn(value, str(output.call_args))
+
+    def test_policy_cleanup_and_revocation_never_follow_redirects_to_data(self):
+        state = {'region': 'us-east-1', 'endpoints': self.args.endpoint, 'admin_endpoint': 'https://admin1:9001'}
+        with patch.dict(os.environ, AWS_ACCESS_KEY_ID='fixture', AWS_SECRET_ACCESS_KEY='test-only'), \
+                patch.object(requests.Session, 'request') as request, patch.object(access, 'policy', return_value={}):
+            request.return_value = self.response(200)
+            with ExitStack() as stack:
+                access.add_policy(stack, state, 'test policy', False)
+                access.revoke(state, self.service.issuer, 'subject')
+            prefix = state['admin_endpoint'] + '/rustfs/admin/v3/'
+            self.assertEqual([(call.args[0], call.args[1].partition('?')[0]) for call in request.call_args_list],
+                             [('PUT', prefix + 'add-canned-policy'), ('POST', prefix + 'revoke-tokens/openid'),
+                              ('DELETE', prefix + 'remove-canned-policy')])
+            for call in request.call_args_list:
+                self.assertIn('Authorization', call.kwargs['headers'])
+                self.assertIs(call.kwargs['allow_redirects'], False)
+            request.reset_mock()
+            request.return_value = self.response(307, self.args.endpoint[0])
+            with self.assertRaises(SmokeFailure):
+                access.revoke(state, self.service.issuer, 'subject')
+            request.assert_called_once()
+
+    def test_sts_uses_the_selected_data_node(self):
+        self.args.admin_endpoint = [f'https://admin{i}:9001' for i in range(1, 5)]
+        with patch.object(requests.Session, 'request', return_value=self.response(503)) as request:
+            with self.assertRaises(SmokeFailure):
+                self.scenario().token_session({'id_token': 'fixture'}, 3)
+            request.assert_called_once()
+            self.assertEqual(request.call_args.args, ('POST', self.args.endpoint[3] + '/'))
+            self.assertIs(request.call_args.kwargs['allow_redirects'], False)
+
     def test_interrupted_setup_registers_policy_and_user_cleanup(self):
         for target in ('policy', 'user'):
             with self.subTest(target=target), TemporaryDirectory() as folder, ExitStack() as mocks:
@@ -60,6 +127,9 @@ class LifecycleTests(unittest.TestCase):
                 args = ['lifecycle', '--case', 'sessions', '--public-url', self.args.public_url, '--work-dir', str(root)]
                 for url in self.args.endpoint:
                     args.extend(['--endpoint', url])
+
+                for n in range(1, 5):
+                    args.extend(['--admin-endpoint', f'https://admin{n}:9001'])
 
                 def fixture(action, path, *_):
                     state = dict(run_id='1' * 32, phase='cleaned' if action == 'cleanup' else 'prepared')
@@ -84,6 +154,7 @@ class LifecycleTests(unittest.TestCase):
                 self.service.discovery = self.service.check_user = Mock()
                 self.assertEqual(lifecycle.main(), 130)
                 self.assertEqual(delete.call_args.args[1:3], ('DELETE', 'remove-canned-policy'))
+                self.assertEqual(delete.call_args.args[0]['admin_endpoint'], 'https://admin1:9001')
                 self.assertEqual(self.service.delete_user.call_count, int(target == 'user'))
                 report = json.loads((root / 'report.json').read_text())
                 self.assertEqual((report['status'], report['fixtures'], report['cleanup']),
@@ -372,11 +443,12 @@ class LifecycleTests(unittest.TestCase):
         return SimpleNamespace(status_code=400, headers={}, cookies={}, content=body)
 
     def test_recovery_observes_authorization_when_configuration_remains_visible(self):
+        self.args.admin_endpoint = [f'https://admin{i}:9001' for i in range(1, 5)]
         self.args.secondary_provider = 'secondary'
         with patch.object(lifecycle, 'provider_inventory') as read:
             read.return_value = ['default', 'secondary']
             lifecycle.providers(self.args, self.report)
-            self.assertEqual([call.args[1] for call in read.call_args_list], self.args.endpoint)
+            self.assertEqual([call.args[1] for call in read.call_args_list], self.args.admin_endpoint)
             read.return_value = ['default']
             with self.assertRaisesRegex(SmokeFailure, 'missing'):
                 lifecycle.providers(self.args, self.report)
@@ -394,7 +466,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.report['startup_discovery']['recovery_attempts'], 2)
         self.assertEqual(self.report['startup_discovery']['status'], 'recovered')
         for call in http.get.call_args_list:
-            self.assertEqual(call.args[0], 'http://n4' + provider.ROOT + 'authorize/default')
+            self.assertEqual(call.args[0], self.args.admin_endpoint[3] + provider.ROOT + 'authorize/default')
             self.assertIs(call.kwargs['allow_redirects'], False)
         for value in ('state-test-only', 'private-nonce', 'private-challenge', self.service.issuer):
             self.assertNotIn(value, json.dumps(self.report))

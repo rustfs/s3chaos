@@ -35,7 +35,7 @@ the standard Keycloak login form, a public subject identifier, RS256 signing
 and an ID-token mapper from the user attribute to the policy claim. The
 realm user profile must allow the administrator to set and read the
 attribute. Register these exact URLs with the test client, replacing
-`$PUBLIC` with the shared RustFS origin.
+`$PUBLIC` with the shared RustFS Console and management origin.
 
 * The callback is `$PUBLIC/rustfs/admin/v3/oidc/callback/default`.
 * The post-logout redirect URI is `$PUBLIC/rustfs/console/auth/login`.
@@ -62,8 +62,13 @@ python -m unittest protocol.oidc.test_lifecycle
 python -m protocol.oidc.lifecycle \
   --public-url "$PUBLIC" --work-dir "$NEW_PRIVATE_DIR" \
   --endpoint "$N1" --endpoint "$N2" --endpoint "$N3" --endpoint "$N4" \
+  --admin-endpoint "$A1" --admin-endpoint "$A2" --admin-endpoint "$A3" --admin-endpoint "$A4" \
   --case sessions --case refresh --case services --case policy --case expiry
 ```
+
+Pass four direct S3 origins in node order for data access and STS. Supply the four corresponding trusted RustFS management origins in the same order for provider inventory, authorization probes, policy changes and revocation. The worker uses the configured public origin for browser login, callback and logout. For older deployments serving both APIs on one origin per node, omit all four `--admin-endpoint` flags and leave `S3CHAOS_ADMIN_NODES` unset. A failed management request never switches to S3.
+
+The qualification catalog and the distributed workflow accept `S3CHAOS_ADMIN_ENDPOINT` for the public Console origin (defaults to `S3CHAOS_ENDPOINT`) and `S3CHAOS_ADMIN_NODES` for the four direct management origins separated by commas. Configure both as environment secrets for the workflow. Explicit `--admin-endpoint` flags take precedence over the list. `RUSTFS_PROTOCOL_OIDC_ADMIN_URL` still identifies Keycloak.
 
 Use a new directory for each invocation. Omit `--case` to run all configured
 cases. An explicitly selected case fails if its required options are missing.

@@ -942,6 +942,36 @@ time.sleep(5)
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     q.inspect(path, self.cases, require_oidc=True)
 
+    def test_oidc_split_report_binds_discovery_and_sts_to_their_own_origins(self):
+        case = self.cases["oidc-recovery"]
+        data = lifecycle_report("recovery")
+        admin = [f"https://admin{i}:9001" for i in range(1, 5)]
+        data.update(admin_endpoints=admin, data_endpoints=NODES)
+        data["startup_discovery"]["node"] = admin[3]
+        for row in data["requests"]:
+            if row["operation"] in ("providers", "discovery_authorize"):
+                row["node"] = admin[NODES.index(row["node"])]
+        self.assertTrue(q.complete(case, data, data["requests"]))
+        for operation, wrong in [("providers", NODES[0]), ("discovery_authorize", NODES[3]),
+                                 ("AssumeRoleWithWebIdentity", admin[0]), ("get_object", admin[0])]:
+            row = next(r for r in data["requests"] if r["operation"] == operation)
+            with self.subTest(operation=operation), patch.dict(row, node=wrong):
+                self.assertFalse(q.complete(case, data, data["requests"]))
+        del data["data_endpoints"]
+        self.assertFalse(q.complete(case, data, data["requests"]))
+
+    def test_oidc_catalog_uses_public_admin_endpoint_without_changing_data_nodes(self):
+        case = self.cases["oidc-sessions"]
+        target = {f"NODE_{i+1}": node for i, node in enumerate(NODES)}
+        for admin in ("", "https://admin.example:9001"):
+            with self.subTest(admin=admin), patch.dict(os.environ, **target, S3CHAOS_ADMIN_ENDPOINT=admin,
+                                                      S3CHAOS_ENDPOINT="https://s3.example"):
+                args = q.command(case, Path("."))
+                self.assertEqual(args[args.index("--public-url")+1], admin or "https://s3.example")
+                self.assertEqual([args[i+1] for i, item in enumerate(args) if item == "--endpoint"], NODES)
+                del os.environ["S3CHAOS_ENDPOINT"]
+                self.assertEqual("S3CHAOS_ENDPOINT" in q.prerequisites(case), not admin)
+
     def test_oidc_recovery_requires_real_node_four_authorization_and_timeline(self):
         case = self.cases["oidc-recovery"]
         data = lifecycle_report("recovery")

@@ -46,7 +46,7 @@ def signed(endpoint, region, method, path, *, payload=None, query=None, actor=No
 
 
 def admin(state, method, action, query, payload=None):
-    reply = signed(state['endpoints'][0], state['region'], method, '/rustfs/admin/v3/' + action,
+    reply = signed(state['admin_endpoint'], state['region'], method, '/rustfs/admin/v3/' + action,
                    query=query, payload=payload)
     require(reply.status_code == 200, f'admin {action}: {http_observation(reply)}')
 
