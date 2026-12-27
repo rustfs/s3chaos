@@ -522,7 +522,7 @@ class EvidenceTests(unittest.TestCase):
                 for method in methods:
                     entry = dict(endpoint=nodes[0], operation='presigned', method=method, started_at=started_at)
                     if name == 'presign/post-aged':
-                        entry.update(aged_meta)
+                        entry.update(aged_meta, http_status=204)
                     history.append(entry)
                 read_call = call(nodes[-1], 'get_object')
                 if name == 'presign/post-aged':
@@ -540,7 +540,8 @@ class EvidenceTests(unittest.TestCase):
                 self.assertFalse(checked(data, history))
 
             # Replay mutation tests: substituting fresh-POST evidence, expired policy,
-            # wrong object key, missing timestamps, or leaked secrets must be rejected.
+            # wrong object key, missing timestamps, leaked secrets, or rejected/non-success
+            # upload/read receipts must all be rejected.
             aged_row, aged_post, aged_read = checks[-1], history[-2], history[-1]
             for label, row_patch, post_patch, read_patch in [
                 ('fresh_0m_substitution', {'signed_at': '2026-12-23T00:15:00Z'}, {'signed_at': '2026-12-23T00:15:00Z'}, {}),
@@ -553,12 +554,24 @@ class EvidenceTests(unittest.TestCase):
                 ('missing_signed_at', {'signed_at': None}, {'signed_at': None}, {}),
                 ('secret_signature_in_journal', {}, {'x-amz-signature': 'deadbeef'}, {}),
                 ('secret_policy_in_evidence', {'policy': 'eyJ='}, {}, {}),
+                ('rejected_post_403_skew', {}, {'http_status': 403, 'outcome': 'rejected', 'code': 'RequestTimeTooSkewed'}, {}),
+                ('wrong_post_status_200', {}, {'http_status': 200}, {}),
+                ('unacknowledged_post', {}, {'outcome': 'unknown'}, {}),
+                ('post_with_error_code', {}, {'code': 'AccessDenied'}, {}),
+                ('rejected_peer_read_404', {}, {}, {'http_status': 404, 'outcome': 'rejected', 'code': 'NoSuchKey'}),
+                ('rejected_peer_read_403', {}, {}, {'http_status': 403, 'outcome': 'rejected', 'code': 'AccessDenied'}),
+                ('wrong_peer_read_status_204', {}, {}, {'http_status': 204}),
             ]:
                 with self.subTest(nodes=len(nodes), mutation=label), \
                         patch.dict(aged_row, row_patch), \
                         patch.dict(aged_post, post_patch), \
                         patch.dict(aged_read, read_patch):
                     self.assertFalse(checked(data, history))
+            # Extra unexpected receipt inside the positive check window must also be rejected.
+            extra_history = history[:-1] + [call(nodes[0], 'head_object', http_status=404, outcome='rejected', code='404')] + history[-1:]
+            extra_checks = deepcopy(checks)
+            extra_checks[-1]['request_end'] = len(extra_history)
+            self.assertFalse(checked(dict(data, checks=extra_checks), extra_history))
 
     def test_conditional_writer_rotation_and_receipts(self):
         for nodes in (NODES[:2], NODES[:3], NODES):

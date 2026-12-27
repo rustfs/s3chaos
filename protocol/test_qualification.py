@@ -555,7 +555,7 @@ time.sleep(5)
             report["checks"][1].update(request_start=3, request_end=5)
             report["checks"][2].update(request_start=5, request_end=7, **aged_meta)
             signed = request() | {"endpoint": NODES[0], "operation": "presigned", "started_at": "2026-12-23T00:15:00+00:00"}
-            aged_signed = signed | {"method": "POST", **aged_meta}
+            aged_signed = signed | {"method": "POST", "http_status": 204, "expected_status": [204], **aged_meta}
             read = request() | {"endpoint": NODES[-1], "method": "GET", "operation": "get_object", "host": "node4:9000"}
             aged_read = read | {"params": {"Key": "form/aged-upload.txt"}}
             calls = [signed, signed | {"method": "GET"}, read, signed | {"method": "POST"}, read, aged_signed, aged_read]

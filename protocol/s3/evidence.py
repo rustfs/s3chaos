@@ -371,6 +371,11 @@ def _parse_utc(value):
 def _aged_post_evidence_valid(row, post, read_call):
     if any(k in _PRESIGN_FORBIDDEN_FIELDS for k in (*row.keys(), *post.keys())):
         return False
+    if (post.get('http_status') != 204 or post.get('outcome') != 'acknowledged'
+            or post.get('code') is not None
+            or read_call.get('http_status') != 200 or read_call.get('outcome') != 'acknowledged'
+            or read_call.get('code') is not None):
+        return False
     if row.get('key') != _PRESIGN_AGED_KEY or post.get('key') != _PRESIGN_AGED_KEY:
         return False
     params = read_call.get('params')
@@ -395,7 +400,7 @@ def _presign_check_valid(name, row, calls, last):
     if [r['method'] for r in presigned] != methods or [r['endpoint'] for r in reads] != [last]:
         return False
     if name == 'presign/post-aged':
-        return _aged_post_evidence_valid(row, presigned[0], reads[0])
+        return len(calls) == 2 and _aged_post_evidence_valid(row, presigned[0], reads[0])
     return True
 
 
