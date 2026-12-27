@@ -68,7 +68,7 @@ def recording(data, calls, entries=None):
             entries = [dict(Key=f'list/{i:04d}') for i in range(size - 1)] + [dict(Key='list/later')]
         else:
             names = {'s3-bucket': ['logging-sentinel'], 's3-bucket-race': ['sentinel'],
-                     's3-presign': ['form/upload.txt', 'signed/空间 +?#%'], 's3-select': ['input.csv'],
+                     's3-presign': ['form/aged-upload.txt', 'form/upload.txt', 'signed/空间 +?#%'], 's3-select': ['input.csv'],
                      's3-virtual': ['style/data'], 's3-sse-c': ['encrypted']}
             entries = [dict(Key=k) for k in names[case]]
     for start in range(0, len(entries), 1000):
@@ -512,19 +512,66 @@ class EvidenceTests(unittest.TestCase):
                 self.assertFalse(checked(data | dict(endpoints=nodes[:1]), history))
 
     def test_presigned_requests_omit_host_but_sdk_reads_use_the_peer(self):
+        aged_meta = dict(key='form/aged-upload.txt', signed_at='2026-12-22T23:45:00Z',
+                         policy_expiration='2026-12-23T01:45:00Z')
+        started_at = '2026-12-23T00:15:00+00:00'
         for nodes in (NODES[:1], NODES[:2], NODES):
             history, checks = [], []
-            for name, methods in [('presign/url', ['PUT', 'GET']), ('presign/post', ['POST'])]:
+            for name, methods in [('presign/url', ['PUT', 'GET']), ('presign/post', ['POST']), ('presign/post-aged', ['POST'])]:
                 start = len(history)
-                history.extend(dict(endpoint=nodes[0], operation='presigned', method=method) for method in methods)
-                history.append(call(nodes[-1], 'get_object'))
-                checks.append(dict(name=name, status='passed', request_start=start, request_end=len(history)))
+                for method in methods:
+                    entry = dict(endpoint=nodes[0], operation='presigned', method=method, started_at=started_at)
+                    if name == 'presign/post-aged':
+                        entry.update(aged_meta, http_status=204)
+                    history.append(entry)
+                read_call = call(nodes[-1], 'get_object')
+                if name == 'presign/post-aged':
+                    read_call['params'] = dict(Key='form/aged-upload.txt')
+                history.append(read_call)
+                row = dict(name=name, status='passed', request_start=start, request_end=len(history))
+                if name == 'presign/post-aged':
+                    row.update(aged_meta)
+                checks.append(row)
             data = dict(case='s3-presign', checks=checks, endpoints=nodes)
             self.assertTrue(checked(data, history))
             with patch.dict(history[0], host='other'):
                 self.assertFalse(checked(data, history))
             with patch.dict(history[-1], host=None):
                 self.assertFalse(checked(data, history))
+
+            # Replay mutation tests: substituting fresh-POST evidence, expired policy,
+            # wrong object key, missing timestamps, leaked secrets, or rejected/non-success
+            # upload/read receipts must all be rejected.
+            aged_row, aged_post, aged_read = checks[-1], history[-2], history[-1]
+            for label, row_patch, post_patch, read_patch in [
+                ('fresh_0m_substitution', {'signed_at': '2026-12-23T00:15:00Z'}, {'signed_at': '2026-12-23T00:15:00Z'}, {}),
+                ('boundary_15m_not_past_skew', {'signed_at': '2026-12-23T00:00:00Z'}, {'signed_at': '2026-12-23T00:00:00Z'}, {}),
+                ('expired_policy', {'policy_expiration': '2026-12-23T00:10:00Z'}, {'policy_expiration': '2026-12-23T00:10:00Z'}, {}),
+                ('fresh_key_substitution', {'key': 'form/upload.txt'}, {'key': 'form/upload.txt'}, {'params': {'Key': 'form/upload.txt'}}),
+                ('mismatched_read_key', {}, {}, {'params': {'Key': 'form/upload.txt'}}),
+                ('mismatched_row_vs_journal_signed_at', {'signed_at': '2026-12-22T23:30:00Z'}, {}, {}),
+                ('missing_started_at', {}, {'started_at': None}, {}),
+                ('missing_signed_at', {'signed_at': None}, {'signed_at': None}, {}),
+                ('secret_signature_in_journal', {}, {'x-amz-signature': 'deadbeef'}, {}),
+                ('secret_policy_in_evidence', {'policy': 'eyJ='}, {}, {}),
+                ('rejected_post_403_skew', {}, {'http_status': 403, 'outcome': 'rejected', 'code': 'RequestTimeTooSkewed'}, {}),
+                ('wrong_post_status_200', {}, {'http_status': 200}, {}),
+                ('unacknowledged_post', {}, {'outcome': 'unknown'}, {}),
+                ('post_with_error_code', {}, {'code': 'AccessDenied'}, {}),
+                ('rejected_peer_read_404', {}, {}, {'http_status': 404, 'outcome': 'rejected', 'code': 'NoSuchKey'}),
+                ('rejected_peer_read_403', {}, {}, {'http_status': 403, 'outcome': 'rejected', 'code': 'AccessDenied'}),
+                ('wrong_peer_read_status_204', {}, {}, {'http_status': 204}),
+            ]:
+                with self.subTest(nodes=len(nodes), mutation=label), \
+                        patch.dict(aged_row, row_patch), \
+                        patch.dict(aged_post, post_patch), \
+                        patch.dict(aged_read, read_patch):
+                    self.assertFalse(checked(data, history))
+            # Extra unexpected receipt inside the positive check window must also be rejected.
+            extra_history = history[:-1] + [call(nodes[0], 'head_object', http_status=404, outcome='rejected', code='404')] + history[-1:]
+            extra_checks = deepcopy(checks)
+            extra_checks[-1]['request_end'] = len(extra_history)
+            self.assertFalse(checked(dict(data, checks=extra_checks), extra_history))
 
     def test_conditional_writer_rotation_and_receipts(self):
         for nodes in (NODES[:2], NODES[:3], NODES):
