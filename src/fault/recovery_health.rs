@@ -355,6 +355,104 @@ pub fn readiness_proxy_path(namespace: &str, pod_name: &str) -> String {
     )
 }
 
+/// Post-fault background subsystem liveness observation captured alongside
+/// `/rustfs/admin/v3/info` and `/health/ready`.
+///
+/// `/health/ready == 200` and online drive counters alone cannot detect silent
+/// post-fault background-subsystem latches (`rustfs/rustfs#10949` and sibling
+/// startup/transition transient-error latches).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SubsystemLivenessObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrf_checkpoint_readable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_recovery_pending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner_recovery_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_journal_invalidated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_startup_resync_pending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_degraded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kms_degraded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutover_write_fence_active: Option<bool>,
+}
+
+impl SubsystemLivenessObservation {
+    /// Parse `rustfs_heal_mrf_checkpoint_readable` from a Prometheus text
+    /// exposition body. Returns `None` when the gauge is absent.
+    pub fn parse_mrf_checkpoint_readable_metric(metrics_text: &str) -> Option<bool> {
+        for raw_line in metrics_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("rustfs_heal_mrf_checkpoint_readable") {
+                let value_token = if let Some(after_labels) = rest.strip_prefix('{') {
+                    after_labels.split_once('}')?.1.split_whitespace().next()?
+                } else if rest.starts_with(char::is_whitespace) {
+                    rest.split_whitespace().next()?
+                } else {
+                    continue;
+                };
+                if let Ok(value) = value_token.parse::<f64>() {
+                    return Some(value >= 1.0);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn violations(&self) -> Vec<String> {
+        let mut violations = Vec::new();
+        if self.mrf_checkpoint_readable == Some(false) {
+            violations.push(
+                "MRF checkpoint remains unreadable (rustfs_heal_mrf_checkpoint_readable=0)"
+                    .to_string(),
+            );
+        }
+        if self.root_recovery_pending == Some(true) {
+            violations.push("durable root heal startup recovery remains deferred".to_string());
+        }
+        if let Some(state) = &self.scanner_recovery_state
+            && matches!(
+                state.as_str(),
+                "cleanup-pending" | "blocked" | "recovery-required"
+            )
+        {
+            violations.push(format!("scanner cycle recovery remains stuck in {state:?}"));
+        }
+        if self.dirty_journal_invalidated == Some(true) {
+            violations.push("scanner durable dirty usage journal remains invalidated".to_string());
+        }
+        if self.replication_startup_resync_pending == Some(true) {
+            violations.push(
+                "replication startup resync or force-delete recovery remains incomplete"
+                    .to_string(),
+            );
+        }
+        if self.audit_degraded == Some(true) {
+            violations
+                .push("audit runtime remains degraded after transient startup fault".to_string());
+        }
+        if self.kms_degraded == Some(true) {
+            violations.push(
+                "persisted KMS runtime remains degraded after transient startup fault".to_string(),
+            );
+        }
+        if self.cutover_write_fence_active == Some(true) {
+            violations.push(
+                "pool cutover write fence remains active outside an in-flight cutover".to_string(),
+            );
+        }
+        violations
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryHealthReport {
@@ -370,6 +468,9 @@ pub struct RecoveryHealthReport {
     /// The last admin observation taken; the healthy one on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<RecoveryHealthObservation>,
+    /// Optional post-fault background subsystem liveness snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsystem_liveness: Option<SubsystemLivenessObservation>,
     /// The last readiness probe round taken; all ready on success.
     #[serde(default)]
     pub readiness: Vec<PodReadinessProbe>,
@@ -413,6 +514,10 @@ impl RecoveryHealthReport {
                 .observation
                 .as_ref()
                 .is_some_and(|observation| observation.violations(&self.baseline).is_empty())
+            && self
+                .subsystem_liveness
+                .as_ref()
+                .is_none_or(|liveness| liveness.violations().is_empty())
             && !self.readiness.is_empty()
             && self.readiness.iter().all(|probe| probe.ready)
     }
@@ -443,7 +548,7 @@ impl RecoveryHealthReport {
 mod tests {
     use super::{
         PodReadinessProbe, RecoveryHealthBaseline, RecoveryHealthObservation, RecoveryHealthReport,
-        readiness_proxy_path,
+        SubsystemLivenessObservation, readiness_proxy_path,
     };
     use crate::rustfs::{RustfsDriveLayout, RustfsErasureLayout, RustfsServerLayout};
 
@@ -488,6 +593,7 @@ mod tests {
             attempts: 1,
             first_healthy_at_ms: passed.then_some(101),
             observation: Some(observation),
+            subsystem_liveness: None,
             readiness: vec![PodReadinessProbe {
                 pod_name: "rustfs-0".to_string(),
                 proxy_path: readiness_proxy_path("ns", "rustfs-0"),
@@ -655,6 +761,111 @@ mod tests {
         assert_eq!(
             readiness_proxy_path("rustfs-fault-test", "rustfs-0"),
             "/api/v1/namespaces/rustfs-fault-test/pods/rustfs-0:9000/proxy/health/ready"
+        );
+    }
+
+    #[test]
+    fn subsystem_liveness_latches_fail_recovery_even_when_drives_and_readiness_are_green() {
+        let baseline = RecoveryHealthBaseline::from_layout(&healthy_layout(), 1).expect("baseline");
+        let healthy_liveness = SubsystemLivenessObservation {
+            mrf_checkpoint_readable: Some(true),
+            root_recovery_pending: Some(false),
+            scanner_recovery_state: Some("healthy".to_string()),
+            dirty_journal_invalidated: Some(false),
+            replication_startup_resync_pending: Some(false),
+            audit_degraded: Some(false),
+            kms_degraded: Some(false),
+            cutover_write_fence_active: Some(false),
+        };
+        let mut ok_report = build_report(baseline.clone(), &healthy_layout());
+        ok_report.subsystem_liveness = Some(healthy_liveness.clone());
+        ok_report
+            .require_success()
+            .expect("fully healthy subsystem liveness passes");
+
+        let cases: Vec<(&str, SubsystemLivenessObservation)> = vec![
+            (
+                "mrf_unreadable",
+                SubsystemLivenessObservation {
+                    mrf_checkpoint_readable: Some(false),
+                    ..healthy_liveness.clone()
+                },
+            ),
+            (
+                "root_recovery_deferred",
+                SubsystemLivenessObservation {
+                    root_recovery_pending: Some(true),
+                    ..healthy_liveness.clone()
+                },
+            ),
+            (
+                "scanner_cleanup_pending",
+                SubsystemLivenessObservation {
+                    scanner_recovery_state: Some("cleanup-pending".to_string()),
+                    ..healthy_liveness.clone()
+                },
+            ),
+            (
+                "dirty_journal_invalidated",
+                SubsystemLivenessObservation {
+                    dirty_journal_invalidated: Some(true),
+                    ..healthy_liveness.clone()
+                },
+            ),
+            (
+                "replication_resync_pending",
+                SubsystemLivenessObservation {
+                    replication_startup_resync_pending: Some(true),
+                    ..healthy_liveness.clone()
+                },
+            ),
+            (
+                "audit_degraded",
+                SubsystemLivenessObservation {
+                    audit_degraded: Some(true),
+                    ..healthy_liveness.clone()
+                },
+            ),
+            (
+                "kms_degraded",
+                SubsystemLivenessObservation {
+                    kms_degraded: Some(true),
+                    ..healthy_liveness.clone()
+                },
+            ),
+            (
+                "cutover_fence_stuck",
+                SubsystemLivenessObservation {
+                    cutover_write_fence_active: Some(true),
+                    ..healthy_liveness
+                },
+            ),
+        ];
+
+        for (label, liveness) in cases {
+            assert!(
+                !liveness.violations().is_empty(),
+                "{label} must emit a subsystem liveness violation"
+            );
+            let mut report = build_report(baseline.clone(), &healthy_layout());
+            report.subsystem_liveness = Some(liveness);
+            assert!(
+                report.require_success().is_err(),
+                "{label} must fail recovery even when /health/ready and all drives are ok"
+            );
+        }
+
+        assert_eq!(
+            SubsystemLivenessObservation::parse_mrf_checkpoint_readable_metric(
+                "# TYPE rustfs_heal_mrf_checkpoint_readable gauge\nrustfs_heal_mrf_checkpoint_readable 0\n"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            SubsystemLivenessObservation::parse_mrf_checkpoint_readable_metric(
+                "rustfs_heal_mrf_checkpoint_readable{node=\"n1\"} 1\n"
+            ),
+            Some(true)
         );
     }
 }

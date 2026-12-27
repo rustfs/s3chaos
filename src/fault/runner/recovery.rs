@@ -544,6 +544,7 @@ pub(crate) async fn observe_recovery_health(
         attempts: 0,
         first_healthy_at_ms: None,
         observation: None,
+        subsystem_liveness: None,
         readiness: Vec::new(),
         violations: Vec::new(),
         passed: false,

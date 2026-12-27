@@ -2686,6 +2686,7 @@ mod tests {
                         })
                         .collect(),
                 }),
+                subsystem_liveness: None,
                 readiness: evidence
                     .pods_before
                     .iter()
