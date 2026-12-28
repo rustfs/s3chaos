@@ -36,7 +36,10 @@ Some commands run after the fault starts. Check availability before a live run.
 Return `bucket`, `key`, `rawEtag` (preserve quotes), `bucketInstanceId`,
 `objectId`, `healOverlay` (boolean), `stagingShardsRemaining` (count) and
 `encryptionAttempts` (array). Report the initial commit, interrupted append,
-retry at the same offset and committed response drop in order. Each entry has
+retry at the same offset and committed response drop in order. If the server
+trace explicitly shows the incomplete body was rejected before encryption,
+set `resetBeforeEncryption` to true and return only the three committed attempts.
+A missing log record alone cannot establish this condition. Each entry has
 `attemptId`, `encryptionVariant` (`sse-s3` or `sse-kms`), `offsetBytes`,
 `committed` (boolean) and a server-derived `nonceOrKeyFingerprint` (64 lowercase
 hex digits). Both runs must show the same bucket instance, heal coverage, no

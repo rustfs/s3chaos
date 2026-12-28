@@ -608,6 +608,8 @@ pub struct AppendResetCaseRun {
     pub cross_segment_range_match: bool,
     pub staging_shards_remaining: usize,
     pub integrity_proof_verified: bool,
+    #[serde(default)]
+    pub reset_before_encryption: bool,
     pub encryption_attempts: Vec<AppendEncryptionAttempt>,
 }
 
@@ -630,6 +632,8 @@ struct AppendObservation {
     object_id: String,
     heal_overlay: bool,
     staging_shards_remaining: usize,
+    #[serde(default)]
+    reset_before_encryption: bool,
     encryption_attempts: Vec<AppendEncryptionAttempt>,
 }
 
@@ -652,31 +656,50 @@ impl AppendObservation {
                 && !self.bucket_instance_id.trim().is_empty(),
             "CHAOS-01 trace is not bound to the committed write"
         );
-        let mut expected = [
-            (0, true),
-            (offset1, false),
-            (offset1, true),
-            (offset2, true),
-        ]
-        .into_iter();
-        for entry in &self.encryption_attempts {
-            ensure!(
-                !entry.attempt_id.trim().is_empty()
-                    && entry.encryption_variant == variant
-                    && expected.next() == Some((entry.offset_bytes, entry.committed)),
-                "CHAOS-01 trace has an unexpected encryption attempt"
-            );
-            validate_sha256_hex(
-                &entry.nonce_or_key_fingerprint,
-                "server encryption fingerprint",
-            )?;
-        }
-        ensure!(
-            expected.next().is_none(),
-            "CHAOS-01 incomplete encryption trace"
-        );
-        Ok(())
+        check_append_attempts(
+            &self.encryption_attempts,
+            self.reset_before_encryption,
+            variant,
+            offset1,
+            offset2,
+        )
     }
+}
+
+// A buffered server can reject an incomplete body before allocating any
+// encryption material. Only an explicit observation can attest that case.
+fn check_append_attempts(
+    attempts: &[AppendEncryptionAttempt],
+    reset_before_encryption: bool,
+    variant: ExpressEncryptionVariant,
+    offset1: u64,
+    offset2: u64,
+) -> Result<()> {
+    let mut expected = [
+        (0, true),
+        (offset1, false),
+        (offset1, true),
+        (offset2, true),
+    ]
+    .into_iter()
+    .filter(|(_, committed)| *committed || !reset_before_encryption);
+    for entry in attempts {
+        ensure!(
+            !entry.attempt_id.trim().is_empty()
+                && entry.encryption_variant == variant
+                && expected.next() == Some((entry.offset_bytes, entry.committed)),
+            "CHAOS-01 trace has an unexpected encryption attempt"
+        );
+        validate_sha256_hex(
+            &entry.nonce_or_key_fingerprint,
+            "server encryption fingerprint",
+        )?;
+    }
+    ensure!(
+        expected.next().is_none(),
+        "CHAOS-01 incomplete encryption trace"
+    );
+    Ok(())
 }
 
 pub fn verify_append_reset(evidence: &AppendResetEvidence) -> Result<ExpressScenarioVerdict> {
@@ -736,10 +759,24 @@ pub fn verify_append_reset(evidence: &AppendResetEvidence) -> Result<ExpressScen
             "CHAOS-01 violated: {} staging shard(s) leaked after recovery",
             run.staging_shards_remaining
         );
+        let drop_offset = run
+            .encryption_attempts
+            .last()
+            .context("CHAOS-01 missing encryption trace")?
+            .offset_bytes;
         ensure!(
-            run.encryption_attempts.len() >= 3,
-            "CHAOS-01 violated: expected encryption attempt evidence across initial, reset/retry, and post-commit attempts"
+            run.initial_length > 0
+                && run.initial_length < drop_offset
+                && drop_offset < run.final_logical_length,
+            "CHAOS-01 invalid append offsets"
         );
+        check_append_attempts(
+            &run.encryption_attempts,
+            run.reset_before_encryption,
+            run.encryption_variant,
+            run.initial_length,
+            drop_offset,
+        )?;
         for attempt in &run.encryption_attempts {
             ensure!(
                 seen_attempt_ids.insert(attempt.attempt_id.as_str()),
@@ -2464,6 +2501,7 @@ async fn execute_live_express_scenario(
                     staging_shards_remaining: trace.staging_shards_remaining,
                     integrity_proof_verified: final_get.body == expected_bytes
                         && cross_segment_range_match,
+                    reset_before_encryption: trace.reset_before_encryption,
                     encryption_attempts: trace.encryption_attempts,
                 });
             }
@@ -4131,29 +4169,18 @@ mod tests {
             cross_segment_range_match: true,
             staging_shards_remaining: 0,
             integrity_proof_verified: true,
-            encryption_attempts: vec![
-                AppendEncryptionAttempt {
-                    attempt_id: format!("att-{idx}-1"),
+            reset_before_encryption: false,
+            encryption_attempts: [(0, true), (4096, false), (4096, true), (8192, true)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (offset_bytes, committed))| AppendEncryptionAttempt {
+                    attempt_id: format!("att-{idx}-{i}"),
                     encryption_variant: variant,
-                    nonce_or_key_fingerprint: format!("nonce-{idx}-1"),
-                    offset_bytes: 0,
-                    committed: true,
-                },
-                AppendEncryptionAttempt {
-                    attempt_id: format!("att-{idx}-2"),
-                    encryption_variant: variant,
-                    nonce_or_key_fingerprint: format!("nonce-{idx}-2"),
-                    offset_bytes: 4096,
-                    committed: false,
-                },
-                AppendEncryptionAttempt {
-                    attempt_id: format!("att-{idx}-3"),
-                    encryption_variant: variant,
-                    nonce_or_key_fingerprint: format!("nonce-{idx}-3"),
-                    offset_bytes: 4096,
-                    committed: true,
-                },
-            ],
+                    nonce_or_key_fingerprint: sha256_hex(format!("fixture-{idx}-{i}").as_bytes()),
+                    offset_bytes,
+                    committed,
+                })
+                .collect(),
         };
         AppendResetEvidence {
             common: valid_common(ExpressCaseId::Chaos01, ExpressFaultBackend::SshSpot),
@@ -4175,6 +4202,7 @@ mod tests {
             object_id: "object-id".into(),
             heal_overlay: true,
             staging_shards_remaining: 0,
+            reset_before_encryption: false,
             encryption_attempts: [(0, true), (4096, false), (4096, true), (8192, true)]
                 .into_iter()
                 .enumerate()
@@ -4195,6 +4223,22 @@ mod tests {
         trace.raw_etag = "etag".into();
         trace.encryption_attempts.remove(1);
         assert!(check(&trace).is_err());
+        trace.reset_before_encryption = true;
+        check(&trace).unwrap();
+    }
+
+    #[test]
+    fn pre_encryption_reset_still_requires_all_three_commits_and_an_explicit_observation() {
+        let mut evidence = sample_chaos01();
+        evidence.runs[0].reset_before_encryption = true;
+        assert!(verify_append_reset(&evidence).is_err());
+        evidence.runs[0].encryption_attempts.remove(1);
+        verify_append_reset(&evidence).unwrap();
+        evidence.runs[0].reset_before_encryption = false;
+        assert!(verify_append_reset(&evidence).is_err());
+        evidence.runs[0].reset_before_encryption = true;
+        evidence.runs[0].encryption_attempts.pop();
+        assert!(verify_append_reset(&evidence).is_err());
     }
 
     #[test]
