@@ -2094,13 +2094,33 @@ fn sse_config_for_variant(variant: ExpressEncryptionVariant) -> Result<ExpressSs
     match variant {
         ExpressEncryptionVariant::SseS3 => Ok(ExpressSseConfig::sse_s3()),
         ExpressEncryptionVariant::SseKms => {
-            let key_id = std::env::var("RUSTFS_EXPRESS_KMS_KEY_ID")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "alias/rustfs-express-test".to_string());
+            let key_id = std::env::var("RUSTFS_EXPRESS_KMS_KEY_ID").context(
+                "RUSTFS_EXPRESS_KMS_KEY_ID must identify a customer-managed key for SSE-KMS",
+            )?;
             ExpressSseConfig::sse_kms(key_id, true)
         }
     }
+}
+
+// A directory bucket binds one customer-managed key for its lifetime.
+// A session created before changing the bucket default can retain the old mode.
+async fn configure_variant_session(
+    client: &S3ExpressClient,
+    bucket: &str,
+    sse: &ExpressSseConfig,
+    state: &mut ExpressLiveRunState,
+    history: &Recorder,
+) -> Result<ExpressSessionCredentials> {
+    client
+        .put_bucket_encryption(bucket, sse)
+        .await
+        .context("configure directory bucket encryption")?;
+    let session = client
+        .create_session(bucket, Some(ExpressSessionMode::ReadWrite), None)
+        .await
+        .context("refresh session after configuring directory bucket encryption")?;
+    state.track_session(&session, history).await?;
+    Ok(session)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2134,7 +2154,7 @@ async fn execute_live_express_scenario(
             bail!("create directory bucket {bucket}: {err}");
         }
     }
-    let session = client
+    let mut session = client
         .create_session(bucket, Some(ExpressSessionMode::ReadWrite), None)
         .await
         .map_err(|e| anyhow::anyhow!("CreateSession for {bucket}: {e}"))?;
@@ -2250,6 +2270,7 @@ async fn execute_live_express_scenario(
             .enumerate()
             {
                 let sse = sse_config_for_variant(variant)?;
+                session = configure_variant_session(client, bucket, &sse, state, history).await?;
                 let key = format!("chaos01/{run_id}-{v_idx}.bin");
                 let initial = vec![0x11u8; 4096];
                 let put0 = record_put(
@@ -2578,6 +2599,7 @@ async fn execute_live_express_scenario(
                 matrix.into_iter().enumerate()
             {
                 let sse = sse_config_for_variant(variant)?;
+                session = configure_variant_session(client, bucket, &sse, state, history).await?;
                 let prefix = format!("chaos02/{run_id}/case-{idx}/");
                 let src = format!("{prefix}src.bin");
                 let dst = format!("{prefix}dst.bin");

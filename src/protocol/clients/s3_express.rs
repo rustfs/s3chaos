@@ -444,10 +444,14 @@ impl ExpressSseConfig {
     }
 
     pub fn sse_kms(kms_key_id: impl Into<String>, bucket_key_enabled: bool) -> Result<Self> {
-        let kms_key_id = kms_key_id.into();
+        let kms_key_id = kms_key_id.into().trim().to_owned();
+        let lower = kms_key_id.to_ascii_lowercase();
         ensure!(
-            !kms_key_id.trim().is_empty() && !kms_key_id.starts_with("alias/"),
-            "S3 Express SSE-KMS requires a key ID or ARN, never an alias"
+            !lower.is_empty()
+                && lower != "aws/s3"
+                && !lower.starts_with("alias/")
+                && !lower.contains(":alias/"),
+            "S3 Express SSE-KMS requires a customer-managed key ID or ARN"
         );
         Ok(Self {
             algorithm: ExpressSseAlgorithm::SseKms,
@@ -1125,6 +1129,55 @@ impl S3ExpressClient {
                 &target,
                 &[("content-type", "application/xml".to_string())],
                 body.into_bytes(),
+                AuthMaterial::Iam(&self.iam_credentials),
+            )
+            .await?;
+        Ok(response.status)
+    }
+
+    /// Set the directory bucket default before issuing a matching zonal session.
+    pub async fn put_bucket_encryption(
+        &self,
+        bucket: &str,
+        sse: &ExpressSseConfig,
+    ) -> Result<u16, ExpressApiError> {
+        parse_directory_bucket_zone(bucket)
+            .map_err(|error| local_express_error("InvalidBucketName", error.to_string()))?;
+        let target = self
+            .endpoint
+            .resolve_control_request(&format!("/{bucket}"), Some("encryption"))
+            .map_err(|error| local_express_error("InvalidEndpoint", error.to_string()))?;
+        let key = match (sse.algorithm, sse.kms_key_id.as_deref()) {
+            (ExpressSseAlgorithm::SseS3, None) => String::new(),
+            (ExpressSseAlgorithm::SseKms, Some(key)) if sse.bucket_key_enabled => {
+                format!("<KMSMasterKeyID>{}</KMSMasterKeyID>", xml_escape(key))
+            }
+            _ => return Err(local_express_error(
+                "InvalidArgument",
+                "directory SSE-S3 forbids a KMS key and SSE-KMS requires a key and BucketKeyEnabled=true".into(),
+            )),
+        };
+        let body = format!(
+            "<ServerSideEncryptionConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule>\
+             <ApplyServerSideEncryptionByDefault><SSEAlgorithm>{}</SSEAlgorithm>{key}</ApplyServerSideEncryptionByDefault>\
+             <BucketKeyEnabled>{}</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>",
+            sse.algorithm.header_value(),
+            sse.bucket_key_enabled,
+        ).into_bytes();
+        let headers = [
+            ("content-type", "application/xml".to_string()),
+            ("x-amz-sdk-checksum-algorithm", "SHA256".to_string()),
+            (
+                "x-amz-checksum-sha256",
+                BASE64_STANDARD.encode(Sha256::digest(&body)),
+            ),
+        ];
+        let response = self
+            .send_signed_request(
+                Method::PUT,
+                &target,
+                &headers,
+                body,
                 AuthMaterial::Iam(&self.iam_credentials),
             )
             .await?;
@@ -3013,6 +3066,112 @@ mod tests {
                 .resolve_zonal_request("wrong--use1-az5--x-s3", "/a", None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn directory_kms_requires_a_customer_managed_key_id_or_arn() {
+        for invalid in [
+            " ",
+            " aws/S3 ",
+            " Alias/key ",
+            "arn:aws:kms:us-east-1:123456789012:ALIAS/key",
+            "arn:aws:kms:us-east-1:123456789012:alias/aws/s3",
+        ] {
+            assert!(ExpressSseConfig::sse_kms(invalid, true).is_err());
+        }
+        for valid in ["key-id", "arn:aws:kms:us-east-1:123456789012:key/key-id"] {
+            let sse = ExpressSseConfig::sse_kms(format!("  {valid} "), true).unwrap();
+            assert_eq!(sse.kms_key_id.as_deref(), Some(valid));
+        }
+    }
+
+    #[tokio::test]
+    async fn put_bucket_encryption_signs_one_regional_rule_with_iam_and_checksum() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = ExpressEndpointConfig::new("http", "us-east-1", "use1-az4", "rustfs.local")
+            .unwrap()
+            .with_transport_override(format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
+        let client = S3ExpressClient {
+            endpoint,
+            iam_credentials: ExpressCredentials::new("AKIAADMIN", "secret-admin", None).unwrap(),
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            request_timeout: Duration::from_secs(5),
+        };
+        let server = tokio::spawn(async move {
+            for (algorithm, key, bucket_key) in [
+                ("AES256", "", false),
+                (
+                    "aws:kms",
+                    "<KMSMasterKeyID>key&amp;id</KMSMasterKeyID>",
+                    true,
+                ),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "PUT /app--use1-az4--x-s3?encryption HTTP/1.1\r\n");
+                let mut headers = BTreeMap::new();
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
+                }
+                assert_eq!(headers["host"], "s3express-control.us-east-1.rustfs.local");
+                assert_eq!(headers["content-type"], "application/xml");
+                assert!(!headers.contains_key("x-amz-s3session-token"));
+                assert!(headers["authorization"].contains("Credential=AKIAADMIN/"));
+                assert!(headers["authorization"].contains("/us-east-1/s3express/aws4_request"));
+                assert!(headers["authorization"].contains("x-amz-checksum-sha256"));
+                let mut body = vec![0; headers["content-length"].parse().unwrap()];
+                reader.read_exact(&mut body).await.unwrap();
+                assert_eq!(headers["x-amz-sdk-checksum-algorithm"], "SHA256");
+                assert_eq!(
+                    headers["x-amz-checksum-sha256"],
+                    BASE64_STANDARD.encode(Sha256::digest(&body))
+                );
+                assert_eq!(headers["x-amz-content-sha256"], sha256_hex(&body));
+                let xml = String::from_utf8(body).unwrap();
+                assert_eq!(xml.matches("<Rule>").count(), 1);
+                assert!(xml.contains(&format!(
+                    "<ApplyServerSideEncryptionByDefault><SSEAlgorithm>{algorithm}</SSEAlgorithm>{key}</ApplyServerSideEncryptionByDefault><BucketKeyEnabled>{bucket_key}</BucketKeyEnabled>"
+                )));
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let bucket = "app--use1-az4--x-s3";
+        let invalid = ExpressSseConfig::sse_kms("key-id", false).unwrap();
+        assert_eq!(
+            client
+                .put_bucket_encryption(bucket, &invalid)
+                .await
+                .unwrap_err()
+                .code,
+            "InvalidArgument"
+        );
+        for sse in [
+            ExpressSseConfig::sse_s3(),
+            ExpressSseConfig::sse_kms("key&id", true).unwrap(),
+        ] {
+            assert_eq!(
+                client.put_bucket_encryption(bucket, &sse).await.unwrap(),
+                200
+            );
+        }
+        server.await.unwrap();
     }
 
     #[test]

@@ -10,8 +10,11 @@ Set `RUSTFS_SSH_SPOT_CLUSTER_CONFIG` to a JSON file matching
 validate, then the runner substitutes the planned attempt ID. Set
 `RUSTFS_EXPRESS_TRANSPORT_ENDPOINT`, `RUSTFS_EXPRESS_ACCESS_KEY` and
 `RUSTFS_EXPRESS_SECRET_KEY`. The optional session token is
-`RUSTFS_EXPRESS_SESSION_TOKEN`. For SSE-KMS, `RUSTFS_EXPRESS_KMS_KEY_ID`
-defaults to `alias/rustfs-express-test`.
+`RUSTFS_EXPRESS_SESSION_TOKEN`. For CHAOS-01 and CHAOS-02 set `RUSTFS_EXPRESS_KMS_KEY_ID`
+to a customer-managed key ID or key ARN. Directory buckets reject aliases.
+The runner sets the temporary bucket's default encryption before each variant
+and obtains a fresh session. Grant the test identity permission to configure
+bucket encryption and use the same KMS key throughout the run.
 
 ## Command contract
 
