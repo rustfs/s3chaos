@@ -65,6 +65,56 @@ s3chaos_cli fault-catalog-json
 }
 
 #[test]
+fn ssh_only_suite_plans_without_kubernetes_and_keeps_the_destructive_guard() {
+    let directory = tempfile::tempdir().unwrap();
+    let suite = directory.path().join("suite.yaml");
+    let yaml = include_str!("../suites/express/express-append-reset.yaml")
+        .replace("backend: ssh_spot", "backend: 'ssh-spot'");
+    fs::write(&suite, &yaml).unwrap();
+    let worker = |operation: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_s3chaos"));
+        command
+            .env_clear()
+            .env("PATH", directory.path())
+            .current_dir(directory.path())
+            .arg(operation)
+            .arg(&suite);
+        command
+    };
+    let plan = worker("fault-suite-plan").output().unwrap();
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["attempts"][0]["execution"]["backend"], "ssh_spot");
+    assert_eq!(plan["cluster"]["context"], "ssh_spot");
+
+    let refused = worker("fault-suite-run").output().unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("destructive fault tests are disabled")
+    );
+
+    // An omitted backend on a second Express scenario defaults to Kubernetes.
+    fs::write(
+        &suite,
+        format!("{yaml}\n  - name: express-upgrade\n    repetitions: 1\n    faultDuration: 60s\n"),
+    )
+    .unwrap();
+    for operation in ["fault-suite-plan", "fault-suite-run"] {
+        let mixed = worker(operation)
+            .env("S3CHAOS_TARGET_CONTEXT", "kind-mixed")
+            .output()
+            .unwrap();
+        assert!(!mixed.status.success());
+        let stderr = String::from_utf8_lossy(&mixed.stderr);
+        assert!(stderr.contains("is a Kind context"), "{stderr}");
+    }
+}
+
+#[test]
 fn missing_fault_inputs_are_reported_together_before_build() {
     let output = Command::new("bash")
         .args([

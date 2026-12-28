@@ -95,6 +95,13 @@ pub async fn run_scenario_with_config(mut config: FaultTestConfig) -> Result<()>
 }
 
 fn standalone_run_deadline(config: &FaultTestConfig) -> Result<RunDeadline> {
+    if config.scenario == crate::fault::scenarios::EXPRESS_UNVERSIONED_BITROT_SCENARIO {
+        let secs = config
+            .duration
+            .as_secs()
+            .min(crate::fault::express_scenarios::MAX_EXPRESS_STORAGE_BUDGET_SECONDS);
+        return RunDeadline::new(Some(secs));
+    }
     let bounded = config
         .storage_recovery_case
         .is_some_and(|case| case.is_fresh_volume_replacement() || case.is_corruption_recovery());
@@ -116,10 +123,21 @@ pub(crate) async fn run_prepared_scenario_with_config_and_reference_root(
     )?;
 
     config.require_destructive_enabled()?;
-    config.validate_cluster(plan.requires_static_storage())?;
+    let uses_ssh_spot = plan.express().is_some_and(|express| {
+        express.backend == crate::fault::express_scenarios::ExpressFaultBackend::SshSpot
+    });
+    if !uses_ssh_spot {
+        config.validate_cluster(plan.requires_static_storage())?;
+    }
     eprintln!(
-        "running destructive RustFS fault scenario {} against real Kubernetes context: {}",
-        scenario.name, config.cluster.context
+        "running destructive RustFS fault scenario {} against {}: {}",
+        scenario.name,
+        if uses_ssh_spot {
+            "ssh_spot cluster"
+        } else {
+            "real Kubernetes context"
+        },
+        config.cluster.context
     );
 
     let collector =
@@ -161,30 +179,51 @@ pub(crate) async fn run_prepared_scenario_with_config_and_reference_root(
             )
             .await
         }
+        ExecutionPlan::Express(express_plan) => {
+            crate::fault::express_scenarios::run_express_case(
+                &config,
+                &collector,
+                &scenario,
+                &plan,
+                express_plan,
+                &run_id,
+                deadline,
+            )
+            .await
+        }
     };
 
     if let Err(error) = &result {
+        let redacted_error =
+            crate::protocol::clients::s3_express::redact_express_sensitive_material(
+                &error.to_string(),
+                &[],
+            );
         write_failure_summary_if_absent(
             &collector,
             scenario.case_name,
-            FailureSummary::new(&scenario.name, "scenario", "unknown", error.to_string())?
+            FailureSummary::new(&scenario.name, "scenario", "unknown", redacted_error)?
                 .with_run_id(run_id),
         )
         .ok();
-        match collector.collect_kubernetes_snapshot_with_diagnosis(
-            scenario.case_name,
-            &config.cluster,
-            diagnose_rustfs_snapshot,
-        ) {
-            Ok(report) => {
-                eprintln!(
-                    "collected fault-test artifacts under {}",
-                    report.dir.display()
-                );
-                eprintln!("{}", report.diagnosis);
-            }
-            Err(artifact_error) => {
-                eprintln!("failed to collect fault-test artifacts after {error}: {artifact_error}");
+        if !uses_ssh_spot {
+            match collector.collect_kubernetes_snapshot_with_diagnosis(
+                scenario.case_name,
+                &config.cluster,
+                diagnose_rustfs_snapshot,
+            ) {
+                Ok(report) => {
+                    eprintln!(
+                        "collected fault-test artifacts under {}",
+                        report.dir.display()
+                    );
+                    eprintln!("{}", report.diagnosis);
+                }
+                Err(artifact_error) => {
+                    eprintln!(
+                        "failed to collect fault-test artifacts after {error}: {artifact_error}"
+                    );
+                }
             }
         }
     }
@@ -616,7 +655,14 @@ pub(crate) fn initialize_fault_run(
         config.workload_hotspot,
     )
     .context("build workload plan")?;
-    let bucket = bucket_name(&run_id);
+    let bucket = if let Some(express_plan) = execution_plan.express() {
+        crate::fault::express_scenarios::express_run_bucket_name(
+            &run_id,
+            &express_plan.params.zone_id,
+        )?
+    } else {
+        bucket_name(&run_id)
+    };
     let events_path = collector
         .case_dir(scenario.case_name)
         .join("run-events.jsonl");

@@ -81,6 +81,13 @@ pub const CLOCK_SKEW_SCENARIO: &str = "clock-skew";
 pub const CREDENTIAL_ROTATION_MID_LOAD_SCENARIO: &str = "credential-rotation-mid-load";
 pub const NETWORK_SPLIT_BRAIN_SCENARIO: &str = "network-split-brain";
 pub const METADATA_SHARD_CORRUPTION_SCENARIO: &str = "metadata-shard-corruption";
+pub const EXPRESS_APPEND_RESET_SCENARIO: &str = "express-append-reset";
+pub const EXPRESS_RENAME_KILL_SCENARIO: &str = "express-rename-kill";
+pub const EXPRESS_SESSION_STORM_SCENARIO: &str = "express-session-storm";
+pub const EXPRESS_ZONE_EXPAND_SCENARIO: &str = "express-zone-expand";
+pub const EXPRESS_UPGRADE_SCENARIO: &str = "express-upgrade";
+pub const EXPRESS_UNVERSIONED_BITROT_SCENARIO: &str = "express-unversioned-bitrot";
+pub const EXPRESS_MPU_PRESSURE_SCENARIO: &str = "express-mpu-pressure";
 
 const IOCHAOS_CRD: &str = "iochaos.chaos-mesh.org";
 const PODCHAOS_CRD: &str = "podchaos.chaos-mesh.org";
@@ -111,6 +118,7 @@ pub enum FaultScenarioWorkloadProfile {
     VersionedHotMutations,
     AckTriggeredQuietMutation,
     MultipartDuringFault,
+    ExpressUnversioned,
 }
 
 impl FaultScenarioWorkloadProfile {
@@ -120,6 +128,7 @@ impl FaultScenarioWorkloadProfile {
             Self::VersionedHotMutations => "versioned-hot-mutations",
             Self::AckTriggeredQuietMutation => "ack-triggered-quiet-mutation",
             Self::MultipartDuringFault => "multipart-during-fault",
+            Self::ExpressUnversioned => "express-unversioned",
         }
     }
 
@@ -131,6 +140,9 @@ impl FaultScenarioWorkloadProfile {
     }
 
     pub fn expected_versioning(self, env_value: bool) -> bool {
+        if matches!(self, Self::ExpressUnversioned) {
+            return false;
+        }
         env_value
             || matches!(
                 self,
@@ -141,6 +153,9 @@ impl FaultScenarioWorkloadProfile {
     fn apply_to_config(self, config: &mut FaultTestConfig) {
         match self {
             Self::Default => {}
+            Self::ExpressUnversioned => {
+                config.workload_versioning = false;
+            }
             Self::VersionedHotMutations => {
                 config.workload_versioning = true;
                 config.workload_operation_mix =
@@ -243,6 +258,10 @@ pub enum FaultBackend {
     /// (graceful delete, ordered rolling restart, scale to zero and back);
     /// no Chaos Mesh CRD is involved.
     KubernetesLifecycle,
+    /// Direct SSH fault backend targeting ephemeral Aliyun Spot clusters with
+    /// ownership tag checks, ephemeral device whitelist, binary digest checks,
+    /// bounded auto-rollback leases, and unconditional cleanup receipts.
+    SshSpot,
 }
 
 impl FaultBackend {
@@ -258,6 +277,7 @@ impl FaultBackend {
             Self::MinioWarpWithChaos => "minio-warp-with-chaos",
             Self::PlannedReliabilityWorkflow => "planned-reliability-workflow",
             Self::KubernetesLifecycle => "kubernetes-lifecycle",
+            Self::SshSpot => "ssh_spot",
         }
     }
 
@@ -286,6 +306,7 @@ pub enum FaultParameterSchema {
     DmDust,
     DmDelay,
     LazyFs,
+    Express,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -2011,6 +2032,210 @@ pub const FAULT_SCENARIO_CATALOG: &[FaultScenarioSpec] = &[
         observability: "metadata-selection.json, metadata-mutation.json, metadata-corruption-window.json, metadata-heal.json, metadata-heal-progress.jsonl, metadata-cleanup.json, metadata-workflow.json, final checker and post-recovery write reports",
         conflict_domain: "dedicated host volume owned by the run; must not mutate shared metadata",
     },
+    FaultScenarioSpec {
+        scenario: EXPRESS_APPEND_RESET_SCENARIO,
+        detector: FaultDetectorSpec::gate_candidate(&[
+            DurabilityBugFamily::CommitMetadataLoss,
+            DurabilityBugFamily::SilentDataCorruption,
+            DurabilityBugFamily::HealRegression,
+        ]),
+        case_name: "fault_express_append_reset_preserves_atomic_offsets",
+        description: "CHAOS-01: Inject mid-stream TCP reset and post-commit response drop during S3 Express native offset appends across SSE-S3 and SSE-KMS with heal overlay, verifying retry semantics, staging cleanup, and unique encryption attempts.",
+        priority: FaultPriority::P0,
+        backend: FaultBackend::SshSpot,
+        status: FaultScenarioStatus::Executable,
+        workload_profile: FaultScenarioWorkloadProfile::ExpressUnversioned,
+        isolation: FaultIsolation::FreshTenant,
+        crds: &[],
+        required_tools: &[],
+        percent_supported: false,
+        param_schema: FaultParameterSchema::Express,
+        impact_policy: FaultImpactPolicy::ClientDisruptionRequired,
+        boundary: "rustfs-express/append-reset",
+        ci_phase: "express-faults",
+        target: "unversioned S3 Express directory bucket zonal append streams on Kubernetes or ssh_spot nodes",
+        target_proof: &[
+            "injector receipt, server observation, and overlapping append attempts must prove both mid-stream TCP reset and post-commit response drop hit",
+            "both SSE-S3 and SSE-KMS variants must prove unique encryption attempt identity across retries and resets",
+        ],
+        validation: "mid-stream reset preserves original bytes and allows same-offset retry with different content once; post-commit response drop preserves delta and rejects same-offset non-empty retry with InvalidWriteOffset; heal overlay leaves zero staging shards and matching SHA-256, CRC64NVME, and cross-segment Range bytes",
+        observability: "express-fault-evidence.json, express-verdict.json, express-cleanup-receipt.json, history.jsonl, run-events.jsonl",
+        conflict_domain: "run-scoped S3 Express directory bucket and bounded ssh_spot/Kubernetes fault lease",
+    },
+    FaultScenarioSpec {
+        scenario: EXPRESS_RENAME_KILL_SCENARIO,
+        detector: FaultDetectorSpec::gate_candidate(&[
+            DurabilityBugFamily::CommitMetadataLoss,
+            DurabilityBugFamily::DataShardLoss,
+            DurabilityBugFamily::SilentDataCorruption,
+        ]),
+        case_name: "fault_express_rename_kill_preserves_atomic_zero_copy_rename",
+        description: "CHAOS-02: SIGKILL the coordinator pre-commit and post-commit during S3 Express RenameObject across same-set, cross-set, cross-pool A1/A2, and missing-target same/cross index shards with source recreation and client-token replay.",
+        priority: FaultPriority::P0,
+        backend: FaultBackend::SshSpot,
+        status: FaultScenarioStatus::Executable,
+        workload_profile: FaultScenarioWorkloadProfile::ExpressUnversioned,
+        isolation: FaultIsolation::FreshTenant,
+        crds: &[],
+        required_tools: &[],
+        percent_supported: false,
+        param_schema: FaultParameterSchema::Express,
+        impact_policy: FaultImpactPolicy::ClientDisruptionRequired,
+        boundary: "rustfs-express/rename-kill",
+        ci_phase: "express-faults",
+        target: "S3 Express rename coordinator node/Pod and physical placement pairs across A1/A2 pools",
+        target_proof: &[
+            "coordinator PID/UID change must be proven at both post-prepare/pre-commit and post-commit/pre-response boundaries",
+            "request and physical I/O trace must prove zero payload bytes copied during RenameObject",
+        ],
+        validation: "old destination follows exact commit decision, recreated source generation is never falsely deleted, client-token replay preserves decision and rejects altered params, mtime/ETag/checksum/decryption remain identical, and single-page LIST has zero double-key anomalies",
+        observability: "express-fault-evidence.json, express-verdict.json, express-cleanup-receipt.json, history.jsonl, run-events.jsonl",
+        conflict_domain: "run-scoped S3 Express directory bucket and coordinator process kill lease",
+    },
+    FaultScenarioSpec {
+        scenario: EXPRESS_SESSION_STORM_SCENARIO,
+        detector: FaultDetectorSpec::gate_candidate(&[
+            DurabilityBugFamily::RecoveryAvailabilityRegression,
+        ]),
+        case_name: "fault_express_session_storm_enforces_revocation_and_renewal",
+        description: "CHAOS-03: Drive 64 S3 Express clients across two 5-minute CreateSession TTLs while isolating one node's policy sync, revoking a user, publishing explicit Deny, and rotating the signing key.",
+        priority: FaultPriority::P0,
+        backend: FaultBackend::SshSpot,
+        status: FaultScenarioStatus::Executable,
+        workload_profile: FaultScenarioWorkloadProfile::ExpressUnversioned,
+        isolation: FaultIsolation::FreshTenant,
+        crds: &[],
+        required_tools: &[],
+        percent_supported: false,
+        param_schema: FaultParameterSchema::Express,
+        impact_policy: FaultImpactPolicy::ClientDisruptionRequired,
+        boundary: "rustfs-express/session-storm",
+        ci_phase: "express-faults",
+        target: "S3 Express CreateSession auth plane and one policy-sync isolated node/Pod",
+        target_proof: &[
+            "policy-sync isolation receipt and confirmed revocation/deny/key-rotation intervals must overlap active 64-client session refreshes",
+            "all artifacts and traces must pass strict secret and session-token redaction checks",
+        ],
+        validation: "zero post-revocation old-credential successes across all nodes including the isolated node, healthy clients renew across >= 2 TTL crossings, and peak issuance QPS, retries, and recovery latency are recorded",
+        observability: "express-fault-evidence.json, express-verdict.json, express-cleanup-receipt.json, history.jsonl, run-events.jsonl",
+        conflict_domain: "run-scoped S3 Express IAM user/policy and bounded policy-sync partition lease",
+    },
+    FaultScenarioSpec {
+        scenario: EXPRESS_ZONE_EXPAND_SCENARIO,
+        detector: FaultDetectorSpec::gate_candidate(&[
+            DurabilityBugFamily::QuorumViolation,
+            DurabilityBugFamily::RecoveryAvailabilityRegression,
+        ]),
+        case_name: "fault_express_zone_expand_enforces_az_isolation",
+        description: "CHAOS-04: Expand an S3 Express cluster to A1+A2+B1 pools across AZ-A and AZ-B, isolate B1 and A1 separately, trigger scan/heal/decommission, and verify zero cross-AZ data/lock/RPC leakage and last-pool decommission refusal.",
+        priority: FaultPriority::P0,
+        backend: FaultBackend::SshSpot,
+        status: FaultScenarioStatus::Executable,
+        workload_profile: FaultScenarioWorkloadProfile::ExpressUnversioned,
+        isolation: FaultIsolation::FreshTenant,
+        crds: &[],
+        required_tools: &[],
+        percent_supported: false,
+        param_schema: FaultParameterSchema::Express,
+        impact_policy: FaultImpactPolicy::ClientDisruptionRequired,
+        boundary: "rustfs-express/zone-expand",
+        ci_phase: "express-faults",
+        target: "multi-AZ pool topology A1/A2 (AZ-A) and B1 (AZ-B) under separate pool isolation",
+        target_proof: &[
+            "physical zone mapping, inter-node RPC trace, lock domain trace, and on-disk object inventory must prove AZ ownership for index, data, log, lock, and bucket metadata",
+        ],
+        validation: "AZ-A serves R/W when B1 is isolated and AZ-A quorum/lease holds, AZ-A quorum loss never falls back to B1, B1 rejects AZ-A bucket access, zero cross-AZ data/lock RPCs occur, and decommissioning the last serving pool is refused",
+        observability: "express-fault-evidence.json, express-verdict.json, express-cleanup-receipt.json, history.jsonl, run-events.jsonl",
+        conflict_domain: "dedicated multi-pool A1+A2+B1 cluster and bounded partition lease",
+    },
+    FaultScenarioSpec {
+        scenario: EXPRESS_UPGRADE_SCENARIO,
+        detector: FaultDetectorSpec::gate_candidate(&[
+            DurabilityBugFamily::CommitMetadataLoss,
+            DurabilityBugFamily::QuorumViolation,
+            DurabilityBugFamily::RecoveryAvailabilityRegression,
+        ]),
+        case_name: "fault_express_upgrade_enforces_capability_gate_and_rejoin_fence",
+        description: "CHAOS-05: Stage Old -> CompatRead -> Candidate rollout, refuse new Express writes before full quorum upgrade, persist activation across rolling and full restarts, reject old-node rejoin, and preserve general-purpose control data.",
+        priority: FaultPriority::P0,
+        backend: FaultBackend::SshSpot,
+        status: FaultScenarioStatus::Executable,
+        workload_profile: FaultScenarioWorkloadProfile::ExpressUnversioned,
+        isolation: FaultIsolation::FreshTenant,
+        crds: &[],
+        required_tools: &[],
+        percent_supported: false,
+        param_schema: FaultParameterSchema::Express,
+        impact_policy: FaultImpactPolicy::ClientDisruptionRequired,
+        boundary: "rustfs-express/upgrade",
+        ci_phase: "express-faults",
+        target: "mixed-version cluster nodes transitioning through CAP_S3_EXPRESS_DIRECTORY_READ_V1 and CAP_S3_EXPRESS_DIRECTORY_WRITE_V1",
+        target_proof: &[
+            "per-node binary SHA-256 digests and capability advertisements must prove Old, CompatRead, and Candidate rollout stages",
+        ],
+        validation: "directory writes are rejected while any member lacks compat-read quorum, activation persists across rolling and full restarts, old-node rejoin is rejected without takeover, and general-purpose control objects and IAM remain intact",
+        observability: "express-fault-evidence.json, express-verdict.json, express-cleanup-receipt.json, history.jsonl, run-events.jsonl",
+        conflict_domain: "dedicated staged-upgrade cluster with pinned old/compat/candidate binaries",
+    },
+    FaultScenarioSpec {
+        scenario: EXPRESS_UNVERSIONED_BITROT_SCENARIO,
+        detector: FaultDetectorSpec::gate_candidate(&[
+            DurabilityBugFamily::DataShardLoss,
+            DurabilityBugFamily::SilentDataCorruption,
+            DurabilityBugFamily::HealRegression,
+        ]),
+        case_name: "fault_express_unversioned_bitrot_recovers_single_and_rejects_exceed_parity",
+        description: "CHAOS-06: Locate a confirmed unversioned appended S3 Express object by (bucket_instance_id, object_id, content_gen, drive_uuid, shard_proof), inject single-shard corruption (heals cleanly) and >parity corruption (must error, never silent garbage), then restore and deep-verify every drive.",
+        priority: FaultPriority::P0,
+        backend: FaultBackend::SshSpot,
+        status: FaultScenarioStatus::Executable,
+        workload_profile: FaultScenarioWorkloadProfile::ExpressUnversioned,
+        isolation: FaultIsolation::DedicatedLinuxBlockDevice,
+        crds: &[],
+        required_tools: &[],
+        percent_supported: false,
+        param_schema: FaultParameterSchema::Express,
+        impact_policy: FaultImpactPolicy::ClientDisruptionRequired,
+        boundary: "rustfs-express/unversioned-bitrot",
+        ci_phase: "storage-recovery",
+        target: "whitelisted ephemeral data disks holding confirmed unversioned S3 Express appended object shards",
+        target_proof: &[
+            "unversioned Express inspector must bind (bucket_instance_id, object_id, content_gen, drive_uuid, shard_proof) and stop cleanly on any unknown layout",
+            "ephemeral device whitelist must reject root OS disks and require a bounded <=90m single-scenario suite",
+        ],
+        validation: "single-shard corruption heals to exact full SHA-256, CRC64NVME, and cross-segment Range match; >parity corruption returns an explicit read error with zero silent garbage; restoring repairable quorum passes per-drive deep verification",
+        observability: "express-fault-evidence.json, express-verdict.json, express-cleanup-receipt.json, history.jsonl, run-events.jsonl",
+        conflict_domain: "dedicated ephemeral test disks owned by a single-repetition <=90m run",
+    },
+    FaultScenarioSpec {
+        scenario: EXPRESS_MPU_PRESSURE_SCENARIO,
+        detector: FaultDetectorSpec::gate_candidate(&[
+            DurabilityBugFamily::CommitMetadataLoss,
+            DurabilityBugFamily::DataShardLoss,
+            DurabilityBugFamily::SilentDataCorruption,
+        ]),
+        case_name: "fault_express_mpu_pressure_preserves_appendable_objects_and_clean_gc",
+        description: "CHAOS-07: Race concurrent S3 Express CompleteMultipartUpload, AbortMultipartUpload, and lifecycle expiry sweep under disk-full (ENOSPC) and single-disk EIO injection.",
+        priority: FaultPriority::P0,
+        backend: FaultBackend::SshSpot,
+        status: FaultScenarioStatus::Executable,
+        workload_profile: FaultScenarioWorkloadProfile::ExpressUnversioned,
+        isolation: FaultIsolation::FreshTenant,
+        crds: &[],
+        required_tools: &[],
+        percent_supported: false,
+        param_schema: FaultParameterSchema::Express,
+        impact_policy: FaultImpactPolicy::ClientDisruptionRequired,
+        boundary: "rustfs-express/mpu-pressure",
+        ci_phase: "express-faults",
+        target: "S3 Express multipart upload path on whitelisted ephemeral data disk under ENOSPC and single-disk EIO",
+        target_proof: &[
+            "injector receipts must prove both ENOSPC and single-disk EIO overlapped concurrent Complete, Abort, and expiry sweep",
+        ],
+        validation: "completed MPU objects keep contiguous parts and remain appendable via x-amz-write-offset-bytes, failed paths expose zero partial objects, GC reclaims only expired/aborted uploads, and the empty directory bucket deletes cleanly",
+        observability: "express-fault-evidence.json, express-verdict.json, express-cleanup-receipt.json, history.jsonl, run-events.jsonl",
+        conflict_domain: "run-scoped S3 Express directory bucket and whitelisted ephemeral test disk",
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2493,8 +2718,8 @@ mod tests {
             );
         }
 
-        assert_eq!(executable_scenario_catalog().count(), 47);
-        assert_eq!(scenario_catalog().len(), 50);
+        assert_eq!(executable_scenario_catalog().count(), 54);
+        assert_eq!(scenario_catalog().len(), 57);
         assert_eq!(
             scenario_catalog()
                 .iter()
