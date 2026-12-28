@@ -65,6 +65,9 @@ pub const MAX_CLIENT_TOKEN_LEN: usize = 64;
 
 const CRC64_NVME_POLY_REFLECTED: u64 = 0x9a6c_9329_ac4b_c9b5;
 const MAX_FAULT_STATUS_LINE_BYTES: u64 = 8192;
+// A flush may only have queued the prefix locally. Give the server a chance
+// to read it before the abortive close. Only the server trace proves delivery.
+const MID_STREAM_RESET_GRACE: Duration = Duration::from_millis(200);
 
 /// Computes CRC64-NVME (NVM Express NVM Command Set Specification) over `bytes`.
 pub fn crc64nvme(bytes: &[u8]) -> u64 {
@@ -2014,6 +2017,12 @@ impl S3ExpressClient {
         auth: AuthMaterial<'_>,
         hook: ExpressStreamFaultHook,
     ) -> Result<ExpressStreamFaultOutcome, ExpressApiError> {
+        if !cfg!(unix) {
+            return Err(local_express_error(
+                "UnsupportedFaultTransport",
+                "abortive TCP close is unsupported on this platform".into(),
+            ));
+        }
         let (host, port, server_name) = target.stream_transport()?;
         let request =
             self.build_signed_http_request(method, target, extra_headers, body.clone(), auth)?;
@@ -2089,7 +2098,8 @@ impl S3ExpressClient {
                     .flush()
                     .await
                     .map_err(|error| local_express_error("FlushFailure", error.to_string()))?;
-                set_abortive_tcp_rst(&stream);
+                tokio::time::sleep(MID_STREAM_RESET_GRACE).await;
+                set_abortive_tcp_rst(&stream)?;
                 drop(stream);
                 Ok(ExpressStreamFaultOutcome::MidStreamTcpResetSent {
                     bytes_sent: prefix_len,
@@ -2109,7 +2119,7 @@ impl S3ExpressClient {
                     .await
                     .map_err(|error| local_express_error("FlushFailure", error.to_string()))?;
                 let result = read_commit_status(&mut stream).await;
-                set_abortive_tcp_rst(&stream);
+                set_abortive_tcp_rst(&stream)?;
                 drop(stream);
                 result
             }
@@ -2815,7 +2825,8 @@ fn send_raw_tls_with_fault_blocking(
             }
             tls.flush()
                 .map_err(|error| local_express_error("FlushFailure", error.to_string()))?;
-            set_abortive_tcp_rst_std(&tls.sock);
+            std::thread::sleep(MID_STREAM_RESET_GRACE);
+            set_abortive_tcp_rst(&tls.sock)?;
             drop(tls);
             Ok(ExpressStreamFaultOutcome::MidStreamTcpResetSent {
                 bytes_sent: prefix_len,
@@ -2829,35 +2840,12 @@ fn send_raw_tls_with_fault_blocking(
             tls.flush()
                 .map_err(|error| local_express_error("FlushFailure", error.to_string()))?;
             let result = read_commit_status_blocking(&mut tls);
-            set_abortive_tcp_rst_std(&tls.sock);
+            set_abortive_tcp_rst(&tls.sock)?;
             drop(tls);
             result
         }
     }
 }
-
-#[cfg(unix)]
-fn set_abortive_tcp_rst_std(stream: &StdTcpStream) {
-    use std::os::unix::io::AsRawFd;
-    let linger = libc::linger {
-        l_onoff: 1,
-        l_linger: 0,
-    };
-    // SAFETY: `stream.as_raw_fd()` is a valid open socket descriptor and
-    // `linger` points to an initialized `libc::linger` value of exact size.
-    unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_LINGER,
-            (&raw const linger).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::linger>() as libc::socklen_t,
-        );
-    }
-}
-
-#[cfg(not(unix))]
-fn set_abortive_tcp_rst_std(_stream: &StdTcpStream) {}
 
 async fn read_commit_status(
     reader: impl tokio::io::AsyncRead + Unpin,
@@ -2898,27 +2886,41 @@ fn confirm_commit_status(line: &[u8]) -> Result<ExpressStreamFaultOutcome, Expre
 }
 
 #[cfg(unix)]
-fn set_abortive_tcp_rst(stream: &TcpStream) {
-    use std::os::unix::io::AsRawFd;
+fn set_abortive_tcp_rst(stream: &impl std::os::fd::AsRawFd) -> Result<(), ExpressApiError> {
     let linger = libc::linger {
         l_onoff: 1,
         l_linger: 0,
     };
-    // SAFETY: `stream.as_raw_fd()` is a valid open socket descriptor and
-    // `linger` points to an initialized `libc::linger` value of exact size.
-    unsafe {
+    // SAFETY: The borrowed descriptor remains live for the call and the
+    // initialized linger value has the exact size supplied to setsockopt.
+    let result = unsafe {
         libc::setsockopt(
             stream.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_LINGER,
             (&raw const linger).cast::<libc::c_void>(),
             std::mem::size_of::<libc::linger>() as libc::socklen_t,
-        );
+        )
+    };
+    if result != 0 {
+        return Err(local_express_error(
+            "TcpResetFailure",
+            format!(
+                "setting SO_LINGER failed: {}",
+                std::io::Error::last_os_error()
+            ),
+        ));
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn set_abortive_tcp_rst(_stream: &TcpStream) {}
+fn set_abortive_tcp_rst<T>(_stream: &T) -> Result<(), ExpressApiError> {
+    Err(local_express_error(
+        "UnsupportedFaultTransport",
+        "abortive TCP close is unsupported on this platform".into(),
+    ))
+}
 
 fn local_express_error(code: &str, message: String) -> ExpressApiError {
     ExpressApiError {
@@ -3416,12 +3418,78 @@ mod tests {
         drop(sockets);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn abortive_tcp_reset_reports_setsockopt_failure() {
+        let non_socket = tempfile::tempfile().unwrap();
+        let error = set_abortive_tcp_rst(&non_socket).unwrap_err();
+        assert_eq!(error.code, "TcpResetFailure");
+        assert!(error.message.contains("SO_LINGER"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_stream_tcp_reset_delivers_a_partial_body_before_aborting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = ExpressEndpointConfig::new("http", "us-east-1", "use1-az4", "rustfs.local")
+            .unwrap()
+            .with_transport_override(format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
+        let target = endpoint
+            .resolve_zonal_request("data--use1-az4--x-s3", "/obj", None)
+            .unwrap();
+        let iam = ExpressCredentials::new("AKIAADMIN", "secret-admin", None).unwrap();
+        let client = S3ExpressClient::new(endpoint, iam, Duration::from_secs(5)).unwrap();
+        let send = client.send_raw_tcp_with_fault(
+            Method::PUT,
+            &target,
+            &[],
+            vec![0x22; 2048],
+            AuthMaterial::Iam(&client.iam_credentials),
+            ExpressStreamFaultHook::MidStreamTcpReset { after_bytes: 512 },
+        );
+        let receive = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            let mut declared = None;
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("content-length: ") {
+                    declared = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            assert_eq!(declared, Some(2048));
+            let mut prefix = [0; 512];
+            reader.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix, [0x22; 512]);
+            let error = reader.read_u8().await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        };
+        let start = tokio::time::Instant::now();
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(send, receive)
+        })
+        .await
+        .expect("reset and peer read must complete");
+        assert!(start.elapsed() >= MID_STREAM_RESET_GRACE);
+        assert_eq!(
+            outcome.unwrap(),
+            ExpressStreamFaultOutcome::MidStreamTcpResetSent { bytes_sent: 512 }
+        );
+    }
+
     #[tokio::test]
     async fn live_local_mock_exercises_session_append_reset_drop_rename_and_mpu() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..6 {
+            let requests = if cfg!(unix) { 6 } else { 4 };
+            for _ in 0..requests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -3533,12 +3601,15 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
-        assert_eq!(
-            reset.stream_fault_outcome,
-            Some(ExpressStreamFaultOutcome::MidStreamTcpResetSent { bytes_sent: 5 })
-        );
+            .await;
+        if cfg!(unix) {
+            assert_eq!(
+                reset.unwrap().stream_fault_outcome,
+                Some(ExpressStreamFaultOutcome::MidStreamTcpResetSent { bytes_sent: 5 })
+            );
+        } else {
+            assert_eq!(reset.unwrap_err().code, "UnsupportedFaultTransport");
+        }
 
         let drop_resp = client
             .put_object(
@@ -3552,14 +3623,17 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
-        assert_eq!(
-            drop_resp.stream_fault_outcome,
-            Some(ExpressStreamFaultOutcome::PostCommitResponseDropped {
-                server_status_peeked: Some(200)
-            })
-        );
+            .await;
+        if cfg!(unix) {
+            assert_eq!(
+                drop_resp.unwrap().stream_fault_outcome,
+                Some(ExpressStreamFaultOutcome::PostCommitResponseDropped {
+                    server_status_peeked: Some(200)
+                })
+            );
+        } else {
+            assert_eq!(drop_resp.unwrap_err().code, "UnsupportedFaultTransport");
+        }
 
         let rename = client
             .rename_object(
@@ -3688,6 +3762,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn post_commit_response_drop_rejects_non_200_eof_and_slow_fragments() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
