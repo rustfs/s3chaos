@@ -280,6 +280,26 @@ pub fn validate_spot_ephemeral_device(
     Ok(())
 }
 
+fn validate_spot_dm_device(
+    node: &SshSpotNodeSpec,
+    device_path: &str,
+    mount_path: &str,
+    dm_name: &str,
+) -> Result<()> {
+    validate_spot_ephemeral_device(
+        device_path,
+        mount_path,
+        &node.root_block_device,
+        &node.allowed_ephemeral_devices,
+    )?;
+    validate_identifier(dm_name, "dmName")?;
+    ensure!(
+        device_path.strip_prefix("/dev/mapper/") == Some(dm_name),
+        "ssh_spot EIO target /dev/mapper/{dm_name} does not match allowlisted device {device_path}"
+    );
+    Ok(())
+}
+
 /// Verifies that an observed `sha256sum` digest matches the pinned candidate.
 pub fn verify_binary_digest(node_id: &str, expected: &str, observed_stdout: &str) -> Result<()> {
     validate_sha256_hex(expected, "expectedBinarySha256")?;
@@ -512,13 +532,7 @@ impl SshSpotFaultAction {
                 dm_name,
             } => {
                 let node = cluster.node(target_node)?;
-                validate_spot_ephemeral_device(
-                    device_path,
-                    mount_path,
-                    &node.root_block_device,
-                    &node.allowed_ephemeral_devices,
-                )?;
-                validate_identifier(dm_name, "dmName")?;
+                validate_spot_dm_device(node, device_path, mount_path, dm_name)?;
             }
             Self::MixedVersionRollout {
                 node_binary_digests,
@@ -591,26 +605,22 @@ impl SpotFaultLease {
         format!("/run/s3chaos-spot/{}.watchdog.pid", self.lease_id)
     }
 
-    /// Renders a detached POSIX shell watchdog script that sleeps for
-    /// `lease_seconds` and unconditionally runs `rollback_cmd` if the lease
-    /// file is still present (e.g., if the controller disconnected), while
-    /// storing its PID so `render_watchdog_disarm_command` can kill and reap it.
+    /// Expiry and explicit cleanup lock the same lease inode. A failed rollback
+    /// leaves both the lease and the detached watchdog available for retry.
     pub fn render_watchdog_arm_command(&self, rollback_cmd: &str) -> String {
         let escaped_rollback = shell_single_quote(rollback_cmd);
         let escaped_lease = shell_single_quote(&self.lease_file);
         let escaped_pid = shell_single_quote(&self.watchdog_pid_file());
+        // Keep the complete rollback program in one argument across both shells.
         format!(
-            "mkdir -p /run/s3chaos-spot && printf '%s\\n' {} > {} && \
-             (nohup sh -c 'sleep {}; if [ -f {} ]; then sh -c {}; rm -f {} {}; fi' \
-             >/dev/null 2>&1 </dev/null & wpid=$!; printf '%s\\n' \"$wpid\" > {}; echo \"$wpid\")",
+            "command -v flock >/dev/null && mkdir -p /run/s3chaos-spot && printf '%s\\n' {} > {escaped_lease} && \
+             (nohup sh -c 'sleep {}; while [ -f \"$1\" ]; do \
+             (flock 9 || exit 1; test -f \"$1\" || exit 0; \
+             sh -c \"$3\" && rm -f \"$2\" && rm -f \"$1\") 9<\"$1\" && exit 0; sleep 5; done' \
+             s3chaos-watchdog {escaped_lease} {escaped_pid} {escaped_rollback} \
+             >/dev/null 2>&1 </dev/null & wpid=$!; printf '%s\\n' \"$wpid\" > {escaped_pid} && echo \"$wpid\")",
             shell_single_quote(&self.lease_id),
-            escaped_lease,
             self.lease_seconds,
-            escaped_lease,
-            escaped_rollback,
-            escaped_lease,
-            escaped_pid,
-            escaped_pid
         )
     }
 
@@ -618,10 +628,13 @@ impl SpotFaultLease {
         let escaped_lease = shell_single_quote(&self.lease_file);
         let escaped_pid = shell_single_quote(&self.watchdog_pid_file());
         format!(
-            "if [ -f {escaped_pid} ]; then wpid=$(cat {escaped_pid} 2>/dev/null || true); \
+            "if [ -f {escaped_lease} ]; then (flock 9 || exit 1; \
+             test -f {escaped_lease} || exit 0; ({rollback_cmd}) || exit 1; \
+             if [ -f {escaped_pid} ]; then wpid=$(cat {escaped_pid} 2>/dev/null || true); \
              if [ -n \"$wpid\" ] && [ \"$wpid\" -gt 1 ] 2>/dev/null; then \
-             kill -TERM \"$wpid\" 2>/dev/null || true; sleep 0.1; kill -KILL \"$wpid\" 2>/dev/null || true; \
-             fi; fi; rm -f {escaped_lease} {escaped_pid} && ({rollback_cmd}) && \
+             kill -TERM \"$wpid\" 2>/dev/null || true; \
+             fi; fi; rm -f {escaped_pid} && rm -f {escaped_lease}) 9<{escaped_lease} || \
+             test ! -f {escaped_lease}; fi && \
              test ! -f {escaped_lease} && test ! -f {escaped_pid}"
         )
     }
@@ -1026,8 +1039,12 @@ impl<T: SshTransport> SshSpotController<T> {
             node.node_id,
             arm_out.stderr
         );
+        // A delayed SSH invocation must not inject after automatic rollback.
+        let lease_path = shell_single_quote(&lease.lease_file);
+        let apply_cmd =
+            format!("(flock 9 && test -f {lease_path} && ({apply_cmd})) 9<{lease_path}");
         let apply_out = self.transport.exec(node, &apply_cmd, self.timeout).await?;
-        if apply_out.exit_code != 0 {
+        if apply_out.exit_code != 0 || lease.is_expired(now_ms()) {
             let disarm = lease.render_watchdog_disarm_command(&rollback_cmd);
             let _ = self.transport.exec(node, &disarm, self.timeout).await;
             bail!(
@@ -1075,7 +1092,7 @@ impl<T: SshTransport> SshSpotController<T> {
                 })
                 .collect::<Vec<_>>()
                 .join(" && ");
-            format!("(({checks}) && echo ENOSPC_CLEAN || echo ENOSPC_LEFT)")
+            format!("({checks} && echo ENOSPC_CLEAN || echo ENOSPC_LEFT)")
         };
         let bitrot_dir = format!("/run/s3chaos-spot/{}.bitrot", active.lease.lease_id);
         let dm_backup = format!("/run/s3chaos-spot/{}.dmtable", active.lease.lease_id);
@@ -1085,7 +1102,7 @@ impl<T: SshTransport> SshSpotController<T> {
              (iptables -L {chain} >/dev/null 2>&1 && echo CHAIN_LEFT || echo CHAIN_CLEAN); \
              (test ! -e {bitrot_dir} && echo BITROT_CLEAN || echo BITROT_LEFT); \
              {enospc_checks}; \
-             (test ! -f {dm_backup} && !(dmsetup table 2>/dev/null | grep -qE '[[:space:]]error$') && echo DM_CLEAN || echo DM_LEFT); \
+             (test ! -f {dm_backup} && ! (dmsetup table 2>/dev/null | grep -qE '[[:space:]]error$') && echo DM_CLEAN || echo DM_LEFT); \
              systemctl is-active {svc}",
             lease = shell_single_quote(&active.lease.lease_file),
             wpid = shell_single_quote(&active.lease.watchdog_pid_file()),
@@ -1264,6 +1281,15 @@ pub fn render_action_commands(
                     }
                 } else {
                     for port in ports {
+                        // For a bidirectional partition either peer can initiate.
+                        if *direction == SpotPartitionDirection::Both {
+                            rules.push(format!(
+                                "iptables -A {chain} -p tcp -s {peer} --dport {port} -j DROP"
+                            ));
+                            rules.push(format!(
+                                "iptables -A {chain} -p tcp -d {peer} --sport {port} -j DROP"
+                            ));
+                        }
                         if matches!(
                             direction,
                             SpotPartitionDirection::Both | SpotPartitionDirection::To
@@ -1326,23 +1352,29 @@ pub fn render_action_commands(
         } => {
             let backup_dir = format!("/run/s3chaos-spot/{}.bitrot", lease.lease_id);
             let mut apply_steps = vec![format!("mkdir -p {}", shell_single_quote(&backup_dir))];
-            let mut rollback_steps = Vec::new();
+            let mut rollback_steps = vec!["restore_failed=0".to_string()];
             for (idx, rel) in relative_shard_paths.iter().enumerate() {
                 let full = format!("{}/{}", mount_path.trim_end_matches('/'), rel);
                 let bak = format!("{backup_dir}/shard-{idx}.bak");
                 let full_q = shell_single_quote(&full);
                 let bak_q = shell_single_quote(&bak);
+                // A failed backup copy must never be mistaken for a complete shard.
                 apply_steps.push(format!(
-                    "test -f {full_q} && cp -p {full_q} {bak_q} && \
+                    "test -f {full_q} && cp -p {full_q} {bak_q}.tmp && mv {bak_q}.tmp {bak_q} && \
                      python3 -c 'import sys; p=sys.argv[1]; m=int(sys.argv[2]); \
                      f=open(p,\"r+b\"); b=bytearray(f.read(64)); \
                      b=[x^m for x in b]; f.seek(0); f.write(bytes(b)); f.flush()' {full_q} {xor_mask}"
                 ));
                 rollback_steps.push(format!(
-                    "if [ -f {bak_q} ]; then cp -p {bak_q} {full_q} && rm -f {bak_q}; fi"
+                    "rm -f {bak_q}.tmp || restore_failed=1; \
+                     if [ -f {bak_q} ]; then test ! -d {full_q} && cp -p {bak_q} {full_q} && \
+                     rm -f {bak_q} || restore_failed=1; fi"
                 ));
             }
-            rollback_steps.push(format!("rm -rf {}", shell_single_quote(&backup_dir)));
+            let backup_q = shell_single_quote(&backup_dir);
+            rollback_steps.push(format!(
+                "test \"$restore_failed\" -eq 0 && (test ! -e {backup_q} || rmdir {backup_q})"
+            ));
             Ok((apply_steps.join(" && "), rollback_steps.join("; ")))
         }
         SshSpotFaultAction::DiskFullFill {
@@ -1365,7 +1397,13 @@ pub fn render_action_commands(
             let rollback = format!("rm -f {sentinel_q}");
             Ok((apply, rollback))
         }
-        SshSpotFaultAction::DiskEioInject { dm_name, .. } => {
+        SshSpotFaultAction::DiskEioInject {
+            device_path,
+            mount_path,
+            dm_name,
+            ..
+        } => {
+            validate_spot_dm_device(node, device_path, mount_path, dm_name)?;
             let dm_q = shell_single_quote(dm_name);
             let backup = format!("/run/s3chaos-spot/{}.dmtable", lease.lease_id);
             let backup_q = shell_single_quote(&backup);
@@ -1784,6 +1822,105 @@ mod tests {
         assert!(ctrl.preflight().await.is_err());
     }
 
+    #[cfg(unix)]
+    fn run_lease_script(root: &Path, script: &str) -> std::process::Output {
+        // macOS lacks the util-linux CLI. Lock the inherited descriptor with
+        // the same system call so the expiry race is also exercised locally.
+        #[cfg(not(target_os = "linux"))]
+        let script = script
+            .replace("command -v flock", "command -v python3")
+            .replace(
+                "flock 9",
+                r#"python3 -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)""#,
+            );
+        std::process::Command::new("/bin/sh")
+            .current_dir(root)
+            .arg("-c")
+            .arg(script.replace("/run/s3chaos-spot", "./state"))
+            .output()
+            .expect("run local lease script")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_disarm_keeps_watchdog_and_expiry_serializes_quoted_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut lease = SpotFaultLease::new("run-1", "node-1", 60, 1_000).unwrap();
+        lease.lease_seconds = 1;
+        let marker = root.join("rollback marker");
+        let lease_file = root.join(format!("state/{}.lease", lease.lease_id));
+        let pid_file = root.join(format!("state/{}.watchdog.pid", lease.lease_id));
+        let rollback = "test -f ready && printf '%s' 'rolled back' >> 'rollback marker' && \
+                        sleep 1 && printf '!' >> 'rollback marker'";
+        let arm = lease.render_watchdog_arm_command(rollback);
+        let disarm = lease.render_watchdog_disarm_command(rollback);
+        let output = run_lease_script(root, &arm);
+        assert!(output.status.success(), "{output:?}");
+        let failed = run_lease_script(root, &disarm);
+        assert!(!failed.status.success(), "{failed:?}");
+        assert!(lease_file.exists() && pid_file.exists());
+        assert!(!marker.exists());
+        std::fs::write(root.join("ready"), "").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            marker.exists(),
+            "watchdog did not retry the failed rollback"
+        );
+        let concurrent = run_lease_script(root, &disarm);
+        assert!(concurrent.status.success(), "{concurrent:?}");
+        assert!(!lease_file.exists() && !pid_file.exists());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "rolled back!");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_bitrot_restore_preserves_backup_and_allows_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cluster = sample_cluster(&"b".repeat(64));
+        let node = &cluster.nodes[0];
+        let lease = SpotFaultLease::new("run-1", &node.node_id, 60, 1_000).unwrap();
+        let action = SshSpotFaultAction::ShardBitrot {
+            target_node: node.node_id.clone(),
+            device_path: "/dev/vdb".to_string(),
+            mount_path: "./data".to_string(),
+            relative_shard_paths: vec!["missing/first".to_string(), "second".to_string()],
+            mode: SpotBitrotMode::ExceedParity { parity_shards: 1 },
+            xor_mask: 0x5a,
+        };
+        let (_, rollback) = render_action_commands(node, &action, &lease).unwrap();
+        let disarm = lease.render_watchdog_disarm_command(&rollback);
+        let backup = root.join(format!("state/{}.bitrot", lease.lease_id));
+        std::fs::create_dir_all(&backup).unwrap();
+        let lease_file = root.join(format!("state/{}.lease", lease.lease_id));
+        std::fs::write(&lease_file, &lease.lease_id).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(backup.join("shard-0.bak"), "first").unwrap();
+        std::fs::write(backup.join("shard-1.bak"), "second").unwrap();
+
+        let failed = run_lease_script(root, &disarm);
+        assert!(!failed.status.success(), "{failed:?}");
+        assert!(lease_file.exists());
+        assert_eq!(std::fs::read(backup.join("shard-0.bak")).unwrap(), b"first");
+        assert_eq!(std::fs::read(root.join("data/second")).unwrap(), b"second");
+        assert!(!backup.join("shard-1.bak").exists());
+
+        std::fs::create_dir(root.join("data/missing")).unwrap();
+        let retry = run_lease_script(root, &disarm);
+        assert!(retry.status.success(), "{retry:?}");
+        assert_eq!(
+            std::fs::read(root.join("data/missing/first")).unwrap(),
+            b"first"
+        );
+        assert!(!backup.exists());
+        assert!(!lease_file.exists());
+        assert!(run_lease_script(root, &disarm).status.success());
+    }
+
     #[tokio::test]
     async fn lease_watchdog_arms_auto_rollback_and_rejects_inactive_service_or_residuals() {
         let sha = "b".repeat(64);
@@ -1858,10 +1995,53 @@ mod tests {
         assert!(ctrl_dm.cleanup(&active).await.is_err());
     }
 
+    #[tokio::test]
+    async fn eio_rejects_a_different_mapper_before_any_remote_command() {
+        let sha = "c".repeat(64);
+        let mut cluster = sample_cluster(&sha);
+        cluster.nodes[0].allowed_ephemeral_devices[0].device_path = "/dev/mapper/data".into();
+        let transport = MockSshTransport::new(&sha);
+        let commands = Arc::clone(&transport.commands);
+        let ctrl = SshSpotController::new(cluster, transport, Duration::from_secs(5)).unwrap();
+        let action = SshSpotFaultAction::DiskEioInject {
+            target_node: "spot-a1-0".into(),
+            device_path: "/dev/mapper/data".into(),
+            mount_path: "/data/rustfs0".into(),
+            dm_name: "other".into(),
+        };
+        let err = ctrl.activate(&action).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not match allowlisted device")
+        );
+        assert!(commands.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn both_directions_cover_connections_initiated_by_either_peer() {
+        let cluster = sample_cluster(&"b".repeat(64));
+        let node = &cluster.nodes[0];
+        let lease = SpotFaultLease::new("run-1", &node.node_id, 60, 1000).unwrap();
+        let action = SshSpotFaultAction::IptablesPartition {
+            target_node: node.node_id.clone(),
+            blocked_peer_ips: vec!["192.0.2.8".into()],
+            ports: vec![9000],
+            direction: SpotPartitionDirection::Both,
+        };
+        let (apply, _) = render_action_commands(node, &action, &lease).unwrap();
+        for peer in ["-s", "-d"] {
+            for port in ["--sport", "--dport"] {
+                assert!(apply.contains(&format!("{peer} 192.0.2.8 {port} 9000 -j DROP")));
+            }
+        }
+    }
+
     #[test]
     fn response_drop_proxy_and_dm_eio_preserve_handshake_and_real_dm_table() {
         let sha = "c".repeat(64);
-        let cluster = sample_cluster(&sha);
+        let mut cluster = sample_cluster(&sha);
+        cluster.nodes[0].allowed_ephemeral_devices[0].device_path =
+            "/dev/mapper/rustfs-data0".into();
         let node = &cluster.nodes[0];
         let lease = SpotFaultLease::new("run-1", &node.node_id, 60, 1_000).unwrap();
 
@@ -1882,7 +2062,7 @@ mod tests {
             node,
             &SshSpotFaultAction::DiskEioInject {
                 target_node: node.node_id.clone(),
-                device_path: "/dev/vdb".to_string(),
+                device_path: "/dev/mapper/rustfs-data0".to_string(),
                 mount_path: "/data/rustfs0".to_string(),
                 dm_name: "rustfs-data0".to_string(),
             },

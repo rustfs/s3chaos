@@ -238,7 +238,7 @@ struct FaultSuitePlanAttemptInput<'a> {
 
 pub fn plan_fault_suite_from_yaml(path: impl AsRef<Path>) -> Result<FaultSuitePlan> {
     let suite = resolve_fault_suite_yaml(path)?;
-    let base_config = FaultTestConfig::from_env()?;
+    let base_config = FaultTestConfig::from_suite_env(&suite)?;
     Ok(build_fault_suite_plan_expansion(suite, base_config, suite_run_id())?.plan)
 }
 

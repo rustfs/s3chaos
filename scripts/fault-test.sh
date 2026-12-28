@@ -265,9 +265,10 @@ require_cli_runtime() {
 
 is_ssh_spot_suite_yaml() {
   local suite="$1"
-  [[ -f "$suite" ]] \
-    && grep -Eq '^[[:space:]]*backend:[[:space:]]*ssh_spot([[:space:]]|$)' "$suite" \
-    && ! grep -Eq '^[[:space:]]*backend:[[:space:]]*kubernetes([[:space:]]|$)' "$suite"
+  s3chaos_cli fault-suite-json "$suite" | jq -e '
+    (.scenarios | length > 0)
+    and all(.scenarios[]; .executionType == "express" and .params.backend == "ssh_spot")
+  ' >/dev/null
 }
 
 is_ssh_spot_suite_plan() {
@@ -276,7 +277,7 @@ is_ssh_spot_suite_plan() {
     (.attempts | length > 0)
     and all(.attempts[];
       .execution.type == "express"
-      and (.execution.backend == "ssh_spot" or .expectedBackend == "ssh_spot"))
+      and .execution.backend == "ssh_spot")
   ' "$plan_path" >/dev/null
 }
 
@@ -1870,14 +1871,8 @@ analyze_qualification() {
 
 preflight_suite() {
   local suite="$1" plan_path="$2" mode="${3:-general}" scenario crd tool
-  if is_ssh_spot_suite_yaml "$suite"; then
-    RUSTFS_FAULT_TEST_SERVER_IMAGE="${RUSTFS_FAULT_TEST_SERVER_IMAGE:-ssh-spot-bypass}" \
-      RUSTFS_FAULT_TEST_STORAGE_CLASS="${RUSTFS_FAULT_TEST_STORAGE_CLASS:-ssh-spot-bypass}" \
-      s3chaos_cli fault-suite-plan "$suite" >"$plan_path"
-  else
-    ensure_inherited_kubeconfig
-    s3chaos_cli fault-suite-plan "$suite" >"$plan_path"
-  fi
+  ensure_inherited_kubeconfig
+  s3chaos_cli fault-suite-plan "$suite" >"$plan_path"
   if [[ "$mode" == "chaos" ]]; then
     require_ordinary_chaos_suite_plan "$plan_path"
   elif [[ "$mode" == "ack-calibration" ]]; then

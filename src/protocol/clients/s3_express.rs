@@ -33,13 +33,14 @@ use aws_sigv4::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use http::{Method, Request};
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    io::{Read, Write},
-    net::{TcpStream as StdTcpStream, ToSocketAddrs},
+    io::{BufRead, Read, Write},
+    net::{Shutdown, TcpStream as StdTcpStream},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -48,7 +49,7 @@ use std::{
 };
 use time::format_description::well_known::Rfc3339;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{Mutex, RwLock},
 };
@@ -63,6 +64,7 @@ pub const MAX_EXPRESS_APPEND_PARTS: usize = 10_000;
 pub const MAX_CLIENT_TOKEN_LEN: usize = 64;
 
 const CRC64_NVME_POLY_REFLECTED: u64 = 0x9a6c_9329_ac4b_c9b5;
+const MAX_FAULT_STATUS_LINE_BYTES: u64 = 8192;
 
 /// Computes CRC64-NVME (NVM Express NVM Command Set Specification) over `bytes`.
 pub fn crc64nvme(bytes: &[u8]) -> u64 {
@@ -734,6 +736,39 @@ pub struct ResolvedExpressTarget {
     pub path_and_query: String,
 }
 
+impl ResolvedExpressTarget {
+    fn stream_transport(
+        &self,
+    ) -> Result<(String, u16, Option<ServerName<'static>>), ExpressApiError> {
+        let url = reqwest::Url::parse(&self.transport_url)
+            .map_err(|error| local_express_error("InvalidTransportUrl", error.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(local_express_error(
+                "UnsupportedFaultTransport",
+                format!(
+                    "raw stream fault hook requires http:// or https://, got {}://",
+                    url.scheme()
+                ),
+            ));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| local_express_error("MissingHost", "transport URL lacks host".into()))?
+            .trim_matches(['[', ']'])
+            .to_string();
+        // Match reqwest: TLS authenticates the transport endpoint. The canonical
+        // Express host remains in the signed Host header even with a port forward.
+        let server_name = if url.scheme() == "https" {
+            Some(ServerName::try_from(host.clone()).map_err(|error| {
+                local_express_error("InvalidTlsServerName", format!("{host}: {error}"))
+            })?)
+        } else {
+            None
+        };
+        Ok((host, url.port_or_known_default().unwrap_or(80), server_name))
+    }
+}
+
 fn normalize_request_path(path: &str) -> String {
     if path.is_empty() {
         "/".to_string()
@@ -798,6 +833,17 @@ pub struct ExpressApiError {
     pub message: String,
     pub status: Option<u16>,
     pub request_id: Option<String>,
+}
+
+impl ExpressApiError {
+    /// A revocation probe needs an explicit S3 denial of a previously valid
+    /// session. Expiration, transport failures and bare status codes are inconclusive.
+    pub fn is_session_denial(&self) -> bool {
+        matches!(
+            (self.status, self.code.as_str()),
+            (Some(403), "AccessDenied" | "InvalidAccessKeyId") | (Some(400), "InvalidToken")
+        )
+    }
 }
 
 impl fmt::Display for ExpressApiError {
@@ -1231,16 +1277,21 @@ impl S3ExpressClient {
             headers.extend(sse.headers());
         }
         if options.stream_fault != ExpressStreamFaultHook::None {
-            let outcome = self
-                .send_raw_tcp_with_fault(
+            let outcome = tokio::time::timeout(
+                self.request_timeout,
+                self.send_raw_tcp_with_fault(
                     Method::PUT,
                     &target,
                     &headers,
                     body,
                     AuthMaterial::Session(session),
                     options.stream_fault,
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| {
+                local_express_error("Timeout", "stream fault request timed out".into())
+            })??;
             return Ok(ExpressPutObjectOutput {
                 status: 0,
                 etag: None,
@@ -1910,22 +1961,7 @@ impl S3ExpressClient {
         auth: AuthMaterial<'_>,
         hook: ExpressStreamFaultHook,
     ) -> Result<ExpressStreamFaultOutcome, ExpressApiError> {
-        let parsed = reqwest::Url::parse(&target.transport_url)
-            .map_err(|error| local_express_error("InvalidTransportUrl", error.to_string()))?;
-        let scheme = parsed.scheme().to_string();
-        if scheme != "http" && scheme != "https" {
-            return Err(local_express_error(
-                "UnsupportedFaultTransport",
-                format!("raw stream fault hook requires http:// or https://, got {scheme}://"),
-            ));
-        }
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| local_express_error("MissingHost", "transport URL lacks host".into()))?
-            .to_string();
-        let port = parsed
-            .port_or_known_default()
-            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        let (host, port, server_name) = target.stream_transport()?;
         let request =
             self.build_signed_http_request(method, target, extra_headers, body.clone(), auth)?;
         let (parts, signed_body) = request.into_parts();
@@ -1949,37 +1985,35 @@ impl S3ExpressClient {
         }
         head.push_str("connection: close\r\n\r\n");
 
-        if scheme == "https" {
-            let sni_host = target
-                .canonical_host
-                .split(':')
-                .next()
-                .unwrap_or(&host)
-                .to_string();
-            let timeout = self.request_timeout;
-            return tokio::task::spawn_blocking(move || {
+        let mut stream = TcpStream::connect((host.as_str(), port))
+            .await
+            .map_err(|error| local_express_error("ConnectFailure", error.to_string()))?;
+        let _ = stream.set_nodelay(true);
+        if let Some(server_name) = server_name {
+            let socket = stream
+                .into_std()
+                .map_err(|error| local_express_error("TlsInitFailure", error.to_string()))?;
+            socket
+                .set_nonblocking(false)
+                .map_err(|error| local_express_error("TlsInitFailure", error.to_string()))?;
+            let mut guard =
+                TlsFaultGuard(Some(socket.try_clone().map_err(|error| {
+                    local_express_error("TlsInitFailure", error.to_string())
+                })?));
+            let result = tokio::task::spawn_blocking(move || {
                 send_raw_tls_with_fault_blocking(
-                    &host,
-                    port,
-                    &sni_host,
+                    socket,
+                    server_name,
                     head.into_bytes(),
                     signed_body,
                     hook,
-                    timeout,
                 )
             })
             .await
             .map_err(|error| local_express_error("TlsFaultTaskJoinError", error.to_string()))?;
+            guard.0 = None;
+            return result;
         }
-
-        let mut stream = tokio::time::timeout(
-            self.request_timeout,
-            TcpStream::connect((host.as_str(), port)),
-        )
-        .await
-        .map_err(|_| local_express_error("Timeout", "TCP connect timed out".into()))?
-        .map_err(|error| local_express_error("ConnectFailure", error.to_string()))?;
-        let _ = stream.set_nodelay(true);
 
         match hook {
             ExpressStreamFaultHook::None => Err(local_express_error(
@@ -2021,30 +2055,10 @@ impl S3ExpressClient {
                     .flush()
                     .await
                     .map_err(|error| local_express_error("FlushFailure", error.to_string()))?;
-                let mut peek = [0u8; 64];
-                let n = tokio::time::timeout(self.request_timeout, stream.read(&mut peek))
-                    .await
-                    .map_err(|_| {
-                        local_express_error(
-                            "Timeout",
-                            "timed out waiting for server commit response before drop".into(),
-                        )
-                    })?
-                    .map_err(|error| local_express_error("ReadFailure", error.to_string()))?;
-                let status_peek = parse_http_status_line(&peek[..n]);
+                let result = read_commit_status(&mut stream).await;
                 set_abortive_tcp_rst(&stream);
                 drop(stream);
-                if n == 0 || status_peek != Some(200) {
-                    return Err(local_express_error(
-                        "PostCommitDropUnconfirmed",
-                        format!(
-                            "post-commit response drop expected HTTP 200 status before RST, observed n={n}, status={status_peek:?}"
-                        ),
-                    ));
-                }
-                Ok(ExpressStreamFaultOutcome::PostCommitResponseDropped {
-                    server_status_peeked: status_peek,
-                })
+                result
             }
         }
     }
@@ -2361,7 +2375,9 @@ pub async fn run_session_storm(
     let data_plane_failures = Arc::new(AtomicU64::new(0));
     let per_second_buckets = Arc::new(Mutex::new(BTreeMap::<u64, u64>::new()));
 
-    let mut handles = Vec::with_capacity(config.client_count);
+    // The suite deadline can drop the storm while requests are in flight.
+    // Own the futures here so cancellation stops every worker before teardown.
+    let mut workers = Vec::with_capacity(config.client_count);
     for _worker_idx in 0..config.client_count {
         let client = client.clone();
         let bucket = bucket.clone();
@@ -2378,7 +2394,7 @@ pub async fn run_session_storm(
         let probe_interval = Duration::from_millis(config.probe_interval_ms);
         let refresh_lead = Duration::from_secs(config.refresh_lead_seconds);
 
-        handles.push(tokio::spawn(async move {
+        workers.push(async move {
             let manager = ExpressSessionManager::new(
                 client.clone(),
                 bucket.clone(),
@@ -2425,12 +2441,10 @@ pub async fn run_session_storm(
                 tokio::time::sleep(probe_interval).await;
             }
             Ok::<(), anyhow::Error>(())
-        }));
+        });
     }
 
-    for handle in handles {
-        handle.await.context("join session storm worker")??;
-    }
+    futures::future::try_join_all(workers).await?;
 
     let peak_issuance_per_second = per_second_buckets
         .lock()
@@ -2669,16 +2683,26 @@ fn encode_query_pairs(pairs: &[(&str, String)]) -> Option<String> {
     Some(encoded)
 }
 
+// Dropping a spawn_blocking handle cannot cancel a TLS read. Shut down the
+// socket on cancellation, but preserve the requested abortive close on success.
+struct TlsFaultGuard(Option<StdTcpStream>);
+
+impl Drop for TlsFaultGuard {
+    fn drop(&mut self) {
+        if let Some(socket) = &self.0 {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 fn send_raw_tls_with_fault_blocking(
-    host: &str,
-    port: u16,
-    sni_host: &str,
+    socket: StdTcpStream,
+    server_name: ServerName<'static>,
     head: Vec<u8>,
     signed_body: Vec<u8>,
     hook: ExpressStreamFaultHook,
-    timeout: Duration,
 ) -> Result<ExpressStreamFaultOutcome, ExpressApiError> {
-    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let mut roots = rustls::RootCertStore::empty();
@@ -2720,26 +2744,9 @@ fn send_raw_tls_with_fault_blocking(
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );
-    let server_name = ServerName::try_from(sni_host.to_string()).map_err(|error| {
-        local_express_error("InvalidTlsServerName", format!("{sni_host}: {error}"))
-    })?;
     let conn = rustls::ClientConnection::new(tls_config, server_name)
         .map_err(|error| local_express_error("TlsInitFailure", error.to_string()))?;
-
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|error| local_express_error("ResolveFailure", error.to_string()))?
-        .next()
-        .ok_or_else(|| {
-            local_express_error("ResolveFailure", format!("unable to resolve {host}:{port}"))
-        })?;
-    let tcp = StdTcpStream::connect_timeout(&addr, timeout)
-        .map_err(|error| local_express_error("ConnectFailure", error.to_string()))?;
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
-    let _ = tcp.set_nodelay(true);
-
-    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let mut tls = rustls::StreamOwned::new(conn, socket);
     match hook {
         ExpressStreamFaultHook::None => Err(local_express_error(
             "InvalidFaultHook",
@@ -2768,24 +2775,10 @@ fn send_raw_tls_with_fault_blocking(
                 .map_err(|error| local_express_error("WriteFailure", error.to_string()))?;
             tls.flush()
                 .map_err(|error| local_express_error("FlushFailure", error.to_string()))?;
-            let mut peek = [0u8; 64];
-            let n = tls
-                .read(&mut peek)
-                .map_err(|error| local_express_error("ReadFailure", error.to_string()))?;
-            let status_peek = parse_http_status_line(&peek[..n]);
+            let result = read_commit_status_blocking(&mut tls);
             set_abortive_tcp_rst_std(&tls.sock);
             drop(tls);
-            if n == 0 || status_peek != Some(200) {
-                return Err(local_express_error(
-                    "PostCommitDropUnconfirmed",
-                    format!(
-                        "TLS post-commit response drop expected HTTP 200 before RST, observed n={n}, status={status_peek:?}"
-                    ),
-                ));
-            }
-            Ok(ExpressStreamFaultOutcome::PostCommitResponseDropped {
-                server_status_peeked: status_peek,
-            })
+            result
         }
     }
 }
@@ -2813,14 +2806,42 @@ fn set_abortive_tcp_rst_std(stream: &StdTcpStream) {
 #[cfg(not(unix))]
 fn set_abortive_tcp_rst_std(_stream: &StdTcpStream) {}
 
-fn parse_http_status_line(bytes: &[u8]) -> Option<u16> {
-    let line = std::str::from_utf8(bytes).ok()?.lines().next()?;
-    let mut parts = line.split_whitespace();
-    let version = parts.next()?;
-    if !version.starts_with("HTTP/") {
-        return None;
+async fn read_commit_status(
+    reader: impl tokio::io::AsyncRead + Unpin,
+) -> Result<ExpressStreamFaultOutcome, ExpressApiError> {
+    let mut line = Vec::new();
+    tokio::io::BufReader::new(reader.take(MAX_FAULT_STATUS_LINE_BYTES))
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|error| local_express_error("ReadFailure", error.to_string()))?;
+    confirm_commit_status(&line)
+}
+
+fn read_commit_status_blocking(
+    reader: impl Read,
+) -> Result<ExpressStreamFaultOutcome, ExpressApiError> {
+    let mut line = Vec::new();
+    std::io::BufReader::new(reader.take(MAX_FAULT_STATUS_LINE_BYTES))
+        .read_until(b'\n', &mut line)
+        .map_err(|error| local_express_error("ReadFailure", error.to_string()))?;
+    confirm_commit_status(&line)
+}
+
+fn confirm_commit_status(line: &[u8]) -> Result<ExpressStreamFaultOutcome, ExpressApiError> {
+    // EOF or the size limit can stop read_until immediately after a "200" prefix.
+    let confirmed = line.strip_suffix(b"\r\n").is_some_and(|status| {
+        let mut parts = status.split(|byte| *byte == b' ');
+        matches!(parts.next(), Some(b"HTTP/1.0" | b"HTTP/1.1")) && parts.next() == Some(b"200")
+    });
+    if !confirmed {
+        return Err(local_express_error(
+            "PostCommitDropUnconfirmed",
+            "expected a complete HTTP 200 status line before response drop".into(),
+        ));
     }
-    parts.next()?.parse::<u16>().ok()
+    Ok(ExpressStreamFaultOutcome::PostCommitResponseDropped {
+        server_status_peeked: Some(200),
+    })
 }
 
 #[cfg(unix)]
@@ -2995,6 +3016,50 @@ mod tests {
     }
 
     #[test]
+    fn https_fault_uses_transport_tls_name_and_canonical_signed_host() {
+        for (origin, expected_host, expected_port) in [
+            ("https://test-proxy.local", "test-proxy.local", 443),
+            ("https://127.0.0.1:9443", "127.0.0.1", 9443),
+            ("https://[::1]:9443", "::1", 9443),
+        ] {
+            let endpoint =
+                ExpressEndpointConfig::new("https", "us-east-1", "use1-az4", "rustfs.local")
+                    .unwrap()
+                    .with_transport_override(origin)
+                    .unwrap();
+            let target = endpoint
+                .resolve_zonal_request("app--use1-az4--x-s3", "/obj", None)
+                .unwrap();
+            let (host, port, tls_name) = target.stream_transport().unwrap();
+            assert_eq!(host, expected_host);
+            assert_eq!(port, expected_port);
+            assert_eq!(tls_name, Some(ServerName::try_from(expected_host).unwrap()));
+
+            let iam = ExpressCredentials::new("AKIAADMIN", "secret-admin", None).unwrap();
+            let client = S3ExpressClient::new(endpoint, iam, Duration::from_secs(5)).unwrap();
+            let signed = client
+                .build_signed_http_request(
+                    Method::PUT,
+                    &target,
+                    &[],
+                    Vec::new(),
+                    AuthMaterial::Iam(&client.iam_credentials),
+                )
+                .unwrap();
+            assert_eq!(
+                signed.headers()["host"],
+                "app--use1-az4--x-s3.s3express-use1-az4.us-east-1.rustfs.local"
+            );
+            assert!(
+                signed.headers()["authorization"]
+                    .to_str()
+                    .unwrap()
+                    .contains("SignedHeaders=host")
+            );
+        }
+    }
+
+    #[test]
     fn signed_express_request_uses_s3express_service_virtual_host_and_session_header() {
         let endpoint = ExpressEndpointConfig::new("http", "us-east-1", "use1-az4", "rustfs.local")
             .unwrap()
@@ -3114,6 +3179,82 @@ mod tests {
         assert!(validate_client_token(&"a".repeat(65)).is_err());
         assert!(validate_client_token("bad space").is_err());
         assert!(validate_client_token("bad\nline").is_err());
+    }
+
+    #[test]
+    fn revocation_requires_an_explicit_session_denial() {
+        for (status, code, expected) in [
+            (Some(403), "AccessDenied", true),
+            (Some(403), "InvalidAccessKeyId", true),
+            (Some(400), "InvalidToken", true),
+            (Some(400), "ExpiredToken", false),
+            (Some(403), "Http403", false),
+            (Some(403), "SignatureDoesNotMatch", false),
+            (Some(404), "NoSuchKey", false),
+            (Some(500), "AccessDenied", false),
+            (Some(503), "ServiceUnavailable", false),
+            (None, "Timeout", false),
+            (None, "DispatchFailure", false),
+        ] {
+            let error = ExpressApiError {
+                status,
+                code: code.to_string(),
+                message: String::new(),
+                request_id: None,
+            };
+            assert_eq!(error.is_session_denial(), expected, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_session_storm_cancels_all_in_flight_workers_before_teardown() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = ExpressEndpointConfig::new("http", "us-east-1", "use1-az4", "rustfs.local")
+            .unwrap()
+            .with_transport_override(format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
+        let client = S3ExpressClient {
+            endpoint,
+            iam_credentials: ExpressCredentials::new("AKIAADMIN", "secret-admin", None).unwrap(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            request_timeout: Duration::from_secs(30),
+        };
+        let tracker = Arc::new(Mutex::new(BTreeSet::new()));
+        let config = SessionStormConfig::smoke(2, 30, 60);
+        let mut storm = Box::pin(run_session_storm(
+            client,
+            "data--use1-az4--x-s3",
+            "probe",
+            ExpressSessionMode::ReadWrite,
+            None,
+            &config,
+            Some(Arc::clone(&tracker)),
+        ));
+
+        // Hold both CreateSession responses open until the storm is dropped,
+        // exactly as a suite deadline would cancel the parent future.
+        let mut sockets = Vec::new();
+        let receive_requests = async {
+            for _ in 0..config.client_count {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /?session "));
+                sockets.push(reader);
+            }
+        };
+        tokio::select! {
+            result = &mut storm => panic!("storm ended before cancellation: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), receive_requests) => {
+                result.expect("both session workers must issue requests concurrently");
+            }
+        }
+        drop(storm);
+        assert_eq!(Arc::strong_count(&tracker), 1, "detached storm worker");
+        drop(sockets);
     }
 
     #[tokio::test]
@@ -3347,7 +3488,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_commit_response_drop_rejects_non_200_and_eof() {
+    async fn post_commit_response_drop_reads_a_bounded_complete_status_on_both_transports() {
+        let response = b"HTTP/1.1 200 OK\r\nX-Header: value\r\n\r\n";
+        let expected = ExpressStreamFaultOutcome::PostCommitResponseDropped {
+            server_status_peeked: Some(200),
+        };
+        for split in [1, 10, 12, 16] {
+            let (first, rest) = response.split_at(split);
+            assert_eq!(
+                read_commit_status_blocking(Read::chain(first, rest)).unwrap(),
+                expected
+            );
+            assert_eq!(
+                read_commit_status(AsyncReadExt::chain(first, rest))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+
+        let overlong = format!(
+            "HTTP/1.1 200 {}\r\n",
+            "x".repeat(MAX_FAULT_STATUS_LINE_BYTES as usize)
+        );
+        for invalid in [
+            b"HTTP/1.1 200".as_slice(),
+            b"HTTP/1.1 200 OK\r",
+            b"HTTP/1.1 2000 OK\r\n",
+            b"HTTP/1.1 500 Error\r\n",
+            overlong.as_bytes(),
+        ] {
+            assert_eq!(
+                read_commit_status_blocking(invalid).unwrap_err().code,
+                "PostCommitDropUnconfirmed"
+            );
+            assert_eq!(
+                read_commit_status(invalid).await.unwrap_err().code,
+                "PostCommitDropUnconfirmed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_commit_response_drop_rejects_non_200_eof_and_slow_fragments() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -3365,6 +3548,16 @@ mod tests {
                     .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
                     .await;
             }
+            // Each fragment arrives within the timeout, the whole line does not.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            assert!(sock.read(&mut buf).await.unwrap() > 0);
+            for part in [b"HTTP/1.1 2".as_slice(), b"0", b"0", b" OK\r\n"] {
+                if sock.write_all(part).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         });
 
         let endpoint = ExpressEndpointConfig::new("http", "us-east-1", "use1-az4", "rustfs.local")
@@ -3372,7 +3565,7 @@ mod tests {
             .with_transport_override(format!("http://{addr}"))
             .unwrap();
         let iam = ExpressCredentials::new("AKIAADMIN", "secret-admin", None).unwrap();
-        let client = S3ExpressClient::new(endpoint, iam, Duration::from_secs(5)).unwrap();
+        let mut client = S3ExpressClient::new(endpoint, iam, Duration::from_secs(5)).unwrap();
         let session = ExpressSessionCredentials::new(
             "data--use1-az4--x-s3",
             None,
@@ -3417,6 +3610,21 @@ mod tests {
             .expect_err("HTTP 500 must fail PostCommitResponseDrop");
         assert_eq!(http500_err.code, "PostCommitDropUnconfirmed");
 
-        let _ = server.await;
+        client.request_timeout = Duration::from_millis(250);
+        let slow_err = client
+            .put_object(
+                "data--use1-az4--x-s3",
+                "obj",
+                b"payload".to_vec(),
+                &session,
+                &ExpressPutOptions {
+                    stream_fault: ExpressStreamFaultHook::PostCommitResponseDrop,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("slow fragments must not reset the request deadline");
+        assert_eq!(slow_err.code, "Timeout");
+        server.await.unwrap();
     }
 }

@@ -176,6 +176,124 @@ impl ExpressObjectLocator {
     }
 }
 
+/// Read-only resolver output for CHAOS-06. RUSTFS_EXPRESS_LOCATE_CMD must
+/// resolve S3CHAOS_BUCKET/S3CHAOS_KEY from the committed directory index on
+/// S3CHAOS_NODE, independently of the runner's disk inspection. Return one
+/// JSON object with rawEtag, the two committed segmentAttemptIds in order,
+/// and drives (parity + 1 ExpressObjectLocator records, each with its own
+/// drive UUID, erasure index and manifestSha256). Never infer the object from
+/// a count of xl.meta files on a drive.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ExpressBitrotPlacement {
+    raw_etag: String,
+    pub segment_attempt_ids: [String; 2],
+    pub drives: Vec<ExpressObjectLocator>,
+}
+
+impl ExpressBitrotPlacement {
+    pub fn validate_for_write(
+        &self,
+        bucket: &str,
+        key: &str,
+        etag: &str,
+        payload: &[u8],
+    ) -> Result<()> {
+        use crate::protocol::clients::s3_express::{
+            crc64nvme_base64, parse_directory_bucket_zone, sha256_hex,
+        };
+
+        let first = self
+            .drives
+            .first()
+            .context("CHAOS-06 missing drive proof")?;
+        let proof = &first.shard_proof;
+        ensure!(
+            !etag.trim().is_empty()
+                && self.raw_etag == etag
+                && first.bucket == bucket
+                && first.object_key == key
+                && proof.availability_zone == parse_directory_bucket_zone(bucket)?
+                && proof.logical_length == payload.len() as u64
+                && proof.expected_object_sha256 == sha256_hex(payload)
+                && proof.expected_crc64nvme == crc64nvme_base64(payload)
+                && proof.segment_count == 2,
+            "CHAOS-06 resolver did not identify the committed probe"
+        );
+        ensure!(
+            self.drives.len() == proof.exceed_parity_shard_count()? as usize,
+            "CHAOS-06 requires exactly parity + 1 drive proofs"
+        );
+        for attempt in &self.segment_attempt_ids {
+            validate_non_nil_uuid(attempt, "attemptId")?;
+        }
+        let mut drives = BTreeSet::new();
+        let mut positions = BTreeSet::new();
+        for locator in &self.drives {
+            locator.validate()?;
+            let shard = &locator.shard_proof;
+            ensure!(
+                drives.insert(Uuid::parse_str(&locator.drive_uuid)?)
+                    && positions.insert(shard.erasure_index),
+                "CHAOS-06 duplicate drive or erasure position"
+            );
+            // Only these three fields may differ across the same object's set.
+            let mut expected = first.clone();
+            expected.drive_uuid.clone_from(&locator.drive_uuid);
+            expected.shard_proof.erasure_index = shard.erasure_index;
+            expected
+                .shard_proof
+                .manifest_sha256
+                .clone_from(&shard.manifest_sha256);
+            ensure!(
+                locator == &expected,
+                "CHAOS-06 conflicting object generation or placement across drives"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct BitrotObservation {
+    pub baseline: String,
+    pub observed: String,
+    pub activated_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// A watchdog may restore the first drive while later faults are still arming.
+/// All targeted shards must have changed and share the entire read window.
+pub(super) fn verify_bitrot_window(
+    observations: &[BitrotObservation],
+    expected: usize,
+    started: u64,
+    finished: u64,
+) -> Result<()> {
+    ensure!(
+        expected > 0 && observations.len() == expected && started <= finished,
+        "CHAOS-06 incomplete fault observations or non-monotonic read window"
+    );
+    for observation in observations {
+        ensure!(
+            observation.baseline != observation.observed,
+            "CHAOS-06 targeted shard digest did not change"
+        );
+        ensure!(
+            observation.activated_at_ms <= started && finished < observation.expires_at_ms,
+            "CHAOS-06 lease does not span the entire object read"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn is_bitrot_read_rejection(status: Option<u16>, code: &str) -> bool {
+    matches!(status, Some(500 | 503))
+        && matches!(
+            code.to_ascii_lowercase().as_str(),
+            "xminioreadquorum" | "xrustfsreadquorum" | "readquorum" | "bitrot" | "bitrotdetected"
+        )
+}
+
 /// Per-segment unversioned `xl.meta` payload read from RustFS's internal Express
 /// segment directory on a verified drive.
 #[derive(Debug, Clone, Copy)]
@@ -514,7 +632,7 @@ fn validate_non_nil_uuid(value: &str, field: &str) -> Result<Uuid> {
     Ok(parsed)
 }
 
-fn validate_sha256_hex(value: &str, field: &str) -> Result<()> {
+pub(super) fn validate_sha256_hex(value: &str, field: &str) -> Result<()> {
     ensure!(
         value.len() == 64
             && value
@@ -625,6 +743,103 @@ mod tests {
     }
 
     #[test]
+    fn bitrot_resolver_requires_the_current_write_and_distinct_consistent_drives() {
+        use crate::protocol::clients::s3_express::{crc64nvme_base64, sha256_hex};
+        let (_, _, _, _, mut first) = sample_two_segment_fixture();
+        let payload = vec![0x71; first.shard_proof.logical_length as usize];
+        first.shard_proof.expected_object_sha256 = sha256_hex(&payload);
+        first.shard_proof.expected_crc64nvme = crc64nvme_base64(&payload);
+        first.shard_proof.erasure_parity_shards = 1;
+        let mut second = first.clone();
+        second.drive_uuid = "cccccccc-cccc-cccc-cccc-cccccccccccc".into();
+        second.shard_proof.erasure_index = 1;
+        second.shard_proof.manifest_sha256 = "9".repeat(64);
+        let placement = ExpressBitrotPlacement {
+            raw_etag: "\"write-etag\"".into(),
+            segment_attempt_ids: [ATTEMPT_1.into(), ATTEMPT_2.into()],
+            drives: vec![first.clone(), second],
+        };
+        let validate = |p: &ExpressBitrotPlacement| {
+            p.validate_for_write(&first.bucket, &first.object_key, "\"write-etag\"", &payload)
+        };
+        validate(&placement).unwrap();
+        let mut wrong = placement.clone();
+        wrong.drives.clear();
+        assert!(validate(&wrong).is_err());
+        let mut wrong = placement.clone();
+        wrong.drives.pop();
+        assert!(validate(&wrong).is_err());
+        let mut wrong = placement.clone();
+        wrong.drives[1].drive_uuid.clone_from(&first.drive_uuid);
+        assert!(validate(&wrong).is_err());
+        let mut wrong = placement.clone();
+        wrong.drives[1].shard_proof.erasure_index = first.shard_proof.erasure_index;
+        assert!(validate(&wrong).is_err());
+        let mut wrong = placement.clone();
+        wrong.drives[1].content_gen += 1;
+        assert!(validate(&wrong).is_err());
+        let mut wrong = placement.clone();
+        wrong.drives[1].object_id = ATTEMPT_1.into();
+        assert!(validate(&wrong).is_err());
+        let mut wrong = placement.clone();
+        wrong.raw_etag = "\"earlier-write\"".into();
+        assert!(validate(&wrong).is_err());
+        let mut wrong = placement.clone();
+        for drive in &mut wrong.drives {
+            drive.object_key = "another-run/log.bin".into();
+        }
+        assert!(validate(&wrong).is_err());
+        let mut wrong = placement;
+        for drive in &mut wrong.drives {
+            drive.shard_proof.expected_object_sha256 = "0".repeat(64);
+        }
+        assert!(validate(&wrong).is_err());
+    }
+
+    #[test]
+    fn bitrot_requires_all_changed_shards_and_unexpired_leases_across_the_read() {
+        let mut observations = [
+            BitrotObservation {
+                baseline: "1".repeat(64),
+                observed: "2".repeat(64),
+                activated_at_ms: 1,
+                expires_at_ms: 20,
+            },
+            BitrotObservation {
+                baseline: "3".repeat(64),
+                observed: "4".repeat(64),
+                activated_at_ms: 10,
+                expires_at_ms: 30,
+            },
+        ];
+        verify_bitrot_window(&observations, 2, 10, 19).unwrap();
+        assert!(verify_bitrot_window(&observations, 2, 9, 12).is_err());
+        assert!(verify_bitrot_window(&observations, 2, 10, 20).is_err());
+        assert!(verify_bitrot_window(&observations, 2, 20, 20).is_err());
+        assert!(verify_bitrot_window(&observations, 2, 13, 12).is_err());
+        assert!(verify_bitrot_window(&observations[..1], 2, 10, 19).is_err());
+        observations[1].observed = observations[1].baseline.clone();
+        assert!(verify_bitrot_window(&observations, 2, 10, 19).is_err());
+    }
+
+    #[test]
+    fn bitrot_does_not_credit_unrelated_get_failures() {
+        assert!(is_bitrot_read_rejection(Some(500), "XMinioReadQuorum"));
+        assert!(is_bitrot_read_rejection(Some(503), "XRustFSReadQuorum"));
+        for (status, code) in [
+            (None, "Timeout"),
+            (Some(403), "AccessDenied"),
+            (Some(404), "NoSuchKey"),
+            (Some(403), "XMinioReadQuorum"),
+            (Some(500), "NotBitrot"),
+            (Some(503), "ServiceUnavailable"),
+            (Some(500), "InternalError"),
+        ] {
+            assert!(!is_bitrot_read_rejection(status, code));
+        }
+    }
+
+    #[test]
     fn locates_rustfs_internal_multi_segment_encrypted_layout() {
         let (path1, xl1, path2, xl2, locator) = sample_two_segment_fixture();
         let entries = [
@@ -657,6 +872,22 @@ mod tests {
             ".rustfs.sys/__rustfs_dir_internal__/{BUCKET_INSTANCE_ID}/{OBJECT_ID}/seg-00002/{ATTEMPT_2}/"
         )));
         assert_eq!(locator.shard_proof.exceed_parity_shard_count().unwrap(), 5);
+
+        let mut other = locator.clone();
+        other.drive_uuid = "cccccccc-cccc-cccc-cccc-cccccccccccc".into();
+        assert!(
+            locate_unversioned_express_shards(&other, &sample_format_json(), &entries).is_err()
+        );
+        let mut other = locator.clone();
+        other.object_id = ATTEMPT_1.into();
+        assert!(
+            locate_unversioned_express_shards(&other, &sample_format_json(), &entries).is_err()
+        );
+        let mut other = locator;
+        other.shard_proof.manifest_sha256 = "0".repeat(64);
+        assert!(
+            locate_unversioned_express_shards(&other, &sample_format_json(), &entries).is_err()
+        );
     }
 
     #[test]

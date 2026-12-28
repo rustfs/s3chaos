@@ -168,6 +168,29 @@ pub struct FaultTestConfig {
 }
 
 impl FaultTestConfig {
+    pub(crate) fn from_suite_env(suite: &crate::fault::suite::ResolvedFaultSuite) -> Result<Self> {
+        use crate::fault::express_scenarios::ExpressFaultBackend;
+
+        // The catalog backend is shared by both Express targets. Omitted
+        // parameters default to Kubernetes and must keep its context guards.
+        let ssh_only = !suite.scenarios.is_empty()
+            && suite.scenarios.iter().all(|scenario| {
+                scenario.execution_type == "express"
+                    && matches!(&scenario.params, FaultInjectionParameters::Express(params)
+                        if params.backend == ExpressFaultBackend::SshSpot)
+            });
+        if !ssh_only {
+            return Self::from_env();
+        }
+        Self::from_runtime_env(
+            |name| std::env::var(name).ok(),
+            ExpressFaultBackend::SshSpot.as_str().into(),
+            None,
+            String::new(),
+            String::new(),
+        )
+    }
+
     pub fn from_env() -> Result<Self> {
         let context = match std::env::var("S3CHAOS_TARGET_CONTEXT") {
             Ok(value) => {
@@ -200,6 +223,25 @@ impl FaultTestConfig {
 
         let storage_class = required_env(&get_env, "RUSTFS_FAULT_TEST_STORAGE_CLASS")?;
         let rustfs_image = required_env(&get_env, "RUSTFS_FAULT_TEST_SERVER_IMAGE")?;
+        Self::from_runtime_env(
+            get_env,
+            context,
+            expected_context,
+            storage_class,
+            rustfs_image,
+        )
+    }
+
+    fn from_runtime_env<F>(
+        get_env: F,
+        context: String,
+        expected_context: Option<String>,
+        storage_class: String,
+        rustfs_image: String,
+    ) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let namespace = env_or(
             &get_env,
             "RUSTFS_FAULT_TEST_NAMESPACE",
