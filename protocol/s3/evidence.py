@@ -654,11 +654,17 @@ def check_nodes(data, row, calls):
         bucket = data['bucket']
         key = 'multipart-sparse/zero-tail'
         part2_size = row.get('part2_size')
-        if (type(part2_size) is not int or part2_size <= 0 or row.get('part5_size') != 0
-                or row.get('parts_count') != 2 or row.get('uploaded_parts') != [2, 5]):
+        seed = data.get('seed')
+        if (type(part2_size) is not int or not 0 < part2_size <= 5 * 1024 * 1024
+                or row.get('part5_size') != 0 or row.get('parts_count') != 2
+                or row.get('uploaded_parts') != [2, 5] or type(seed) is not int):
             return False
         expected_range = f'bytes 0-{part2_size - 1}/{part2_size}'
         if row.get('part2_content_range') != expected_range:
+            return False
+        expected_part2_sha256 = checksum(Random(seed).randbytes(part2_size))
+        expected_part5_sha256 = checksum(b'')
+        if row.get('sha256') != expected_part2_sha256:
             return False
         creates = [(i, r) for i, r in enumerate(calls) if r['operation'] == 'create_multipart_upload']
         uploads = [(i, r) for i, r in enumerate(calls) if r['operation'] == 'upload_part']
@@ -667,12 +673,15 @@ def check_nodes(data, row, calls):
             return False
         create_idx, create = creates[0]
         complete_idx, complete = completes[0]
+        if create_idx != 0 or complete_idx != 3:
+            return False
         if (create['endpoint'] != first or create['http_status'] != 200 or create['outcome'] != 'acknowledged'
                 or create.get('params', {}).get('Bucket') != bucket or create.get('params', {}).get('Key') != key):
             return False
         upload_id = create.get('response', {}).get('UploadId')
         if not isinstance(upload_id, str) or not upload_id.strip():
             return False
+        expected_digests = {2: expected_part2_sha256, 5: expected_part5_sha256}
         uploaded_parts = {}
         for idx, r in uploads:
             if not (create_idx < idx < complete_idx):
@@ -683,7 +692,8 @@ def check_nodes(data, row, calls):
             if (r['http_status'] != 200 or r['outcome'] != 'acknowledged'
                     or params.get('Bucket') != bucket or params.get('Key') != key
                     or params.get('UploadId') != upload_id
-                    or part_num not in (2, 5) or part_num in uploaded_parts
+                    or part_num not in expected_digests or part_num in uploaded_parts
+                    or r.get('body_sha256') != expected_digests[part_num]
                     or not isinstance(part_etag, str) or not part_etag.strip('" ')):
                 return False
             uploaded_parts[part_num] = (r['endpoint'], part_etag)
@@ -705,33 +715,59 @@ def check_nodes(data, row, calls):
             (400, 'InvalidPart'), (400, 'InvalidPartNumber'),
             (400, 'InvalidArgument'), (400, 'InvalidRequest'), (416, 'InvalidRange'),
         }
+        expected_read_keys = {
+            ('get_object', None),
+            ('head_object', 2), ('get_object', 2),
+            ('head_object', 5), ('get_object', 5),
+            ('get_object', 1), ('get_object', 3), ('get_object', 999),
+        }
+        node_set = set(nodes)
         post_complete = calls[complete_idx + 1:]
+        grouped = {}
+        for r in post_complete:
+            params = r.get('params', {})
+            has_part = 'PartNumber' in params
+            part_num = params['PartNumber'] if has_part else None
+            if (r['endpoint'] not in node_set
+                    or params.get('Bucket') != bucket or params.get('Key') != key
+                    or (has_part and type(part_num) is not int)
+                    or (r['operation'], part_num) not in expected_read_keys):
+                return False
+            grouped.setdefault((r['endpoint'], r['operation'], part_num), []).append(r)
         for node in nodes:
-            node_calls = [r for r in post_complete if r['endpoint'] == node
-                          and r.get('params', {}).get('Bucket') == bucket
-                          and r.get('params', {}).get('Key') == key]
-            full_gets = [r for r in node_calls if r['operation'] == 'get_object' and 'PartNumber' not in r.get('params', {})]
-            if not any(r['http_status'] == 200 and r['outcome'] == 'acknowledged'
-                       and r.get('response', {}).get('ContentLength') == part2_size for r in full_gets):
+            full_gets = grouped.get((node, 'get_object', None), [])
+            if (not full_gets or not all(
+                r['http_status'] == 200 and r['outcome'] == 'acknowledged'
+                and r.get('response', {}).get('ContentLength') == part2_size
+                for r in full_gets
+            )):
                 return False
             for op in ('head_object', 'get_object'):
-                part2_reads = [r for r in node_calls if r['operation'] == op and r.get('params', {}).get('PartNumber') == 2]
-                if not any(r['http_status'] == 206 and r['outcome'] == 'acknowledged'
-                           and r.get('response', {}).get('ContentLength') == part2_size
-                           and r.get('response', {}).get('ContentRange') == expected_range
-                           and r.get('response', {}).get('PartsCount') == 2 for r in part2_reads):
+                part2_reads = grouped.get((node, op, 2), [])
+                if (not part2_reads or not all(
+                    r['http_status'] == 206 and r['outcome'] == 'acknowledged'
+                    and r.get('response', {}).get('ContentLength') == part2_size
+                    and r.get('response', {}).get('ContentRange') == expected_range
+                    and r.get('response', {}).get('PartsCount') == 2
+                    for r in part2_reads
+                )):
                     return False
-                part5_reads = [r for r in node_calls if r['operation'] == op and r.get('params', {}).get('PartNumber') == 5]
-                if not any(r['http_status'] == 200 and r['outcome'] == 'acknowledged'
-                           and r.get('response', {}).get('ContentLength') == 0
-                           and r.get('response', {}).get('ContentRange') is None
-                           and r.get('response', {}).get('PartsCount') == 2 for r in part5_reads):
+                part5_reads = grouped.get((node, op, 5), [])
+                if (not part5_reads or not all(
+                    r['http_status'] == 200 and r['outcome'] == 'acknowledged'
+                    and r.get('response', {}).get('ContentLength') == 0
+                    and r.get('response', {}).get('ContentRange') is None
+                    and r.get('response', {}).get('PartsCount') == 2
+                    for r in part5_reads
+                )):
                     return False
             for missing in (1, 3, 999):
-                rejected = [r for r in node_calls if r['operation'] == 'get_object'
-                            and r.get('params', {}).get('PartNumber') == missing]
-                if not any(r['outcome'] == 'rejected'
-                           and (r['http_status'], r.get('code')) in missing_part_errors for r in rejected):
+                rejected = grouped.get((node, 'get_object', missing), [])
+                if (not rejected or not all(
+                    r['outcome'] == 'rejected'
+                    and (r['http_status'], r.get('code')) in missing_part_errors
+                    for r in rejected
+                )):
                     return False
         return True
     if name == 'delete-preconditions/mismatch-preserved':

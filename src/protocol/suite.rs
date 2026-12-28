@@ -708,6 +708,7 @@ mod tests {
 
         let external = resolve_example("oidc-keycloak.yaml");
         for id in [
+            "oidc-config-update-preservation",
             "oidc-console-login",
             "oidc-console-isolation",
             "oidc-console-distributed",

@@ -54,7 +54,6 @@ struct ServerInfoPayload {
 
 #[derive(Debug, Deserialize)]
 struct OidcConfigEnvelope {
-    #[serde(default)]
     providers: Vec<ProtocolOidcProviderConfig>,
 }
 
@@ -328,6 +327,13 @@ impl RustfsAdminClient {
             .await?;
         let envelope: OidcConfigEnvelope = serde_json::from_slice(&response)
             .map_err(|_| ProtocolAdminError::protocol("InvalidOidcConfigResponse"))?;
+        if envelope
+            .providers
+            .iter()
+            .any(|provider| provider.provider_id.trim().is_empty())
+        {
+            return Err(ProtocolAdminError::protocol("InvalidOidcConfigResponse"));
+        }
         Ok(envelope.providers)
     }
 
@@ -698,7 +704,8 @@ mod tests {
             atomic::{AtomicU8, Ordering},
         };
 
-        // 0 = absent in GET, 1 = still present in GET, 2 = GET returns 500
+        // 0 = absent in GET, 1 = still present in GET, 2 = GET returns 500,
+        // 3 = GET returns {}, 4 = GET returns empty body, 5 = GET returns empty provider_id
         let mode = Arc::new(AtomicU8::new(0));
         let get_mode = mode.clone();
         let app = Router::new()
@@ -721,6 +728,13 @@ mod tests {
                             1 => (
                                 StatusCode::OK,
                                 r#"{"providers":[{"provider_id":"temp-provider","enabled":true,"display_name":"Temp","config_url":"https://idp.example/.well-known/openid-configuration","client_id":"cid"}]}"#,
+                            )
+                                .into_response(),
+                            3 => (StatusCode::OK, r#"{}"#).into_response(),
+                            4 => (StatusCode::OK, "").into_response(),
+                            5 => (
+                                StatusCode::OK,
+                                r#"{"providers":[{"provider_id":"   ","enabled":true}]}"#,
                             )
                                 .into_response(),
                             _ => (
@@ -752,8 +766,15 @@ mod tests {
         )
         .expect("admin client");
 
-        // Case 1: 400 InvalidRequest + GET confirms absent -> Ok(())
+        // Case 1: 400 InvalidRequest + GET confirms absent with explicit {"providers":[]} -> Ok(())
         mode.store(0, Ordering::SeqCst);
+        assert!(
+            client
+                .get_oidc_config()
+                .await
+                .expect("empty providers list must be valid")
+                .is_empty()
+        );
         client
             .delete_oidc_provider_config("temp-provider")
             .await
@@ -776,6 +797,24 @@ mod tests {
             .expect_err("400 InvalidRequest when GET lookup fails must preserve original error");
         assert_eq!(lookup_failed.status, Some(400));
         assert_eq!(lookup_failed.code, "InvalidRequest");
+
+        // Cases 4-6: malformed 200 GET responses ({}, empty body, blank provider_id) must fail
+        // get_oidc_config and must NOT confirm absence on 400 InvalidRequest.
+        for malformed_mode in [3, 4, 5] {
+            mode.store(malformed_mode, Ordering::SeqCst);
+            let bad_get = client
+                .get_oidc_config()
+                .await
+                .expect_err("malformed GET /oidc/config must fail");
+            assert_eq!(bad_get.code, "InvalidOidcConfigResponse");
+
+            let bad_delete = client
+                .delete_oidc_provider_config("temp-provider")
+                .await
+                .expect_err("400 InvalidRequest with malformed GET must not assume absent");
+            assert_eq!(bad_delete.status, Some(400));
+            assert_eq!(bad_delete.code, "InvalidRequest");
+        }
 
         server.abort();
     }

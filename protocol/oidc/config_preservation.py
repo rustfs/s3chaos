@@ -10,7 +10,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from protocol.cross_node import require
+from protocol.cross_node import SmokeFailure, require
 from protocol.data_smoke import now
 
 ADMIN_OIDC_CONFIG_PATH = '/rustfs/admin/v3/oidc/config'
@@ -97,7 +97,7 @@ def find_provider(providers, provider_id):
     return None
 
 
-def verify_oidc_config_preservation(admin, provider_id, issuer_base):
+def verify_oidc_config_preservation(admin, provider_id, issuer_base, *, report=None):
     """Create a disposable OIDC provider, apply a partial update, verify field preservation, and clean up."""
     base = issuer_base.rstrip('/')
     config_url = f'{base}/.well-known/openid-configuration'
@@ -127,6 +127,11 @@ def verify_oidc_config_preservation(admin, provider_id, issuer_base):
     for field in PRESERVED_FIELDS:
         require(field not in partial, f'partial update payload must omit {field}')
 
+    outcome = report if report is not None else {}
+    outcome['provider_id'] = provider_id
+    outcome['cleanup'] = 'not_run'
+    primary_error = None
+    cleanup_error = None
     try:
         admin.put_provider(provider_id, initial)
         before = find_provider(admin.get_config(), provider_id)
@@ -151,11 +156,23 @@ def verify_oidc_config_preservation(admin, provider_id, issuer_base):
             expected_issuer=expected_issuer,
             expected_hide_from_ui=expected_hide_from_ui,
         )
+    except Exception as exc:
+        primary_error = exc
     finally:
-        admin.delete_provider(provider_id)
+        try:
+            admin.delete_provider(provider_id)
+            remaining = find_provider(admin.get_config(), provider_id)
+            require(remaining is None, f'disposable OIDC provider {provider_id} remained after cleanup')
+            outcome['cleanup'] = 'passed'
+        except Exception as exc:
+            cleanup_error = exc
+            outcome['cleanup'] = 'failed'
+            outcome['cleanup_error'] = f'{type(exc).__name__}: {exc}'
 
-    remaining = find_provider(admin.get_config(), provider_id)
-    require(remaining is None, f'disposable OIDC provider {provider_id} remained after cleanup')
+    if primary_error is not None:
+        raise primary_error
+    if cleanup_error is not None:
+        raise cleanup_error
     return {
         'provider_id': provider_id,
         'preserved_fields': list(PRESERVED_FIELDS),
@@ -197,9 +214,22 @@ class RustfsOidcAdminClient:
     def get_config(self):
         status_code, raw = self._signed_request('GET', ADMIN_OIDC_CONFIG_PATH)
         require(status_code == 200, f'GET {ADMIN_OIDC_CONFIG_PATH} returned HTTP {status_code}')
-        data = json.loads(raw.decode('utf-8')) if raw else {}
-        providers = data.get('providers', [])
+        require(bool(raw and raw.strip()), 'GET /oidc/config returned empty response body')
+        try:
+            data = json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SmokeFailure(f'GET /oidc/config returned invalid JSON: {exc}') from exc
+        require(isinstance(data, dict), 'GET /oidc/config response must be a JSON object')
+        require('providers' in data, 'GET /oidc/config response missing required providers list')
+        providers = data['providers']
         require(isinstance(providers, list), 'GET /oidc/config providers must be a list')
+        for index, entry in enumerate(providers):
+            require(isinstance(entry, dict), f'GET /oidc/config providers[{index}] must be an object')
+            provider_id = entry.get('provider_id')
+            require(
+                isinstance(provider_id, str) and bool(provider_id.strip()),
+                f'GET /oidc/config providers[{index}] missing valid provider_id',
+            )
         return providers
 
     def put_provider(self, provider_id, payload):
@@ -237,7 +267,8 @@ def main(argv=None):
         require(access_key and secret_key, 'explicit admin credentials required')
         client = RustfsOidcAdminClient(args.endpoint, args.region, access_key, secret_key, session_token)
         provider_id = f's3chaos-oidc-preserve-{run_id[:12]}'
-        result = verify_oidc_config_preservation(client, provider_id, args.issuer)
+        report['provider_id'] = provider_id
+        result = verify_oidc_config_preservation(client, provider_id, args.issuer, report=report)
         report.update(result, status='passed')
     except Exception as exc:
         report['error'] = f'{type(exc).__name__}: {exc}'

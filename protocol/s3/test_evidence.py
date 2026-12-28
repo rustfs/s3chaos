@@ -765,57 +765,51 @@ class EvidenceTests(unittest.TestCase):
         wrong_error_code[4]['response']['Errors'][0]['Code'] = 'AccessDenied'
         self.assertFalse(check_nodes(data, dict(name='delete-preconditions/mismatch-preserved'), wrong_error_code))
 
+        sparse_nodes = NODES
+        sparse_seed = 17
+        sparse_data = dict(endpoints=sparse_nodes, bucket=bucket, seed=sparse_seed)
         sparse_key = 'multipart-sparse/zero-tail'
         upload_id = 'upload-sparse-1'
+        part2_digest = checksum(Random(sparse_seed).randbytes(320))
+        part5_digest = checksum(b'')
         sparse_calls = [
-            call(nodes[0], 'create_multipart_upload',
+            call(sparse_nodes[0], 'create_multipart_upload',
                  params=dict(Bucket=bucket, Key=sparse_key),
                  response=dict(UploadId=upload_id)),
-            call(nodes[0], 'upload_part',
+            call(sparse_nodes[0], 'upload_part',
                  params=dict(Bucket=bucket, Key=sparse_key, UploadId=upload_id, PartNumber=2),
+                 body_sha256=part2_digest,
                  response=dict(ETag='"etag-part-2"')),
-            call(nodes[-1], 'upload_part',
+            call(sparse_nodes[-1], 'upload_part',
                  params=dict(Bucket=bucket, Key=sparse_key, UploadId=upload_id, PartNumber=5),
+                 body_sha256=part5_digest,
                  response=dict(ETag='"etag-part-5"')),
-            call(nodes[-1], 'complete_multipart_upload',
+            call(sparse_nodes[-1], 'complete_multipart_upload',
                  params=dict(Bucket=bucket, Key=sparse_key, UploadId=upload_id, MultipartUpload={'Parts': [
                      {'PartNumber': 2, 'ETag': '"etag-part-2"'},
                      {'PartNumber': 5, 'ETag': '"etag-part-5"'},
                  ]}),
                  response=dict(ETag='"etag-complete-2"')),
-            call(nodes[0], 'get_object', params=dict(Bucket=bucket, Key=sparse_key),
-                 response=dict(ContentLength=320)),
-            call(nodes[-1], 'get_object', params=dict(Bucket=bucket, Key=sparse_key),
-                 response=dict(ContentLength=320)),
-            call(nodes[0], 'head_object', http_status=206, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
-                 response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
-            call(nodes[0], 'get_object', http_status=206, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
-                 response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
-            call(nodes[-1], 'head_object', http_status=206, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
-                 response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
-            call(nodes[-1], 'get_object', http_status=206, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
-                 response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
-            call(nodes[0], 'head_object', http_status=200, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
-                 response=dict(ContentLength=0, PartsCount=2)),
-            call(nodes[0], 'get_object', http_status=200, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
-                 response=dict(ContentLength=0, PartsCount=2)),
-            call(nodes[-1], 'head_object', http_status=200, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
-                 response=dict(ContentLength=0, PartsCount=2)),
-            call(nodes[-1], 'get_object', http_status=200, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
-                 response=dict(ContentLength=0, PartsCount=2)),
-            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=1)),
-            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=3)),
-            call(nodes[0], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=999)),
-            call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=1)),
-            call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=3)),
-            call(nodes[-1], 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
-                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=999)),
         ]
+        for node in sparse_nodes:
+            sparse_calls.extend([
+                call(node, 'get_object', params=dict(Bucket=bucket, Key=sparse_key),
+                     response=dict(ContentLength=320)),
+                call(node, 'head_object', http_status=206, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
+                     response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
+                call(node, 'get_object', http_status=206, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
+                     response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=2)),
+                call(node, 'head_object', http_status=200, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
+                     response=dict(ContentLength=0, PartsCount=2)),
+                call(node, 'get_object', http_status=200, params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
+                     response=dict(ContentLength=0, PartsCount=2)),
+                call(node, 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
+                     params=dict(Bucket=bucket, Key=sparse_key, PartNumber=1)),
+                call(node, 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
+                     params=dict(Bucket=bucket, Key=sparse_key, PartNumber=3)),
+                call(node, 'get_object', http_status=400, outcome='rejected', code='InvalidPart',
+                     params=dict(Bucket=bucket, Key=sparse_key, PartNumber=999)),
+            ])
         sparse_row = dict(
             name='multipart-sparse/upload-and-part-reads',
             uploaded_parts=[2, 5],
@@ -823,12 +817,76 @@ class EvidenceTests(unittest.TestCase):
             part2_size=320,
             part5_size=0,
             part2_content_range='bytes 0-319/320',
+            sha256=part2_digest,
         )
-        self.assertTrue(check_nodes(data, sparse_row, sparse_calls))
+        self.assertTrue(check_nodes(sparse_data, sparse_row, sparse_calls))
+
+        def sparse_complete(calls, *, data_override=None, row_override=None):
+            row = dict(sparse_row, status='passed', request_start=0, request_end=len(calls))
+            if row_override:
+                row.update(row_override)
+            report = dict(case='s3-multipart-sparse', endpoints=sparse_nodes, bucket=bucket,
+                          seed=sparse_seed, checks=[row])
+            if data_override:
+                report.update(data_override)
+            recorded, history = recording(report, calls, entries=[dict(Key=sparse_key)])
+            return complete_checks(recorded, history)
+
+        self.assertTrue(sparse_complete(sparse_calls))
+
+        # Missing or mismatched upload body_sha256 on part 2 or part 5 (or wrong seed/row sha256) must fail.
+        for label, idx, digest in [
+            ('part5-non-empty', 2, checksum(b'X')),
+            ('part5-missing', 2, None),
+            ('part2-wrong-payload', 1, checksum(b'wrong')),
+            ('part2-missing', 1, None),
+        ]:
+            mutated = deepcopy(sparse_calls)
+            if digest is None:
+                mutated[idx].pop('body_sha256', None)
+            else:
+                mutated[idx]['body_sha256'] = digest
+            with self.subTest(bad_upload_digest=label):
+                self.assertFalse(check_nodes(sparse_data, sparse_row, mutated))
+                self.assertFalse(sparse_complete(mutated))
+        self.assertFalse(sparse_complete(sparse_calls, data_override=dict(seed=99)))
+        self.assertFalse(sparse_complete(sparse_calls, row_override=dict(sha256=checksum(b'other'))))
+
+        # Contradictory reads in the SAME history (keeping the expected receipt and adding a conflicting one)
+        # must fail closed for missing parts, part 2, part 5, and full object GETs.
+        contradictions = [
+            ('part1-200-alongside-400', call(sparse_nodes[0], 'get_object', http_status=200, outcome='acknowledged',
+                                             params=dict(Bucket=bucket, Key=sparse_key, PartNumber=1),
+                                             response=dict(ContentLength=320))),
+            ('part2-get-wrong-range', call(sparse_nodes[0], 'get_object', http_status=206, outcome='acknowledged',
+                                           params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
+                                           response=dict(ContentLength=320, ContentRange='bytes 0-1/320', PartsCount=2))),
+            ('part2-head-wrong-parts-count', call(sparse_nodes[-1], 'head_object', http_status=206, outcome='acknowledged',
+                                                  params=dict(Bucket=bucket, Key=sparse_key, PartNumber=2),
+                                                  response=dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=5))),
+            ('part5-get-non-empty', call(sparse_nodes[0], 'get_object', http_status=200, outcome='acknowledged',
+                                         params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
+                                         response=dict(ContentLength=1, PartsCount=2))),
+            ('part5-head-unexpected-range', call(sparse_nodes[-1], 'head_object', http_status=200, outcome='acknowledged',
+                                                 params=dict(Bucket=bucket, Key=sparse_key, PartNumber=5),
+                                                 response=dict(ContentLength=0, ContentRange='bytes 0-0/320', PartsCount=2))),
+            ('full-get-wrong-length', call(sparse_nodes[0], 'get_object', http_status=200, outcome='acknowledged',
+                                           params=dict(Bucket=bucket, Key=sparse_key),
+                                           response=dict(ContentLength=319))),
+            ('unexpected-part4-get', call(sparse_nodes[0], 'get_object', http_status=200, outcome='acknowledged',
+                                          params=dict(Bucket=bucket, Key=sparse_key, PartNumber=4),
+                                          response=dict(ContentLength=0))),
+        ]
+        for label, extra in contradictions:
+            mutated = deepcopy(sparse_calls) + [extra]
+            with self.subTest(contradictory_read=label):
+                self.assertFalse(check_nodes(sparse_data, sparse_row, mutated))
+                self.assertFalse(sparse_complete(mutated))
+
         # Changing part 5's UploadId must fail qualification.
         wrong_upload_id = deepcopy(sparse_calls)
         wrong_upload_id[2]['params']['UploadId'] = 'upload-other'
-        self.assertFalse(check_nodes(data, sparse_row, wrong_upload_id))
+        self.assertFalse(check_nodes(sparse_data, sparse_row, wrong_upload_id))
         # Changing completion parts from [2, 5] to [1, 5], reversing order, or altering ETag must fail.
         for label, bad_parts in [
             ('part-1-and-5', [{'PartNumber': 1, 'ETag': '"etag-part-2"'}, {'PartNumber': 5, 'ETag': '"etag-part-5"'}]),
@@ -838,7 +896,7 @@ class EvidenceTests(unittest.TestCase):
             mutated = deepcopy(sparse_calls)
             mutated[3]['params']['MultipartUpload']['Parts'] = bad_parts
             with self.subTest(bad_complete_parts=label):
-                self.assertFalse(check_nodes(data, sparse_row, mutated))
+                self.assertFalse(check_nodes(sparse_data, sparse_row, mutated))
         # Non-200 or wrong Bucket/Key on create/upload/complete must fail qualification.
         for idx, edit in [
             (0, dict(http_status=500, outcome='rejected')),
@@ -849,26 +907,26 @@ class EvidenceTests(unittest.TestCase):
             mutated = deepcopy(sparse_calls)
             mutated[idx].update(edit)
             with self.subTest(bad_lifecycle_index=idx, edit=edit):
-                self.assertFalse(check_nodes(data, sparse_row, mutated))
+                self.assertFalse(check_nodes(sparse_data, sparse_row, mutated))
         # Missing HEAD receipt on one endpoint must fail closed.
-        self.assertFalse(check_nodes(data, sparse_row, [c for i, c in enumerate(sparse_calls) if i != 6]))
-        # Missing GET receipt for 0-byte tail on second endpoint must fail closed.
-        self.assertFalse(check_nodes(data, sparse_row, [c for i, c in enumerate(sparse_calls) if i != 13]))
+        self.assertFalse(check_nodes(sparse_data, sparse_row, [c for i, c in enumerate(sparse_calls) if i != 5]))
+        # Missing GET receipt for 0-byte tail on last endpoint must fail closed.
+        self.assertFalse(check_nodes(sparse_data, sparse_row, [c for i, c in enumerate(sparse_calls) if i != 4 + 3 * 8 + 4]))
         # Wrong ContentRange / ContentLength / PartsCount or unexpected ContentRange on Part 5 must fail closed.
         for idx, bad_resp in [
-            (6, dict(ContentLength=320, ContentRange='bytes 0-1/320', PartsCount=2)),
-            (7, dict(ContentLength=319, ContentRange='bytes 0-319/320', PartsCount=2)),
-            (8, dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=5)),
-            (10, dict(ContentLength=0, ContentRange='bytes 0-0/320', PartsCount=2)),
-            (11, dict(ContentLength=1, PartsCount=2)),
+            (5, dict(ContentLength=320, ContentRange='bytes 0-1/320', PartsCount=2)),
+            (6, dict(ContentLength=319, ContentRange='bytes 0-319/320', PartsCount=2)),
+            (4 + 8 + 1, dict(ContentLength=320, ContentRange='bytes 0-319/320', PartsCount=5)),
+            (7, dict(ContentLength=0, ContentRange='bytes 0-0/320', PartsCount=2)),
+            (8, dict(ContentLength=1, PartsCount=2)),
         ]:
             mutated = deepcopy(sparse_calls)
             mutated[idx]['response'] = bad_resp
             with self.subTest(bad_response_index=idx):
-                self.assertFalse(check_nodes(data, sparse_row, mutated))
+                self.assertFalse(check_nodes(sparse_data, sparse_row, mutated))
         # Missing-part rejection with AccessDenied (instead of InvalidPart/InvalidPartNumber/InvalidRange) must fail.
         for bad_code in ('AccessDenied', 'NoSuchKey', ''):
             mutated = deepcopy(sparse_calls)
-            mutated[14]['code'] = bad_code
+            mutated[9]['code'] = bad_code
             with self.subTest(bad_missing_part_code=bad_code):
-                self.assertFalse(check_nodes(data, sparse_row, mutated))
+                self.assertFalse(check_nodes(sparse_data, sparse_row, mutated))

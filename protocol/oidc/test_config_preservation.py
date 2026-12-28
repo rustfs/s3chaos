@@ -1,6 +1,10 @@
 """Unit tests for OIDC config update field preservation qualification check."""
 
 from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -9,14 +13,17 @@ from protocol.tables.smoke import SmokeFailure
 
 
 class FakeOidcAdmin:
-    def __init__(self, *, drop_field=None, fail_initial_put_after_persist=False):
+    def __init__(self, *, drop_field=None, fail_initial_put_after_persist=False, retain_on_delete=False):
         self.providers = {}
         self.drop_field = drop_field
         self.fail_initial_put_after_persist = fail_initial_put_after_persist
+        self.retain_on_delete = retain_on_delete
         self.puts = []
         self.deletes = []
+        self.gets = 0
 
     def get_config(self):
+        self.gets += 1
         return list(self.providers.values())
 
     def put_provider(self, provider_id, payload):
@@ -48,7 +55,8 @@ class FakeOidcAdmin:
 
     def delete_provider(self, provider_id):
         self.deletes.append(provider_id)
-        self.providers.pop(provider_id, None)
+        if not self.retain_on_delete:
+            self.providers.pop(provider_id, None)
 
 
 class OidcConfigPreservationTests(unittest.TestCase):
@@ -139,6 +147,116 @@ class OidcConfigPreservationTests(unittest.TestCase):
             self.assertEqual(headers['x-amz-content-sha256'], expected_digest)
             auth = headers.get('authorization', '')
             self.assertIn('x-amz-content-sha256', auth, f'{req.get_method()} did not sign x-amz-content-sha256')
+
+    def test_get_config_requires_explicit_providers_array_with_valid_ids(self):
+        class FakeResponse:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        client = cp.RustfsOidcAdminClient('http://127.0.0.1:9000', 'us-east-1', 'ak', 'sk')
+
+        # Passing controls: explicit empty list and list with valid provider_id.
+        with patch.object(cp, 'urlopen', return_value=FakeResponse(200, b'{"providers":[]}')):
+            self.assertEqual(client.get_config(), [])
+        with patch.object(
+            cp,
+            'urlopen',
+            return_value=FakeResponse(200, b'{"providers":[{"provider_id":"oidc-1"}]}'),
+        ):
+            self.assertEqual(client.get_config(), [{'provider_id': 'oidc-1'}])
+
+        for label, body in (
+            ('empty-object', b'{}'),
+            ('empty-body', b''),
+            ('null-providers', b'{"providers":null}'),
+            ('object-providers', b'{"providers":{}}'),
+            ('non-object-entry', b'{"providers":["oidc-1"]}'),
+            ('missing-provider-id', b'{"providers":[{}]}'),
+            ('blank-provider-id', b'{"providers":[{"provider_id":"   "}]}'),
+            ('invalid-json', b'{bad'),
+        ):
+            with self.subTest(malformed=label):
+                with patch.object(cp, 'urlopen', return_value=FakeResponse(200, body)):
+                    with self.assertRaises(SmokeFailure):
+                        client.get_config()
+
+        # Malformed GET after a no-op DELETE must fail cleanup rather than report cleanup=passed.
+        for label, cleanup_get_body in (('empty-object', b'{}'), ('empty-body', b'')):
+            with self.subTest(cleanup_malformed=label):
+                stored = {}
+
+                def fake_urlopen(request, timeout=None, *, bad_body=cleanup_get_body):
+                    method = request.get_method()
+                    if method == 'PUT':
+                        pid = request.full_url.rsplit('/', 1)[-1]
+                        payload = json.loads(request.data.decode('utf-8'))
+                        prev = stored.get(pid, {})
+                        stored[pid] = {**prev, **payload, 'provider_id': pid}
+                        return FakeResponse(200, b'{}')
+                    if method == 'DELETE':
+                        # Retain provider even though DELETE returned 204.
+                        return FakeResponse(204, b'')
+                    if len(stored) and request.get_method() == 'GET':
+                        if getattr(fake_urlopen, 'after_delete', False):
+                            return FakeResponse(200, bad_body)
+                        return FakeResponse(200, json.dumps({'providers': list(stored.values())}).encode('utf-8'))
+                    return FakeResponse(200, b'{"providers":[]}')
+
+                def wrapped_urlopen(request, timeout=None):
+                    if request.get_method() == 'DELETE':
+                        fake_urlopen.after_delete = True
+                    return fake_urlopen(request, timeout=timeout)
+
+                fake_urlopen.after_delete = False
+                report = {}
+                with patch.object(cp, 'urlopen', side_effect=wrapped_urlopen):
+                    with self.assertRaises(SmokeFailure):
+                        cp.verify_oidc_config_preservation(
+                            client,
+                            'temp-oidc-malformed',
+                            'https://idp.example/realms/ci',
+                            report=report,
+                        )
+                self.assertEqual(report['provider_id'], 'temp-oidc-malformed')
+                self.assertEqual(report['cleanup'], 'failed')
+                self.assertIn('cleanup_error', report)
+
+    def test_main_records_provider_id_and_independent_cleanup_outcome_on_assertion_failure(self):
+        for retain_on_delete, expected_cleanup in ((False, 'passed'), (True, 'failed')):
+            with self.subTest(retain_on_delete=retain_on_delete):
+                admin = FakeOidcAdmin(drop_field='issuer', retain_on_delete=retain_on_delete)
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    env = {'AWS_ACCESS_KEY_ID': 'ak', 'AWS_SECRET_ACCESS_KEY': 'sk'}
+                    with (
+                        patch.dict(os.environ, env, clear=False),
+                        patch.object(cp, 'RustfsOidcAdminClient', return_value=admin),
+                    ):
+                        rc = cp.main(['--endpoint', 'http://127.0.0.1:9000', '--output', tmpdir])
+                    summary_path = next(Path(tmpdir).glob('*/summary.json'))
+                    report = json.loads(summary_path.read_text(encoding='utf-8'))
+
+                self.assertEqual(rc, 1)
+                self.assertEqual(report['status'], 'failed')
+                self.assertTrue(report.get('provider_id', '').startswith('s3chaos-oidc-preserve-'))
+                self.assertEqual(admin.deletes, [report['provider_id']])
+                # Two GETs during assertion phase + one GET inside cleanup verification.
+                self.assertEqual(admin.gets, 3)
+                self.assertIn('issuer', report.get('error', ''))
+                self.assertEqual(report['cleanup'], expected_cleanup)
+                if retain_on_delete:
+                    self.assertIn('remained after cleanup', report.get('cleanup_error', ''))
+                else:
+                    self.assertNotIn('cleanup_error', report)
 
 
 if __name__ == '__main__':

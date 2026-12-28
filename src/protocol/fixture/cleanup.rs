@@ -2475,6 +2475,107 @@ mod tests {
         assert!(reloaded.pending_cleanup().next().is_none());
     }
 
+    #[tokio::test]
+    async fn oidc_cleanup_keeps_resource_pending_on_malformed_get_config_and_cleans_on_empty_list()
+    {
+        use crate::protocol::clients::admin::RustfsAdminClient;
+        use crate::protocol::credentials::{AdminCredentials, SecretString};
+        use axum::{
+            Router,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{delete, get},
+        };
+        use std::sync::atomic::AtomicU8;
+
+        // 0 = {}, 1 = empty body, 2 = blank provider_id, 3 = valid {"providers":[]}
+        let mode = Arc::new(AtomicU8::new(0));
+        let get_mode = mode.clone();
+        let app = Router::new()
+            .route(
+                "/rustfs/admin/v3/oidc/config/{id}",
+                delete(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/rustfs/admin/v3/oidc/config",
+                get(move || {
+                    let current = get_mode.load(Ordering::SeqCst);
+                    async move {
+                        match current {
+                            0 => (StatusCode::OK, "{}").into_response(),
+                            1 => (StatusCode::OK, "").into_response(),
+                            2 => (
+                                StatusCode::OK,
+                                r#"{"providers":[{"provider_id":"   ","enabled":true}]}"#,
+                            )
+                                .into_response(),
+                            _ => (StatusCode::OK, r#"{"providers":[]}"#).into_response(),
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve axum");
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            ResourceRegistry::create(dir.path(), "run", fingerprint()).expect("registry");
+        let created = registry
+            .plan(
+                ResourceKind::OidcProvider,
+                "oidc-malformed-cleanup",
+                "case",
+                Vec::new(),
+            )
+            .expect("created provider");
+        registry
+            .transition(&created.id, ResourceState::Creating, None)
+            .expect("creating");
+        registry
+            .transition(&created.id, ResourceState::Created, None)
+            .expect("created");
+
+        let admin = RustfsAdminClient::new(
+            format!("http://{addr}"),
+            "us-east-1",
+            AdminCredentials {
+                access_key: SecretString::new("test-access").expect("ak"),
+                secret_key: SecretString::new("test-secret").expect("sk"),
+                session_token: None,
+            },
+        )
+        .expect("admin client");
+
+        for malformed_mode in [0, 1, 2] {
+            mode.store(malformed_mode, Ordering::SeqCst);
+            let mut reloaded = ResourceRegistry::load(dir.path()).expect("reloaded registry");
+            let report =
+                cleanup_registered_resources(&mut reloaded, &admin, &FakeS3::default()).await;
+            assert!(
+                !report.succeeded,
+                "malformed GET /oidc/config mode {malformed_mode} must not mark cleanup succeeded"
+            );
+            assert_eq!(reloaded.pending_cleanup().count(), 1);
+            assert_ne!(reloaded.resources[0].state, ResourceState::Cleaned);
+        }
+
+        // Passing control: explicit {"providers":[]} confirms absence and marks Cleaned.
+        mode.store(3, Ordering::SeqCst);
+        let mut reloaded = ResourceRegistry::load(dir.path()).expect("reloaded registry");
+        let report = cleanup_registered_resources(&mut reloaded, &admin, &FakeS3::default()).await;
+        server.abort();
+
+        assert!(report.succeeded, "{report:?}");
+        assert!(reloaded.pending_cleanup().next().is_none());
+        assert_eq!(reloaded.resources[0].state, ResourceState::Cleaned);
+    }
+
     fn external_identity_coordinates() -> ProtocolExternalIdentityCoordinates {
         ProtocolExternalIdentityCoordinates {
             provider: "keycloak".to_string(),
