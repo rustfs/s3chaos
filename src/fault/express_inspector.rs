@@ -179,7 +179,7 @@ impl ExpressObjectLocator {
 /// Read-only resolver output for CHAOS-06. RUSTFS_EXPRESS_LOCATE_CMD must
 /// resolve S3CHAOS_BUCKET/S3CHAOS_KEY from the committed directory index on
 /// S3CHAOS_NODE, independently of the runner's disk inspection. Return one
-/// JSON object with rawEtag, the two committed segmentAttemptIds in order,
+/// JSON object with rawEtag, segmentAttemptIds ordered by segment ID (0, 1),
 /// and drives (parity + 1 ExpressObjectLocator records, each with its own
 /// drive UUID, erasure index and manifestSha256). Never infer the object from
 /// a count of xl.meta files on a drive.
@@ -345,8 +345,8 @@ pub fn expected_segment_dir(
     validate_non_nil_uuid(bucket_instance_id, "bucketInstanceId")?;
     validate_non_nil_uuid(object_id, "objectId")?;
     ensure!(
-        segment_id >= 1 && segment_id as usize <= MAX_EXPRESS_SEGMENTS,
-        "express segment_id {segment_id} out of range 1..={MAX_EXPRESS_SEGMENTS}"
+        (segment_id as usize) < MAX_EXPRESS_SEGMENTS,
+        "express segment_id {segment_id} out of range 0..{MAX_EXPRESS_SEGMENTS}"
     );
     validate_non_nil_uuid(attempt_id, "attemptId")?;
     Ok(format!(
@@ -393,14 +393,14 @@ pub fn parse_internal_segment_xl_meta_path(
     })?;
     ensure!(
         seg_digits.len() == 5 && seg_digits.bytes().all(|b| b.is_ascii_digit()),
-        "segment component {seg_part:?} must use zero-padded 5-digit formatting (seg-00001)"
+        "segment component {seg_part:?} must use zero-padded 5-digit formatting (seg-00000)"
     );
     let segment_id: u32 = seg_digits
         .parse()
         .with_context(|| format!("invalid segment number in {seg_part:?}"))?;
     ensure!(
-        segment_id >= 1 && segment_id as usize <= MAX_EXPRESS_SEGMENTS,
-        "segment id {segment_id} out of range"
+        (segment_id as usize) < MAX_EXPRESS_SEGMENTS,
+        "segment id {segment_id} out of range 0..{MAX_EXPRESS_SEGMENTS}"
     );
     Ok((
         bucket_instance_id.to_string(),
@@ -479,10 +479,10 @@ pub fn locate_unversioned_express_shards(
     let mut total_ciphertext_bytes = 0u64;
 
     for (expected_idx, entry) in ordered.into_iter().enumerate() {
-        let expected_segment_id = (expected_idx + 1) as u32;
+        let expected_segment_id = expected_idx as u32;
         ensure!(
             entry.segment_id == expected_segment_id && seen_segments.insert(entry.segment_id),
-            "express segments must be contiguous 1..={}; found unexpected segment_id {}",
+            "express segments must be contiguous 0..{}; found unexpected segment_id {}",
             locator.shard_proof.segment_count,
             entry.segment_id
         );
@@ -699,18 +699,18 @@ mod tests {
         let xl2 =
             crate::fault::xl2_inspector::test_unversioned_fixture(&nil_id, Some(data_dir_2), &[1]);
         let path1 =
-            expected_segment_xl_meta_path(BUCKET_INSTANCE_ID, OBJECT_ID, 1, ATTEMPT_1).unwrap();
+            expected_segment_xl_meta_path(BUCKET_INSTANCE_ID, OBJECT_ID, 0, ATTEMPT_1).unwrap();
         let path2 =
-            expected_segment_xl_meta_path(BUCKET_INSTANCE_ID, OBJECT_ID, 2, ATTEMPT_2).unwrap();
+            expected_segment_xl_meta_path(BUCKET_INSTANCE_ID, OBJECT_ID, 1, ATTEMPT_2).unwrap();
         let entries = [
             ExpressSegmentXl2Entry {
-                segment_id: 1,
+                segment_id: 0,
                 attempt_id: ATTEMPT_1,
                 relative_xl_meta_path: &path1,
                 xl_meta_bytes: &xl1,
             },
             ExpressSegmentXl2Entry {
-                segment_id: 2,
+                segment_id: 1,
                 attempt_id: ATTEMPT_2,
                 relative_xl_meta_path: &path2,
                 xl_meta_bytes: &xl2,
@@ -844,13 +844,13 @@ mod tests {
         let (path1, xl1, path2, xl2, locator) = sample_two_segment_fixture();
         let entries = [
             ExpressSegmentXl2Entry {
-                segment_id: 1,
+                segment_id: 0,
                 attempt_id: ATTEMPT_1,
                 relative_xl_meta_path: &path1,
                 xl_meta_bytes: &xl1,
             },
             ExpressSegmentXl2Entry {
-                segment_id: 2,
+                segment_id: 1,
                 attempt_id: ATTEMPT_2,
                 relative_xl_meta_path: &path2,
                 xl_meta_bytes: &xl2,
@@ -866,10 +866,10 @@ mod tests {
         assert_eq!(located.ciphertext_bytes, 2_048);
         assert_eq!(located.relative_shard_paths.len(), 2);
         assert!(located.relative_shard_paths[0].starts_with(&format!(
-            ".rustfs.sys/__rustfs_dir_internal__/{BUCKET_INSTANCE_ID}/{OBJECT_ID}/seg-00001/{ATTEMPT_1}/"
+            ".rustfs.sys/__rustfs_dir_internal__/{BUCKET_INSTANCE_ID}/{OBJECT_ID}/seg-00000/{ATTEMPT_1}/"
         )));
         assert!(located.relative_shard_paths[1].starts_with(&format!(
-            ".rustfs.sys/__rustfs_dir_internal__/{BUCKET_INSTANCE_ID}/{OBJECT_ID}/seg-00002/{ATTEMPT_2}/"
+            ".rustfs.sys/__rustfs_dir_internal__/{BUCKET_INSTANCE_ID}/{OBJECT_ID}/seg-00001/{ATTEMPT_2}/"
         )));
         assert_eq!(locator.shard_proof.exceed_parity_shard_count().unwrap(), 5);
 
@@ -891,6 +891,48 @@ mod tests {
     }
 
     #[test]
+    fn segment_ids_are_zero_based_and_bounded_by_the_segment_count_limit() {
+        for (id, component) in [(0, "seg-00000"), (9_999, "seg-09999")] {
+            let path = expected_segment_xl_meta_path(BUCKET_INSTANCE_ID, OBJECT_ID, id, ATTEMPT_1)
+                .unwrap();
+            assert!(path.contains(&format!("/{component}/")));
+            assert_eq!(parse_internal_segment_xl_meta_path(&path).unwrap().2, id);
+        }
+        let path = format!(
+            "{EXPRESS_INTERNAL_ROOT}/{BUCKET_INSTANCE_ID}/{OBJECT_ID}/seg-10000/{ATTEMPT_1}/xl.meta"
+        );
+        assert!(parse_internal_segment_xl_meta_path(&path).is_err());
+        assert!(expected_segment_dir(BUCKET_INSTANCE_ID, OBJECT_ID, 10_000, ATTEMPT_1).is_err());
+    }
+
+    #[test]
+    fn rejects_a_manifest_starting_at_segment_one_even_when_its_digest_matches() {
+        let (_, xl1, _, xl2, mut locator) = sample_two_segment_fixture();
+        let path1 =
+            expected_segment_xl_meta_path(BUCKET_INSTANCE_ID, OBJECT_ID, 1, ATTEMPT_1).unwrap();
+        let path2 =
+            expected_segment_xl_meta_path(BUCKET_INSTANCE_ID, OBJECT_ID, 2, ATTEMPT_2).unwrap();
+        let entries = [
+            ExpressSegmentXl2Entry {
+                segment_id: 1,
+                attempt_id: ATTEMPT_1,
+                relative_xl_meta_path: &path1,
+                xl_meta_bytes: &xl1,
+            },
+            ExpressSegmentXl2Entry {
+                segment_id: 2,
+                attempt_id: ATTEMPT_2,
+                relative_xl_meta_path: &path2,
+                xl_meta_bytes: &xl2,
+            },
+        ];
+        locator.shard_proof.manifest_sha256 = compute_segments_manifest_sha256(&entries);
+        let err = locate_unversioned_express_shards(&locator, &sample_format_json(), &entries)
+            .expect_err("segment zero is missing");
+        assert!(err.to_string().contains("contiguous 0..2"));
+    }
+
+    #[test]
     fn stops_cleanly_on_unrelated_public_path_unknown_xl_meta_or_smaller_ciphertext() {
         let (path1, xl1, path2, xl2, mut locator) = sample_two_segment_fixture();
 
@@ -898,13 +940,13 @@ mod tests {
         let wrong_path = "data--use1-az4--x-s3/appends/log.bin/xl.meta";
         let wrong_entries = [
             ExpressSegmentXl2Entry {
-                segment_id: 1,
+                segment_id: 0,
                 attempt_id: ATTEMPT_1,
                 relative_xl_meta_path: wrong_path,
                 xl_meta_bytes: &xl1,
             },
             ExpressSegmentXl2Entry {
-                segment_id: 2,
+                segment_id: 1,
                 attempt_id: ATTEMPT_2,
                 relative_xl_meta_path: &path2,
                 xl_meta_bytes: &xl2,
@@ -920,13 +962,13 @@ mod tests {
         let garbage = b"UNKNOWN-LAYOUT-BYTES";
         let bad_meta_entries = [
             ExpressSegmentXl2Entry {
-                segment_id: 1,
+                segment_id: 0,
                 attempt_id: ATTEMPT_1,
                 relative_xl_meta_path: &path1,
                 xl_meta_bytes: garbage,
             },
             ExpressSegmentXl2Entry {
-                segment_id: 2,
+                segment_id: 1,
                 attempt_id: ATTEMPT_2,
                 relative_xl_meta_path: &path2,
                 xl_meta_bytes: &xl2,
@@ -943,13 +985,13 @@ mod tests {
         too_large.shard_proof.logical_length = 4_096;
         let valid_entries = [
             ExpressSegmentXl2Entry {
-                segment_id: 1,
+                segment_id: 0,
                 attempt_id: ATTEMPT_1,
                 relative_xl_meta_path: &path1,
                 xl_meta_bytes: &xl1,
             },
             ExpressSegmentXl2Entry {
-                segment_id: 2,
+                segment_id: 1,
                 attempt_id: ATTEMPT_2,
                 relative_xl_meta_path: &path2,
                 xl_meta_bytes: &xl2,

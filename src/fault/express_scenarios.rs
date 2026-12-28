@@ -3443,7 +3443,7 @@ async fn execute_live_express_scenario(
 
                 let mut segments = Vec::new();
                 for (idx, attempt) in placement.segment_attempt_ids.iter().enumerate() {
-                    let id = (idx + 1) as u32;
+                    let id = idx as u32;
                     let path = expected_segment_xl_meta_path(
                         &drive.bucket_instance_id,
                         &drive.object_id,
