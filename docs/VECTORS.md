@@ -15,7 +15,7 @@ python -m protocol.vectors.lifecycle \
   --endpoint "$NODE_1" --endpoint "$NODE_2" --endpoint "$NODE_3" --endpoint "$NODE_4" > lifecycle.json
 python -m unittest protocol.vectors.test_smoke protocol.vectors.test_recall protocol.vectors.test_lifecycle \
   protocol.vectors.test_qualification protocol.vectors.test_quality protocol.vectors.test_lance_evidence \
-  protocol.vectors.test_activity protocol.vectors.test_recovery protocol.vectors.test_storage \
+  protocol.vectors.test_activity protocol.vectors.test_faults protocol.vectors.test_recovery protocol.vectors.test_storage \
   protocol.vectors.test_interruptions protocol.vectors.test_quota_rankings protocol.vectors.test_accounts \
   protocol.vectors.test_cluster protocol.vectors.test_compaction protocol.vectors.test_rebuild protocol.vectors.test_index_release
 ```
@@ -90,6 +90,135 @@ overlap, that each expected rejection has its precise service error and that the
 ownership and absence. Continuation tokens stay in memory. The digest of the next request binds each
 continuation to its page. A missing required overlap or a text build that has already finished fails the case.
 Logical deletion alone does not prove physical reclamation.
+
+## Kubernetes fault and recovery cases
+
+Use the [built-in controller](../fault/vector_controller.py) from the SDK environment above.
+Select one case at a time. Domain, profile and release runs omit these explicit cases.
+The client needs `kubectl`, access to the cluster DNS and Pod ports, and storage for evidence
+outside the tenant. Set `RUSTFS_FAULT_TEST_EXPECTED_CONTEXT`, `RUSTFS_FAULT_TEST_NAMESPACE` and
+`RUSTFS_FAULT_TEST_TENANT`. Set `NODE_1` through `NODE_4` to direct origins such as
+`http://pod-0.headless.lab.svc.cluster.local:9000`.
+
+Use four isolated StatefulSet-managed Pods in one tenant. The namespace must have the label
+`app.kubernetes.io/managed-by=s3chaos` and the annotation `rustfs.com/fault-test-tenant` naming the Tenant.
+The controller checks the Tenant UID, `rustfs.tenant` label, Pod names, subdomains, readiness, images and
+the literal `RUSTFS_S3VECTORS_MAINTENANCE_ENABLE` setting on each `rustfs` container. Give the client read
+access to namespaces, Tenants and Pods, and allow Pod evictions for restart cases. Evictions use UID
+preconditions and respect the disruption budget.
+
+```bash
+CASE=vectors-pod-restart
+python -m protocol.qualification doctor --case "$CASE"
+python -m protocol.qualification run --case "$CASE"
+python -m protocol.qualification inspect --case "$CASE" "$RUN_DIR"
+```
+
+Use the run directory printed by `run` as `RUN_DIR`. The worker creates tagged buckets and indexes and
+verifies ownership before removal. The two disconnect cases require HTTP 100 Continue. HTTPS uses
+the default trust store or `AWS_CA_BUNDLE`.
+
+| Case | Workload and verification |
+| --- | --- |
+| `vectors-pod-restart` | Evict the receiving Pod after acknowledged writes. Overwrite, insert and delete on peers, sample the outage again and check the winner of concurrent writes after replacement. |
+| `vectors-page-restart` | Save query and list cursors, evict their source, change unread rows and check revocation. Compare resumed snapshots and a fresh 137-neighbor search. |
+| `vectors-commit-loss`, `vectors-delete-loss` | Send a signed batch and close the client connection after sending the complete body. Resolve each unknown key on peers and repeat the identical request. |
+| `vectors-build-restart` | Evict during a BUILDING field over 8,193 rows. Check the retained field, 409 on a second update, concurrent mutations, the build checkpoint and batch progress, ACTIVE, search terms and field removal. |
+| `vectors-publication` | Interrupt a text-enabled PutVectors at `SdkCandidatePrepared`. Match the actual failed SDK request ID to the candidate and commit, replace the Pod and check rows, text and hybrid scores before retrying. |
+| `vectors-retire-restart` | Observe pending retirement and old files, restart the owner, reuse the names and reject the old cursor. Verify physical reclamation and the new data and tags. |
+| `vectors-volume-full`, `vectors-volume-io` | Inject ENOSPC or EIO. Measure writable drives around PutVectors and verify readback, retry, backfill, manifest references, shard sizes and quota usage after recovery. |
+| `vectors-kms-outage`, `vectors-kms-revocation` | Force cold key calls for reads, writes and maintenance. Check 503 or 403, successful backfill, failed-write isolation, retry and the key on stored objects. |
+| `vectors-rolling` | Upgrade one member at a time. Compare catalog versions and check the original sessions, policies, encryption and data through names and ARNs. |
+| `vectors-restore` | Export and reload the fixture schema, policy and complete row sets through the SDK. Verify an independent tenant, fresh sessions, key access and destination versions. |
+
+### Native Catalog test images
+
+The last nine cases need `pods/exec` and RustFS's Unix-only native Catalog test worker. The
+[protocol used here](https://github.com/rustfs/rustfs/blob/d56eac3e4161f27d8b77a5b4325328048f126e94/rustfs/src/startup_entrypoint/catalog_worker.rs)
+is part of the RustFS library test binary. Use compatible Linux builds for the cluster architecture.
+The [image recipe](../fault/images/vector-test.Dockerfile) expects the worker in a separate build
+context. With `RUSTFS_SOURCE` pointing to the RustFS checkout, run these commands from s3chaos.
+
+```bash
+worker_dir=$(mktemp -d)
+(
+  cd "$RUSTFS_SOURCE"
+  python3 scripts/e2e_catalog_worker.py build --profile release
+  cp "$(jq -r .worker_path "${CARGO_TARGET_DIR:-target}/release/rustfs-catalog-worker.json")" "$worker_dir/catalog-worker"
+)
+docker buildx build --load --target worker --build-context catalog="$worker_dir" \
+  -f fault/images/vector-test.Dockerfile -t vector-worker:test .
+docker buildx build --load --target kms -f fault/images/vector-test.Dockerfile -t vector-kms:test .
+```
+
+Use the worker entrypoint with the regular RustFS server environment, including `RUSTFS_VOLUMES`,
+`RUSTFS_TABLE_CATALOG_BACKING=object` and `RUSTFS_S3VECTORS_ENABLE=true`. Give UID 10001 access to the data
+volume. Provide `RUSTFS_CATALOG_WORKER_NODE_ID` through `valueFrom.fieldRef.fieldPath: metadata.uid`
+and `RUSTFS_CATALOG_WORKER_NONCE` from a Kubernetes Secret containing 32 to 256 random printable
+characters. The worker uses a private socket. The [Pod helper](../fault/vector_probe.py) reads its nonce
+inside the container. Use a fresh worker deployment for independent trials when its native request or
+session budget is exhausted.
+
+Enable maintenance on the first Pod for build, retirement and KMS tests. Allow up to 1,260 one-second
+polls for a lease and subsequent scan. Retirement can take 45 minutes. Use a single four-drive
+erasure set with one dedicated mount per Pod, for example `/data0`, for retirement, volume and KMS
+trials. Match the direct DNS hosts in the server's volume list. The retirement controller checks
+pending records and remaining XL metadata on all four drives. The build controller checks the
+persisted build ID, manifest versions and completed batches, including the final ACTIVE publication.
+
+### Volume faults
+
+Use Chaos Mesh with IOChaos in the tenant namespace. Grant create, get and delete on IOChaos,
+enable `RUSTFS_QUOTA_V2=true` and set `RUSTFS_STORAGE_CLASS_STANDARD=EC:2`. Use the same mount path
+on every Pod. Allow quota administration and a short scanner cycle on the test tenant.
+Set `S3CHAOS_VECTOR_FAILED_DRIVES=1` for three writable drives or `2` for two. Run each case with
+both settings. The controller brackets the SDK operation with independent write and fsync probes.
+The error count measures failed probes. The IOChaos expires after 120 seconds and cleanup checks
+its run label and UID. After recovery, the worker checks the retained manifest references, reads
+XL2 metadata and shard lengths, verifies text backfill, measures usage under a temporary 64 MiB
+hard quota and removes the quota.
+
+### KMS faults
+
+Use the [disposable Moto endpoint](../fault/vector_kms.py) in an isolated Pod named `vector-kms`
+with container `kms`, labels `app.kubernetes.io/managed-by=s3chaos` and `app.kubernetes.io/name=vector-kms`,
+and a same-namespace ClusterIP service on port 5000. Preserve Pod source IPs. Give the service
+and RustFS Pods disposable test credentials for the emulator only. Keep its endpoint private.
+Create an enabled test key with `aws --endpoint-url "$TEST_KMS_URL" kms create-key --query KeyMetadata.Arn --output text`
+in the test region and set `S3CHAOS_VECTOR_KMS_KEY_ARN` to the returned ARN.
+
+Set `RUSTFS_KMS_ENABLE=true`, `RUSTFS_KMS_BACKEND=aws`, `RUSTFS_KMS_AWS_REGION`,
+`RUSTFS_KMS_AWS_ENDPOINT_URL=http://vector-kms:5000`, `RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS=true`
+and `RUSTFS_KMS_ENABLE_CACHE=false` on these isolated workers. Keep the test key and endpoint
+exclusive to one run. Enable maintenance only on the first Pod. For example, use one singleton
+StatefulSet and one three-member StatefulSet with the same four RustFS volume endpoints. The third
+and fourth Pods issue the read and write. The controller samples actual provider calls between requests, associates
+them by source Pod and stores the provider request IDs separately from the SDK IDs.
+Faults expire after 180 seconds. Recovery requires a successful DescribeKey and SDK readback.
+The second Pod starts the backfill while key calls from the other three are blocked.
+
+### Rolling upgrade and logical restore
+
+Grant STS AssumeRole and configure `S3CHAOS_VECTOR_KMS_KEY_ARN` on the client. Provide a working
+default key for AES256 and access to the explicit test key. Each deployment needs a dedicated
+mount per member. The cases exercise plain, AES256 and explicit KMS indexes, policy denial and
+a 900-second scoped session.
+
+* Rolling upgrade requires permission to read and patch the four-replica StatefulSet. Set
+  `S3CHAOS_VECTOR_UPGRADE_IMAGE` to a compatible native worker image pinned by SHA-256 digest.
+  Use `OnDelete` and suspend any external reconciliation of the image. The controller changes
+  the template once, then evicts each member and waits for readiness. The target keeps the new
+  template. A failed run can leave members on different images.
+* Restore uses two direct origins in the source followed by two in another namespace in the same
+  context, region and account. Set `S3CHAOS_VECTOR_DEST_NAMESPACE` and `S3CHAOS_VECTOR_DEST_TENANT`.
+  Both tenants must be managed by s3chaos and use independent storage. The export covers the
+  known fixture definitions and rows. Source cursors remain valid only at the source.
+
+Inspect `configuration`, `resources`, `requests`, `mutations` and `checks` in `result.json`.
+[Offline replay](../protocol/vectors/faults.py) rebuilds the request bodies and expected values
+and checks controller timing against SDK receipts. A missed window is `inconclusive`, an absent
+capability is `not_covered` and incorrect data or unconfirmed cleanup fails the case.
+Run `python -m unittest fault.test_vector_controller protocol.vectors.test_faults` for offline tests.
 
 ## Isolated restart and KMS recovery
 

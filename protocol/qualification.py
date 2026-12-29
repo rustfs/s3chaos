@@ -294,6 +294,9 @@ def complete(case, data, history, *, scheduled=True, root=None):
                 and all(r["request_id"] and r["retries"] == 0 and r["http_status"] in r["expected_status"]
                         and r["outcome"] in ("rejected", "acknowledged") for r in history))
     # Only dispatch to the fixed set of workers above. Each worker validates its own receipts.
+    if case.get("domain") == "vectors" and case.get("profile") == "fault":
+        from protocol.vectors import faults
+        return data["case"] == key and faults.complete(data)
     if key.startswith("vectors-") and key[8:] in VECTOR_WORKERS:
         module = "compaction" if key in ("vectors-compaction-control", "vectors-rebuild") else key[8:].replace("-", "_")
         worker = import_module("protocol.vectors." + module)
@@ -464,7 +467,7 @@ def review(case, path, exit_code=None, *, running=False, document=None):
         json.dumps(evidence, allow_nan=False)
         if running:
             return {"status": "running", **evidence}
-        if data.get("status") in ("inconclusive", "timeout", "interrupted", "cleanup_failed"):
+        if data.get("status") in ("inconclusive", "not_covered", "timeout", "interrupted", "cleanup_failed"):
             return {"status": data["status"], **evidence}
         if exit_code not in (None, 0) or data.get("status") == "failed":
             status = "failed"
