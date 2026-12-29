@@ -72,10 +72,15 @@ class Dataset:
         return row
 
 
+def latency_percentiles(latencies):
+    times = sorted(latencies)
+    return {f"p{p}": times[math.ceil(p*len(times)/100)-1] if len(times) >= need else None
+            for p, need in [(50, 30), (95, 200), (99, 1000)]}
+
+
 def summarize(samples, seconds, minimum):
     good = [s for s in samples if "recall_at_k" in s]
     timeouts = sum(bool(s.get("timeout")) for s in samples)
-    times = sorted(s["latency_ms"] for s in good)
     n = len(samples)
     result = {"count": n, "success": len(good), "errors": n - len(good), "timeouts": timeouts,
               "error_rate": (n-len(good))/n, "timeout_rate": timeouts/n,
@@ -86,8 +91,7 @@ def summarize(samples, seconds, minimum):
         mean = math.fsum(recalls)/len(recalls)
         result.update(mean_recall=mean, minimum_recall=min(recalls),
                       passed=len(good) == n and mean >= minimum,
-                      latency_ms={f"p{p}": times[math.ceil(p*len(times)/100)-1] if len(times) >= need else None
-                                  for p, need in [(50, 30), (95, 200), (99, 1000)]})
+                      latency_ms=latency_percentiles(s["latency_ms"] for s in good))
     return result
 
 

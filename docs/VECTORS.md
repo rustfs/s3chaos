@@ -383,6 +383,25 @@ the committed catalog version or exclude every fallback. `checks.physical-reclam
 the old bucket was removed before teardown. Low recall, missing index evidence, abnormal process exits
 and a retained old bucket fail the run after independent checks have collected their evidence.
 
+## Bilingual full-text and hybrid search quality
+
+`vectors-hybrid-quality` runs on explicit selection with four direct origins in `NODE_1` through `NODE_4`. The standalone command accepts one or more `--endpoint` options or `S3CHAOS_ENDPOINT`. Grant the test account permission to create, tag, inspect and remove a temporary bucket and index, write the corpus and read it with GetVectors and QueryVectors. The worker verifies ownership before cleanup.
+
+```bash
+python -m protocol.vectors.hybrid_quality --plan
+python -m protocol.vectors.hybrid_quality --endpoint "$NODE_1" --queries 4 > hybrid.json
+python -m protocol.qualification run --case vectors-hybrid-quality
+python -m protocol.qualification inspect --case vectors-hybrid-quality "$RUN_DIR"
+```
+
+The [fixed corpus and relevance grades](../protocol/vectors/hybrid_quality.py) cover a product identifier, an error code, a name, a two-word query, Chinese weather terms and a query without relevant documents. Each of seven probes runs vector search, title and title-plus-body BM25, and both text variants combined with the vector. These controlled terms have explicit token boundaries. Each field uses the matching English or Chinese analyzer. For AX17 and 雨, the guide ranks third in each field and first by summed relevance. The check computes the per-field BM25 reference with k1 = 1.2 and b = 0.75, Euclidean distances, and RustFS reciprocal rank fusion with one-based ranks and a constant of 60. It checks keys, order, applicable scores and distances, and metadata on every response.
+
+Each of the 35 workloads starts with one untimed query that omits both projection flags. The worker then measures all four combinations of `returnScores` and `returnMetadata` in round-robin endpoint order. The default four samples per combination require 595 queries including warmups. Use `--queries` from 1 to 1,000, at least one per endpoint, in complete batches of `--concurrency` (1 to 4). Concurrent requests in a batch must overlap. The plan reports the query count before running. At 1,000 samples per combination the worker issues 140,035 queries and keeps each response in memory for replay.
+
+Read `checks.quality.result` by language, mode and field count. nDCG@2 uses gain `2^grade - 1` and logarithmic rank discounts. Unjudged probes have null nDCG and are counted separately from graded probes that returned no rows. The exact hit rate counts probes with the complete term sequence in the title or body of a returned document. Every workload records keys, grades through `checks.plan`, request IDs, sample counts, successful queries per second and nearest-rank P50/P95/P99. The SDK request intervals determine latency and the wall-clock window from first start to last completion, including gaps between batches. Percentiles require 30/200/1,000 samples respectively. A failed request stops the trial and preserves the request history. Inspection recomputes rankings, scores, throughput and percentiles from the recorded responses and request receipts.
+
+The report describes this seven-document fixture. Save the RustFS and S3Chaos revisions, topology, maintenance settings and server metrics alongside the report. The physical text execution path stays unverified in SDK results. Compare equal workloads using RustFS `rustfs_vector_query_text_total`, `rustfs_vector_query_text_rows_scanned_total` and `rustfs_vector_query_bytes_read_total` to distinguish scans from inverted-index reads.
+
 ## Search quality and index evidence
 
 ```bash
