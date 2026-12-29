@@ -196,6 +196,32 @@ for up to 390 one-second waits. Set `S3CHAOS_VECTOR_EXTENDED_LEASE=1` to allow u
 recovery, covering a 900-second worker lease and one discovery interval with jitter. The worker reads the
 original continuation before entering this extended window. Each wait ends as soon as ACTIVE is observed.
 
+## Scored query recovery across a member restart
+
+```bash
+python -m protocol.vectors.query_recovery --binary "$RUSTFS_BINARY" > vectors-query-recovery.json
+```
+
+`vectors-query-recovery` starts four private RustFS processes on loopback. Each document contains
+one occurrence of the search term. Field length and Euclidean distance increase together, giving
+both full-text and hybrid searches a known order. A control traversal records 100 results followed
+by 28 results for each mode, including their metadata, BM25 scores and applicable distances and
+fusion scores.
+
+- Obtain both first pages on member 0, then terminate that process with SIGKILL. Two peers submit
+  overlapping requests to overwrite one pending row, insert two matches and delete another pending
+  row. Both writes must succeed. The remaining peer checks every key and the complete listing.
+- Restart the same member and verify the deployment, disks and process IDs. Deny QueryVectors by
+  bucket policy and require HTTP 403 on both continuations. Restore access, resume on a peer and
+  repeat on the restarted member. Each response must match the original second page exactly.
+- Check the acknowledged updates on every member and search the current snapshot. Recreate the
+  bucket and index under their original names with new ownership tags and different metadata.
+  Fresh traversals must succeed and both original continuations must return HTTP 400. The worker
+  checks that the test finished within the 900-second token lifetime.
+
+The offline inspector replays the SDK request digests, process transitions and result checks.
+Reports omit the opaque tokens. This case covers one process failure while retaining write quorum.
+
 ## Reads and writes during compaction
 
 ```bash

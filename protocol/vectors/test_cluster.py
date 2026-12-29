@@ -46,7 +46,7 @@ class ClusterCatalog(AccountCatalog):
                     maintenance=maintenance)
 
     def stop(self, members, abrupt):
-        self.offline = abrupt
+        self.offline = abrupt and len(members) > 1
         stopped = [dict(member=i, pid=self.pids[i], returncode=-9 if abrupt else 0) for i in members]
         now = time.time_ns()
         return dict(start_ns=now-1, stopped_ns=now, members=stopped)
@@ -106,8 +106,8 @@ class ClusterCatalog(AccountCatalog):
                     path="/"+operation, node=host.endpoint, body_sha256=digest(**params), **storage)
 
 
-def archive(backend_type=ClusterCatalog):
-    data = dict(case=cluster.CASE, status="failed", binary_sha256="f"*64)
+def archive(backend_type=ClusterCatalog, scenario=cluster):
+    data = dict(case=scenario.CASE, status="failed", binary_sha256="f"*64)
     sdk = boto3.Session(aws_access_key_id="fixture", aws_secret_access_key="fixture", region_name="us-east-1")
     with redirect_stderr(io.StringIO()), ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -120,12 +120,12 @@ def archive(backend_type=ClusterCatalog):
         response = SimpleNamespace(status_code=200, request=request)
 
         def exercise(a):
-            cluster.exercise(a, backend)
+            scenario.exercise(a, backend)
             data["private_disks_removed"] = True
 
         with patch("protocol.oidc.access.signed", return_value=nullcontext(response)), patch.object(
                 boto3, "client", backend.client), patch.object(interruptions, "crash", backend.crash):
-            activity.run(nodes, data, cluster.PREFIX, exercise, cluster.complete, observe_unavailable=True)
+            activity.run(nodes, data, scenario.PREFIX, exercise, scenario.complete, observe_unavailable=True)
     return json.loads(json.dumps(data))
 
 
