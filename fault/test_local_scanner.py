@@ -68,6 +68,20 @@ def drop_certificate(frame, bucket):
 
 
 class ScannerRestartTests(unittest.TestCase):
+    def test_scanner_reads_only_signed_v5_detail_on_management(self):
+        with (patch.dict(scanner.os.environ, AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture-secret"),
+              patch.object(scanner.http.client, "HTTPConnection") as connect):
+            connection = connect.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b"{}"
+            for route in ("dataUsage", "account/usage"):
+                scanner.admin("127.0.0.1:9001", route)
+                connect.assert_called_with("127.0.0.1:9001", timeout=10)
+                sent = connection.request.call_args
+                self.assertEqual(sent.args, ("GET", f"/rustfs/admin/v5/{route}?view=DETAIL"))
+                self.assertIn("Authorization", sent.kwargs["headers"])
+
     def test_qualification_replays_fault_and_timeline_even_if_worker_claims_success(self):
         cases = qualification.catalog()
         case = cases["scanner-restart"]
@@ -254,7 +268,7 @@ class ScannerRestartTests(unittest.TestCase):
 
         def fake_admin(_address, route):
             events.append(route)
-            return usage if route == "datausageinfo" else account
+            return usage if route == "dataUsage" else account
 
         def fake_monotonic():
             events.append("monotonic")
@@ -264,7 +278,7 @@ class ScannerRestartTests(unittest.TestCase):
         with (patch.object(scanner, "admin", side_effect=fake_admin),
               patch.object(scanner.time, "monotonic", side_effect=fake_monotonic)):
             scanner.sample("localhost", expected["written"], stamps.append)
-        self.assertEqual(events, ["datausageinfo", "accountinfo", "monotonic", "datausageinfo"])
+        self.assertEqual(events, ["dataUsage", "account/usage", "monotonic", "dataUsage"])
         self.assertEqual(stamps, [55.25])
 
     def test_sidecar_race_is_not_an_account_regression(self):
