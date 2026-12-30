@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from protocol.cross_node import origins, require, save
 from protocol.data_smoke import now, sdk_versions
-from protocol.s3 import buckets, capacity, clients, conditional, cycles, delivery, engine_recovery, extensions, kv_cache, lifecycle, member, multipart, objects, protection, recreate, remote, restart
+from protocol.s3 import buckets, capacity, clients, conditional, cycles, delivery, engine_recovery, extensions, kv_cache, lifecycle, member, multipart, objects, protection, quota, recreate, remote, restart
 from protocol.s3.fixture import describe, fixture
 
 CASES = {
@@ -80,7 +80,9 @@ def run(args):
             if args.case in FOUR_NODES:
                 require(len(result['endpoints']) == 4, f'{args.case} requires four direct nodes')
             if args.case in remote.REPLICATION:
-                require(remote.safe_registration(result['endpoints'][0]), 'registration requires HTTPS or a loopback node')
+                remote.registration_origin(result['endpoints'], os.environ['S3CHAOS_REPLICA_ENDPOINT'])
+            if args.case == 'quota-cycle':
+                quota.management_origin(result['endpoints'])
             if args.case == 'kv-cache':
                 options['bucket_factory'] = kv_cache.owned_bucket
             if args.case == engine_recovery.CASE:

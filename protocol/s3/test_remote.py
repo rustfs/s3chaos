@@ -32,6 +32,31 @@ class RemoteTests(unittest.TestCase):
                 proxies = make_client.call_args.kwargs['config'].proxies
                 self.assertEqual(proxies, None if host == 'storage.test' else {})
 
+    def test_v5_registration_is_bound_to_the_source_and_destination(self):
+        flow = SimpleNamespace(endpoints=['http://127.0.0.1:9000'], bucket='source')
+        client = SimpleNamespace(meta=SimpleNamespace(endpoint_url='https://target.test/', region_name='us-east-1'))
+        target = {'bucket': 'replica'}
+        arn = 'arn:rustfs:replication:us-east-1:aabbccdd-1122-3344-5566-778899aabbcc:replica'
+        settings = {'S3CHAOS_REPLICA_ACCESS_KEY_ID': 'fixture', 'S3CHAOS_REPLICA_SECRET_ACCESS_KEY': 'fixture',
+                    'S3CHAOS_RUSTFS_ADMIN_ENDPOINT': 'https://admin.test:9443'}
+        with patch.dict(os.environ, settings), patch('protocol.oidc.access.signed') as signed:
+            reply = signed.return_value.__enter__.return_value
+            reply.status_code = 200
+            reply.json.return_value = {'name': 'buckets/source/replicationTargets/' + arn, 'arn': arn}
+            remote.register(flow, target, client)
+            self.assertEqual(target, {'bucket': 'replica', 'arn': arn, 'http': 200})
+            self.assertEqual(signed.call_args.args, ('https://admin.test:9443', 'us-east-1', 'POST',
+                                                       '/rustfs/admin/v5/buckets/source/replicationTargets'))
+            self.assertEqual(signed.call_args.kwargs['payload']['source'],
+                             {'provider': 'S3', 'endpoint': 'https://target.test', 'bucket': 'replica'})
+            reply.json.return_value['name'] = 'buckets/foreign/replicationTargets/' + arn
+            with self.assertRaises(SmokeFailure):
+                remote.register(flow, target, client)
+            for value in (flow.endpoints[0], 'http://admin.test:9001', 'https://TARGET.TEST:443/'):
+                with patch.dict(os.environ, S3CHAOS_RUSTFS_ADMIN_ENDPOINT=value), self.assertRaises(SmokeFailure):
+                    remote.register(flow, target, client)
+            self.assertEqual(signed.call_count, 2)
+
     def test_transition_preserves_signal_mask_and_defers_cancellation(self):
         before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
         handler = signal.getsignal(signal.SIGINT)
