@@ -57,7 +57,7 @@ def inventory(s3, bucket):
 
 
 def admin(address, route):
-    path = f"/rustfs/admin/v3/{route}?view=snapshot"
+    path = f"/rustfs/admin/v5/{route}?view=DETAIL"
     request = AWSRequest(method="GET", url="http://" + address + path)
     credentials = Credentials(os.environ["AWS_ACCESS_KEY_ID"], os.environ["AWS_SECRET_ACCESS_KEY"])
     S3SigV4Auth(credentials, "s3", REGION).add_auth(request)
@@ -69,7 +69,7 @@ def admin(address, route):
 
 
 def usage(address):
-    data = admin(address, "datausageinfo")
+    data = admin(address, "dataUsage")
     require(data.get("snapshot_view") is True, "missing strict usage snapshot")
     measured = {name: {k: row[k] for k in ("objects_count", "size", "usage_value_state", "usage_certification")
                        if k in row} for name, row in data["buckets_usage"].items()}
@@ -86,7 +86,7 @@ def sample(address, written, on_progress=None):
     # Bracket AccountInfo with two reads of the publication. Progress may
     # advance independently. Never compare across a sidecar or epoch change.
     before, progress = usage(address)
-    rows = admin(address, "accountinfo")["buckets"]
+    rows = admin(address, "account/usage")["buckets"]
     progress_read_at = time.monotonic()
     after, progress_after = usage(address)
     if before != after:
@@ -282,15 +282,19 @@ def churn(s3, address, frames, checkpoint, prior=None):
 
 
 def trial(binary, root, record, checkpoint):
-    with socket.socket() as reservation:
+    with socket.socket() as reservation, socket.socket() as management:
         reservation.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{reservation.getsockname()[1]}"
+        management.bind(("127.0.0.1", 0))
+        admin_address = f"127.0.0.1:{management.getsockname()[1]}"
+    listeners = {"RUSTFS_CONSOLE_ADDRESS": admin_address, "RUSTFS_ADMIN_LEGACY_ON_S3": "false"}
+    settings = {**SETTINGS, **listeners}
     endpoint = "http://" + address
     disk = root / "disk"
     disk.mkdir()
     record.update(phase="seed", pre_crash=[], restarted=[])
     checkpoint()
-    with (server(binary, root, address, [disk], {"RUSTFS_SCANNER_ENABLED": "false"}),
+    with (server(binary, root, address, [disk], {**listeners, "RUSTFS_SCANNER_ENABLED": "false"}),
           closing(client("s3", endpoint)) as s3):
         s3.create_bucket(Bucket=HOT)
         s3.create_bucket(Bucket=COLD)
@@ -298,10 +302,10 @@ def trial(binary, root, record, checkpoint):
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(lambda i: put(s3, i), range(SEED)))
 
-    with server(binary, root, address, [disk], SETTINGS) as proc, closing(client("s3", endpoint)) as s3:
+    with server(binary, root, address, [disk], settings) as proc, closing(client("s3", endpoint)) as s3:
         record.update(phase="hot-writes", pid=proc.pid)
         checkpoint()
-        progress_at = churn(s3, address, record["pre_crash"], checkpoint)
+        progress_at = churn(s3, admin_address, record["pre_crash"], checkpoint)
         proc.kill()
         killed_at = time.monotonic()
         record.update(phase="restart", progress_read_monotonic=progress_at, kill_monotonic=killed_at,
@@ -311,15 +315,15 @@ def trial(binary, root, record, checkpoint):
         require(record["returncode"] == -signal.SIGKILL, "RustFS did not terminate on SIGKILL")
         check_kill_delay(record)
 
-    with server(binary, root, address, [disk], SETTINGS) as recovered, closing(client("s3", endpoint)) as s3:
+    with server(binary, root, address, [disk], settings) as recovered, closing(client("s3", endpoint)) as s3:
         record.update(phase="resumed-writes", restarted_pid=recovered.pid)
         checkpoint()
-        churn(s3, address, record["restarted"], checkpoint, record["pre_crash"][-1])
+        churn(s3, admin_address, record["restarted"], checkpoint, record["pre_crash"][-1])
         written = record["restarted"][-1]["written"]
         record.update(phase="quiet", listed={name: inventory(s3, name) for name in (HOT, COLD)})
         checkpoint()
         while True:
-            frame = sample(address, written)
+            frame = sample(admin_address, written)
             if frame and HOT in frame["before"]["measured"] and frame["before"]["converged"] is True:
                 record["quiet"] = frame
                 break

@@ -1,6 +1,7 @@
 """The source and destination must both be checked even when an offline operation fails."""
 
 import io
+import json
 import unittest
 from contextlib import contextmanager
 from copy import deepcopy
@@ -14,6 +15,25 @@ from botocore.exceptions import ClientError
 from fault import local_replication as rep
 from fault.local_replication import AFTER, CONTROL, check_history
 from fault.recovery_data import RecoveryFailure
+
+
+class ReplicationTargetTest(unittest.TestCase):
+    def test_create_target_uses_v5_and_rejects_a_legacy_response(self):
+        with (patch.object(rep.http.client, "HTTPConnection") as http,
+              patch.dict(rep.os.environ, AWS_ACCESS_KEY_ID="unit-access", AWS_SECRET_ACCESS_KEY="unit-secret")):
+            response = http.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'"arn:legacy"'
+            with self.assertRaisesRegex(RecoveryFailure, "did not return an ARN"):
+                rep.configure(Mock(), "localhost:9001", "src", "localhost:9100", "dst", "access", "secret")
+            http.assert_called_once_with("localhost:9001", timeout=10)
+            sent = http.return_value.request.call_args
+            self.assertEqual(sent.args, ("POST", "/rustfs/admin/v5/buckets/src/replicationTargets"))
+            self.assertIn("Authorization", sent.kwargs["headers"])
+            self.assertEqual(json.loads(sent.kwargs["body"]), {
+                "source": {"provider": "S3", "endpoint": "http://localhost:9100", "bucket": "dst"},
+                "credentials": {"accessKey": "access", "secretKey": "secret"},
+            })
 
 
 class ReplicationReadbackTest(unittest.TestCase):
@@ -102,7 +122,7 @@ def simulate(mutation):
     source.put_object.side_effect = lambda **kwargs: response()
     source.delete_object.side_effect = lambda **kwargs: response(True)
     source.head_object.return_value = {"ReplicationStatus": "COMPLETED" if mutation == "offline-status" else "PENDING"}
-    reservations = [MagicMock() for _ in range(2)]
+    reservations = [MagicMock() for _ in range(4)]
     for i, reservation in enumerate(reservations):
         reservation.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 9100 + i)
     with (TemporaryDirectory() as tmp, patch.object(rep.socket, "socket", side_effect=reservations),

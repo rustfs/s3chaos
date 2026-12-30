@@ -30,19 +30,20 @@ SOURCE_SETTINGS = {"RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET": "true",
 
 
 def configure(source, address, bucket, target_address, target_bucket, target_key, target_secret):
-    path = "/rustfs/admin/v3/set-remote-target?bucket=" + bucket
-    body = json.dumps({"endpoint": target_address, "targetbucket": target_bucket, "secure": False,
-                       "type": "replication", "credentials": {"accessKey": target_key, "secretKey": target_secret}}).encode()
-    request = AWSRequest(method="PUT", url="http://" + address + path, data=body,
+    path = f"/rustfs/admin/v5/buckets/{bucket}/replicationTargets"
+    body = json.dumps({"source": {"provider": "S3", "endpoint": "http://" + target_address, "bucket": target_bucket},
+                       "credentials": {"accessKey": target_key, "secretKey": target_secret}}).encode()
+    request = AWSRequest(method="POST", url="http://" + address + path, data=body,
                          headers={"Content-Type": "application/json"})
     credentials = Credentials(os.environ["AWS_ACCESS_KEY_ID"], os.environ["AWS_SECRET_ACCESS_KEY"])
     S3SigV4Auth(credentials, "s3", REGION).add_auth(request)
     with closing(http.client.HTTPConnection(address, timeout=10)) as connection:
-        connection.request("PUT", path, body=body, headers=dict(request.headers))
+        connection.request("POST", path, body=body, headers=dict(request.headers))
         with connection.getresponse() as response:
-            require(response.status == 200, f"set-remote-target returned HTTP {response.status}")
-            arn = json.loads(response.read())
-    require(isinstance(arn, str) and arn.startswith("arn:"), "set-remote-target did not return an ARN")
+            require(response.status == 200, f"CreateReplicationTarget returned HTTP {response.status}")
+            target = json.loads(response.read())
+            arn = target.get("arn") if isinstance(target, dict) else None
+    require(isinstance(arn, str) and arn.startswith("arn:"), "CreateReplicationTarget did not return an ARN")
     source.put_bucket_replication(Bucket=bucket, ReplicationConfiguration={
         "Role": "", "Rules": [{"ID": "replicate-events", "Priority": 1, "Status": "Enabled",
                                "Filter": {"Prefix": "replicated/"}, "DeleteMarkerReplication": {"Status": "Enabled"},
@@ -185,11 +186,11 @@ def check_after_failure(source, destination, record, checkpoint):
 def trial(binary, root, record, checkpoint):
     with ExitStack() as reservations:
         addresses = []
-        for _ in range(2):
+        for _ in range(4):
             sock = reservations.enter_context(socket.socket())
             sock.bind(("127.0.0.1", 0))
             addresses.append(f"127.0.0.1:{sock.getsockname()[1]}")
-    source_address, target_address = addresses
+    source_address, target_address, source_admin, target_admin = addresses
     directories = [root / "source", root / "destination"]
     volumes = [[path / f"disk{i}" for i in range(4)] for path in directories]
     for disks in volumes:
@@ -198,7 +199,9 @@ def trial(binary, root, record, checkpoint):
     run_id = uuid4().hex
     source_bucket, target_bucket = (f"s3c-repl-{name}-{run_id}" for name in ("src", "dst"))
     target_key, target_secret = secrets.token_hex(10), secrets.token_hex(24)
-    target_settings = {"RUSTFS_ACCESS_KEY": target_key, "RUSTFS_SECRET_KEY": target_secret}
+    source_settings = {**SOURCE_SETTINGS, "RUSTFS_CONSOLE_ADDRESS": source_admin, "RUSTFS_ADMIN_LEGACY_ON_S3": "false"}
+    target_settings = {"RUSTFS_ACCESS_KEY": target_key, "RUSTFS_SECRET_KEY": target_secret,
+                       "RUSTFS_CONSOLE_ADDRESS": target_admin, "RUSTFS_ADMIN_LEGACY_ON_S3": "false"}
     history = []
     record.update(phase="start", source=source_address, destination=target_address, source_bucket=source_bucket,
                   destination_bucket=target_bucket, versions=history, verified={})
@@ -225,7 +228,7 @@ def trial(binary, root, record, checkpoint):
         require(origin.poll() is None and recovered.poll() is None,
                 "a replication site exited during verification")
 
-    with server(binary, directories[0], source_address, volumes[0], SOURCE_SETTINGS) as origin, \
+    with server(binary, directories[0], source_address, volumes[0], source_settings) as origin, \
             closing(client("s3", "http://" + source_address)) as source, \
             closing(boto3.client("s3", endpoint_url="http://" + target_address, region_name=REGION,
                                  aws_access_key_id=target_key, aws_secret_access_key=target_secret,
@@ -237,7 +240,7 @@ def trial(binary, root, record, checkpoint):
             for s3, bucket in ((source, source_bucket), (destination, target_bucket)):
                 s3.create_bucket(Bucket=bucket)
                 s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
-            record["target_arn"] = configure(source, source_address, source_bucket, target_address, target_bucket,
+            record["target_arn"] = configure(source, source_admin, source_bucket, target_address, target_bucket,
                                              target_key, target_secret)
             try:
                 phase("healthy-replication")
