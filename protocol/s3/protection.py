@@ -3,7 +3,6 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import re
-import socket
 import time
 
 from protocol.cross_node import OWNER, require
@@ -29,14 +28,8 @@ def private(args, result):
         with tag_access.private(args, result) as host:
             yield host
         return
-    def kms_settings(root):
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            address = f'127.0.0.1:{sock.getsockname()[1]}'
-        return dict(config(root), RUSTFS_ADMIN_LEGACY_ON_S3='false', RUSTFS_CONSOLE_ADDRESS=address)
-
-    settings = {'kms-cycle': kms_settings, 'expiry-races': expiry_races.SETTINGS}.get(args.case, SCANNER)
-    with restart.private(args, result, settings) as host:
+    settings = {'kms-cycle': config, 'expiry-races': expiry_races.SETTINGS}.get(args.case, SCANNER)
+    with restart.private(args, result, settings, management=args.case in ('account-cycle', 'kms-cycle')) as host:
         yield host
 
 
