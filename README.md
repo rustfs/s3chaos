@@ -540,8 +540,8 @@ those files are written. The run directory remains available for diagnosis;
 verify it before the separate cluster-scoped `fault-cleanup` step.
 
 Every scenario proves recovery beyond S3 readability. Before the fault the
-runner captures the healthy RustFS layout from `/rustfs/admin/v3/info`; after
-Tenant readiness and the stable Pod window it polls until every baseline
+runner captures the healthy RustFS layout from the V5 cluster detail view on the management listener.
+After Tenant readiness and the stable Pod window it polls until every baseline
 drive reports `ok`, the deployment identity and erasure geometry are
 unchanged, and every RustFS Pod answers `/health/ready` through the API
 server Pod proxy (`recovery-health.json`, failure classification
@@ -690,7 +690,7 @@ realm and matching RustFS OIDC configuration:
   permission to create, look up and delete users in that realm.
   For all Console cases, enable Standard Flow with public subject identifiers
   and register the exact redirect URI
-  `<RustFS endpoint>/rustfs/admin/v3/oidc/callback/default`. Use the standard
+  `<RustFS endpoint>/rustfs/admin/auth/v5/oidc/callback/default`. The suite uses the configured origin for browser login. Route its V5 authentication paths to the Console listener. Use the standard
   Keycloak username/password form without additional interactive steps for
   these disposable test users.
 - RustFS server: `RUSTFS_IDENTITY_OPENID_ENABLE=on`,

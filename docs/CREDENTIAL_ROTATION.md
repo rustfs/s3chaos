@@ -1,7 +1,7 @@
 # Credential rotation during S3 load
 
 `credential-rotation-mid-load` exercises a built-in IAM user's secret rotation
-through `PUT /rustfs/admin/v3/set-user-secret-key`. The target is a freshly
+through the V5 `resetSecret` action on the management listener. The target is a freshly
 created run-owned user with access limited to the run-owned versioned bucket.
 The scenario generates both secrets in memory and keeps the Tenant's control
 credentials available for administration and cleanup.
