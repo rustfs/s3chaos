@@ -69,7 +69,7 @@ TABLE_WORKERS = {
     'activation': 'activation', 'expiry': 'expiry',
     'heartbeat': 'heartbeat', 'heartbeat-ownership': 'heartbeat',
 }
-VECTOR_WORKERS = ('lifecycle', 'concurrency', 'controls', 'sessions', 'retirement', 'recovery', 'storage', 'capacity',
+VECTOR_WORKERS = ('lifecycle', 'hybrid-quality', 'concurrency', 'controls', 'sessions', 'retirement', 'recovery', 'storage', 'capacity',
                   'interruptions', 'expiration', 'session-retention', 'quota', 'rankings', 'migration', 'accounts', 'cluster', 'compaction',
                   'compaction-control', 'rebuild', 'index-release')
 
