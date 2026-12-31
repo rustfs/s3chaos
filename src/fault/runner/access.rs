@@ -200,9 +200,36 @@ pub(crate) async fn wait_for_ready_tenant(config: &ClusterTestConfig) -> Result<
 }
 
 pub(crate) fn s3_access(config: &FaultTestConfig) -> Result<(String, Option<PortForwardGuard>)> {
-    let cluster = &config.cluster;
-    if config.use_cluster_ip {
-        let service = format!("{}-io", cluster.tenant_name);
+    tenant_access(&config.cluster, config.use_cluster_ip, false)
+}
+
+pub(in crate::fault) async fn management_access(
+    cluster: &ClusterTestConfig,
+    data: &str,
+) -> Result<(String, Option<PortForwardGuard>)> {
+    // The management service has its own ClusterIP. A random local S3 port
+    // must never be used as the base address of a signed admin request.
+    let url = reqwest::Url::parse(data)?;
+    let direct = url.host_str() != Some("127.0.0.1") && url.port() == Some(9000);
+    let (endpoint, mut forward) = tenant_access(cluster, direct, true)?;
+    if let Some(guard) = &mut forward {
+        guard.wait_ready(cluster.timeout).await?;
+    }
+    Ok((endpoint, forward))
+}
+
+fn tenant_access(
+    cluster: &ClusterTestConfig,
+    direct: bool,
+    management: bool,
+) -> Result<(String, Option<PortForwardGuard>)> {
+    if direct {
+        let (suffix, port) = if management {
+            ("console", 9001)
+        } else {
+            ("io", 9000)
+        };
+        let service = format!("{}-{suffix}", cluster.tenant_name);
         let output = Kubectl::new(cluster)
             .namespaced(&cluster.test_namespace)
             .command([
@@ -224,9 +251,13 @@ pub(crate) fn s3_access(config: &FaultTestConfig) -> Result<(String, Option<Port
         } else {
             cluster_ip.to_string()
         };
-        return Ok((format!("http://{host}:9000"), None));
+        return Ok((format!("http://{host}:{port}"), None));
     }
 
+    if management {
+        let (endpoint, guard) = tenant_port_forward(cluster)?;
+        return Ok((endpoint, Some(guard)));
+    }
     let spec = PortForwardSpec::tenant_io_on_available_port(
         &cluster.test_namespace,
         &cluster.tenant_name,
@@ -239,8 +270,10 @@ pub(crate) fn s3_access(config: &FaultTestConfig) -> Result<(String, Option<Port
 pub(crate) fn tenant_port_forward(
     config: &ClusterTestConfig,
 ) -> Result<(String, PortForwardGuard)> {
-    let spec =
-        PortForwardSpec::tenant_io_on_available_port(&config.test_namespace, &config.tenant_name)?;
+    let spec = PortForwardSpec::tenant_management_on_available_port(
+        &config.test_namespace,
+        &config.tenant_name,
+    )?;
     let endpoint = spec.local_base_url();
     let guard = spec.start_with_temp_log(&Kubectl::new(config))?;
     Ok((endpoint, guard))

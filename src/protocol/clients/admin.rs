@@ -14,7 +14,7 @@
 
 use crate::rustfs::RustfsAdminTransport;
 use crate::rustfs::identity_admin::{
-    RustfsAdminError, RustfsIdentityAdminClient, checked_admin_request,
+    RustfsAdminError, RustfsIdentityAdminClient, checked_admin_request, resource_path, revision,
 };
 use anyhow::{Context, Result};
 use http::Method;
@@ -28,12 +28,10 @@ use crate::protocol::ports::{
     ProtocolSessionAdminPort,
 };
 
-const ADMIN_PREFIX: &str = "/rustfs/admin/v3";
 type AdminResult<T> = std::result::Result<T, ProtocolAdminError>;
 
 #[derive(Debug, Clone)]
 pub struct RustfsAdminClient {
-    endpoint: String,
     transport: RustfsAdminTransport,
     identity: RustfsIdentityAdminClient,
 }
@@ -52,6 +50,28 @@ struct ServerInfoPayload {
 }
 
 impl RustfsAdminClient {
+    pub(crate) fn for_data_endpoint(
+        data: &str,
+        region: &str,
+        credentials: AdminCredentials,
+    ) -> Result<Self> {
+        let endpoint = match std::env::var("S3CHAOS_RUSTFS_ADMIN_ENDPOINT") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => {
+                let mut url = reqwest::Url::parse(data)?;
+                anyhow::ensure!(
+                    url.port() == Some(9000),
+                    "set S3CHAOS_RUSTFS_ADMIN_ENDPOINT for a nonstandard S3 endpoint"
+                );
+                url.set_port(Some(9001))
+                    .map_err(|_| anyhow::anyhow!("invalid management port"))?;
+                url.to_string()
+            }
+            Err(err) => return Err(err.into()),
+        };
+        Self::new(endpoint, region, credentials)
+    }
+
     pub fn new(
         endpoint: impl Into<String>,
         region: impl Into<String>,
@@ -70,7 +90,6 @@ impl RustfsAdminClient {
             "s3chaos-protocol-admin-env",
         )?;
         Ok(Self {
-            endpoint,
             identity: RustfsIdentityAdminClient::from_transport(transport.clone()),
             transport,
         })
@@ -78,7 +97,13 @@ impl RustfsAdminClient {
 
     pub async fn server_info(&self) -> AdminResult<ProtocolServerInfo> {
         let response = self
-            .request(Method::GET, "/info", &[], Vec::new(), None)
+            .request(
+                Method::GET,
+                "/cluster",
+                &[("view", "DETAIL")],
+                Vec::new(),
+                None,
+            )
             .await?;
         let envelope: ServerInfoEnvelope = serde_json::from_slice(&response)
             .map_err(|_| ProtocolAdminError::protocol("InvalidServerInfoResponse"))?;
@@ -123,15 +148,22 @@ impl RustfsAdminClient {
         if !matches!(provider, "builtin" | "ldap" | "openid") {
             return Err(ProtocolAdminError::protocol("InvalidIdentityProvider"));
         }
-        let path = format!("/revoke-tokens/{provider}");
-        self.request(
-            Method::POST,
-            &path,
-            &[("user", parent_access_key), ("fullRevoke", "true")],
-            Vec::new(),
-            None,
-        )
-        .await?;
+        let body = json!({"provider":provider,"parent":parent_access_key});
+        let bytes = self
+            .request(
+                Method::POST,
+                "/accessKeys:revokeSessions",
+                &[],
+                body.to_string().into_bytes(),
+                Some("application/json"),
+            )
+            .await?;
+        let invalid = || ProtocolAdminError::protocol("InvalidRevocationReceipt");
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        value["revokedCount"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(invalid)?;
         Ok(())
     }
 
@@ -148,20 +180,21 @@ impl RustfsAdminClient {
     }
 
     pub async fn group_contains_member(&self, group: &str, member: &str) -> AdminResult<bool> {
-        let response = match self
-            .request(Method::GET, "/group", &[("group", group)], Vec::new(), None)
+        let record = match self
+            .identity
+            .resource("groups", group)
             .await
+            .map_err(ProtocolAdminError::from)
         {
-            Ok(response) => response,
-            Err(error) if error.is_not_found() => return Ok(false),
-            Err(error) => return Err(error),
+            Ok(record) => record,
+            Err(err) if err.is_not_found() => return Ok(false),
+            Err(err) => return Err(err),
         };
-        let value: Value = serde_json::from_slice(&response)
-            .map_err(|_| ProtocolAdminError::protocol("InvalidGroupMembershipReadback"))?;
-        Ok(value
-            .get("members")
-            .and_then(Value::as_array)
-            .is_some_and(|members| members.iter().any(|item| item.as_str() == Some(member))))
+        let members = record["members"]
+            .as_array()
+            .ok_or_else(|| ProtocolAdminError::protocol("InvalidGroupMembershipReadback"))?;
+        let expected = format!("users/{member}");
+        Ok(members.iter().any(|item| item == &expected))
     }
 
     pub async fn sts_sessions_with_parent_for_provider(
@@ -169,33 +202,53 @@ impl RustfsAdminClient {
         parent_access_key: &str,
         provider: &str,
     ) -> AdminResult<Vec<String>> {
-        let path = match provider {
-            "builtin" => "/list-access-keys-bulk",
-            "ldap" => "/idp/ldap/list-access-keys-bulk",
-            "openid" => "/idp/openid/list-access-keys-bulk",
-            _ => return Err(ProtocolAdminError::protocol("InvalidIdentityProvider")),
-        };
-        let response = self
-            .request(
-                Method::GET,
-                path,
-                &[("users", parent_access_key), ("listType", "sts-only")],
-                Vec::new(),
-                None,
-            )
-            .await?;
-        let value: Value = serde_json::from_slice(&response)
-            .map_err(|_| ProtocolAdminError::protocol("InvalidListStsSessionsResponse"))?;
-        let sessions = value
-            .get(parent_access_key)
-            .and_then(|entry| entry.get("stsKeys"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry.get("accessKey").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect();
-        Ok(sessions)
+        if !matches!(provider, "builtin" | "ldap" | "openid") {
+            return Err(ProtocolAdminError::protocol("InvalidIdentityProvider"));
+        }
+        let mut tokens = std::collections::BTreeSet::new();
+        let mut token = None::<String>;
+        let mut sessions = std::collections::BTreeSet::new();
+        let invalid = || ProtocolAdminError::protocol("InvalidListStsSessionsResponse");
+        loop {
+            let mut query = vec![("provider", provider), ("parent", parent_access_key)];
+            if let Some(token) = &token {
+                query.push(("pageToken", token));
+            }
+            let bytes = self
+                .request(Method::GET, "/accessKeys", &query, Vec::new(), None)
+                .await?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            for row in value["accessKeys"].as_array().ok_or_else(invalid)? {
+                if row["provider"] != provider || row["parent"] != parent_access_key {
+                    return Err(invalid());
+                }
+                match row["kind"].as_str() {
+                    Some("SERVICE_ACCOUNT") => continue,
+                    Some("STS") => {}
+                    _ => return Err(invalid()),
+                }
+                let key = row["name"]
+                    .as_str()
+                    .and_then(|n| n.strip_prefix("accessKeys/"))
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(invalid)?;
+                if !sessions.insert(key.to_owned()) {
+                    return Err(invalid());
+                }
+            }
+            let Some(next) = value.get("nextPageToken") else {
+                return Ok(sessions.into_iter().collect());
+            };
+            let next = next
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .ok_or_else(invalid)?
+                .to_owned();
+            if !tokens.insert(next.clone()) {
+                return Err(invalid());
+            }
+            token = Some(next);
+        }
     }
 
     pub async fn policies_with_prefix(&self, prefix: &str) -> AdminResult<Vec<String>> {
@@ -206,12 +259,11 @@ impl RustfsAdminClient {
     }
 
     pub async fn groups_with_prefix(&self, prefix: &str) -> AdminResult<Vec<String>> {
-        let response = self
-            .request(Method::GET, "/groups", &[], Vec::new(), None)
-            .await?;
-        let groups: Vec<String> = serde_json::from_slice(&response)
-            .map_err(|_| ProtocolAdminError::protocol("InvalidListGroupsResponse"))?;
-        Ok(groups
+        Ok(self
+            .identity
+            .inventory("groups", "InvalidListGroupsResponse")
+            .await?
+            .names
             .into_iter()
             .filter(|name| name.starts_with(prefix))
             .collect())
@@ -258,18 +310,36 @@ impl RustfsAdminClient {
         members: &[String],
         remove: bool,
     ) -> AdminResult<()> {
-        let body = serde_json::to_vec(&json!({
-            "group": group,
-            "members": members,
-            "isRemove": remove,
-            "groupStatus": "enabled",
-        }))
-        .map_err(|_| ProtocolAdminError::protocol("EncodeGroupMembershipRequest"))?;
+        let names: Vec<_> = members.iter().map(|id| format!("users/{id}")).collect();
+        let mut body = json!({"members":names});
+        let (path, query) = match self
+            .identity
+            .resource("groups", group)
+            .await
+            .map_err(ProtocolAdminError::from)
+        {
+            Ok(record) => {
+                body["etag"] = json!(revision(&record)?);
+                let action = if remove {
+                    "removeMembers"
+                } else {
+                    "addMembers"
+                };
+                (
+                    format!("{}:{action}", resource_path("groups", group)?),
+                    Vec::new(),
+                )
+            }
+            Err(err) if !remove && err.is_not_found() => {
+                ("/groups".to_owned(), vec![("groupId", group)])
+            }
+            Err(err) => return Err(err),
+        };
         self.request(
-            Method::PUT,
-            "/update-group-members",
-            &[],
-            body,
+            Method::POST,
+            &path,
+            &query,
+            body.to_string().into_bytes(),
             Some("application/json"),
         )
         .await?;
@@ -277,26 +347,10 @@ impl RustfsAdminClient {
     }
 
     pub async fn remove_group(&self, group: &str) -> AdminResult<()> {
-        let mut url =
-            reqwest::Url::parse(&format!("{}{}{}", self.endpoint, ADMIN_PREFIX, "/group/"))
-                .map_err(|_| ProtocolAdminError::protocol("InvalidGroupDeleteUrl"))?;
-        url.path_segments_mut()
-            .map_err(|_| ProtocolAdminError::protocol("InvalidGroupDeleteUrl"))?
-            .pop_if_empty()
-            .push(group);
-        let path = url
-            .path()
-            .strip_prefix(ADMIN_PREFIX)
-            .ok_or_else(|| ProtocolAdminError::protocol("InvalidGroupDeleteUrl"))?
-            .to_string();
-        match self
-            .request(Method::DELETE, &path, &[], Vec::new(), None)
+        self.identity
+            .delete("groups", group)
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(error) if error.is_not_found() => Ok(()),
-            Err(error) => Err(error),
-        }
+            .map_err(Into::into)
     }
 
     async fn request(
@@ -540,17 +594,20 @@ mod tests {
     #[test]
     fn policy_attachment_body_uses_exactly_one_principal_kind() {
         let user: serde_json::Value = serde_json::from_slice(
-            &policy_attachment_body("readonly", "alice", false).expect("user body"),
+            &policy_attachment_body("readonly", "alice", false, "v1").expect("user body"),
         )
         .expect("user json");
-        assert_eq!(user["user"], "alice");
+        assert_eq!(user["principal"], "users/alice");
+        assert_eq!(user["etag"], "v1");
+        assert_eq!(user["policies"][0], "policies/readonly");
         assert!(user.get("group").is_none());
 
         let group: serde_json::Value = serde_json::from_slice(
-            &policy_attachment_body("readonly", "ops", true).expect("group body"),
+            &policy_attachment_body("readonly", "ops", true, "v2").expect("group body"),
         )
         .expect("group json");
-        assert_eq!(group["group"], "ops");
+        assert_eq!(group["principal"], "groups/ops");
+        assert_eq!(group["etag"], "v2");
         assert!(group.get("user").is_none());
     }
 }

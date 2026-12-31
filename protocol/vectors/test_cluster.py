@@ -1,6 +1,6 @@
 """Adversarial replay of private erasure-set membership, IAM races, quorum and snapshot checks."""
 
-from contextlib import ExitStack, closing, nullcontext, redirect_stderr
+from contextlib import ExitStack, closing, redirect_stderr
 from copy import deepcopy
 import io
 import json
@@ -116,14 +116,13 @@ def archive(backend_type=ClusterCatalog):
         backend = backend_type(data, endpoints[0], directory)
         for node in nodes:
             node.meta.events.register_last("before-call.s3vectors", backend)
-        request = SimpleNamespace(headers={"Authorization": "AWS4-HMAC-SHA256 fixture"})
-        response = SimpleNamespace(status_code=200, request=request)
+        from protocol.s3.test_isolated import PrivateIAM
 
         def exercise(a):
             cluster.exercise(a, backend)
             data["private_disks_removed"] = True
 
-        with patch("protocol.oidc.access.signed", return_value=nullcontext(response)), patch.object(
+        with patch("protocol.oidc.access.signed", PrivateIAM()), patch.object(
                 boto3, "client", backend.client), patch.object(interruptions, "crash", backend.crash):
             activity.run(nodes, data, cluster.PREFIX, exercise, cluster.complete, observe_unavailable=True)
     return json.loads(json.dumps(data))

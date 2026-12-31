@@ -66,6 +66,8 @@ use crate::{
 };
 
 pub(crate) const CREDENTIAL_ROTATION_ARTIFACT: &str = "credential-rotation.json";
+// Redact the principal from the evidence. Its digest is recorded separately.
+const RESET_PATH: &str = "/rustfs/admin/v5/users/{user}:resetSecret";
 const ROTATION_PATH: &str = "/rustfs/admin/v3/set-user-secret-key";
 const PROPAGATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CANCELLATION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(45);
@@ -185,6 +187,10 @@ pub(crate) struct PodIdentityCleanupProof {
     pub pod: CredentialPodGeneration,
     pub endpoint: String,
     pub port_forward_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_forward_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_endpoint: Option<String>,
     pub before: PodGenerationReceipt,
     pub users: IdentityInventoryReceipt,
     pub policies: IdentityInventoryReceipt,
@@ -277,9 +283,10 @@ impl CredentialRotationEvidence {
             .as_ref()
             .context("secret rotation request receipt is absent")?;
         ensure!(
-            rotation.method == "PUT"
-                && rotation.path == ROTATION_PATH
-                && rotation.accepted
+            matches!(
+                (rotation.method.as_str(), rotation.path.as_str()),
+                ("PUT", ROTATION_PATH) | ("POST", RESET_PATH)
+            ) && rotation.accepted
                 && rotation.started_at_ms > 0
                 && rotation.ended_at_ms >= rotation.started_at_ms
                 && rotation.started_sequence > 0
@@ -571,15 +578,44 @@ impl CredentialRotationEvidence {
                 "IAM cleanup Pod UID or RustFS container generation changed"
             );
         }
+        let current = self.rotation.as_ref().is_some_and(|r| r.path == RESET_PATH);
+        match (&proof.admin_endpoint, &proof.admin_forward_command) {
+            (Some(origin), Some(command)) if current => {
+                let local = reqwest::Url::parse(origin)?
+                    .port()
+                    .context("missing admin port")?;
+                ensure!(
+                    local > 0
+                        && local != port
+                        && *origin == format!("http://127.0.0.1:{local}")
+                        && *command
+                            == format!(
+                                "kubectl --context {} -n {} port-forward pod/{} {local}:9001",
+                                self.context, self.namespace, proof.pod.pod_name
+                            ),
+                    "IAM inventory is not bound to the same pod's management port"
+                );
+            }
+            (None, None) if !current => {}
+            _ => anyhow::bail!("incomplete IAM inventory bindings"),
+        }
         let inventories = [
             (
                 &proof.users,
-                "/rustfs/admin/v3/list-users",
+                if current {
+                    "/rustfs/admin/v5/users"
+                } else {
+                    "/rustfs/admin/v3/list-users"
+                },
                 &self.old_credential.principal_sha256,
             ),
             (
                 &proof.policies,
-                "/rustfs/admin/v3/list-canned-policies",
+                if current {
+                    "/rustfs/admin/v5/policies"
+                } else {
+                    "/rustfs/admin/v3/list-canned-policies"
+                },
                 &self.policy_name_sha256,
             ),
         ];
@@ -772,6 +808,7 @@ struct RotationState {
     // The identity cleanup guard must run while the transport is reachable.
     identity_guard: Option<IdentityCleanupGuard>,
     port_forward: Option<PortForwardGuard>,
+    admin_forward: Option<PortForwardGuard>,
     admin: Option<Arc<RustfsIdentityAdminClient>>,
     old_s3: Option<S3WorkloadClient>,
     new_s3: Option<S3WorkloadClient>,
@@ -876,6 +913,7 @@ impl LiveCredentialRotationDriver {
             state: tokio::sync::Mutex::new(RotationState {
                 identity_guard: None,
                 port_forward: None,
+                admin_forward: None,
                 admin: None,
                 old_s3: None,
                 new_s3: None,
@@ -956,9 +994,13 @@ impl LiveCredentialRotationDriver {
             ensure_s3_access(&mut state.port_forward, &self.config.cluster, &endpoint).await?;
         }
         let (admin_access, admin_secret) = resources::test_credentials();
+        let (admin_endpoint, admin_forward) =
+            crate::fault::runner::access::management_access(&self.config.cluster, &endpoint)
+                .await?;
+        self.state.lock().await.admin_forward = admin_forward;
         let admin = Arc::new(RustfsIdentityAdminClient::from_transport(
             RustfsAdminTransport::new(
-                &endpoint,
+                &admin_endpoint,
                 "us-east-1",
                 admin_access,
                 admin_secret,
@@ -966,9 +1008,13 @@ impl LiveCredentialRotationDriver {
                 "s3chaos-fault-identity",
             )?,
         ));
-        let layout =
-            crate::rustfs::read_erasure_layout(&endpoint, "us-east-1", admin_access, admin_secret)
-                .await?;
+        let layout = crate::rustfs::read_erasure_layout(
+            &admin_endpoint,
+            "us-east-1",
+            admin_access,
+            admin_secret,
+        )
+        .await?;
         ensure!(
             admin
                 .users_with_prefix(self.old.access_key())
@@ -1175,8 +1221,8 @@ impl LiveCredentialRotationDriver {
         let rotation = async {
             started_rx.await.context("S3 workload did not begin")?;
             let mut receipt = SecretRotationReceipt {
-                method: "PUT".to_string(),
-                path: ROTATION_PATH.to_string(),
+                method: "POST".to_string(),
+                path: RESET_PATH.to_string(),
                 started_at_ms: now_ms(),
                 ended_at_ms: 0,
                 started_sequence: self.context.history.next_event_sequence(),
@@ -1547,6 +1593,7 @@ impl AdminCaseDriver for LiveCredentialRotationDriver {
                 )?;
             }
             drop(state.port_forward.take());
+            drop(state.admin_forward.take());
             Ok(())
         }
         .await;
@@ -1693,6 +1740,17 @@ impl IdentityCleanupPort for LiveIdentityCleanupPort {
         let endpoint = spec.local_base_url();
         let mut forward = spec.start_with_temp_log(&Kubectl::new(&self.config.cluster))?;
         wait_for_tenant_s3(&mut forward, &endpoint, cleanup_remaining(deadline)?).await?;
+        let admin_spec = PortForwardSpec::pod_on_available_port(
+            &self.config.cluster.test_namespace,
+            &pod.pod_name,
+            9001,
+        )?;
+        let admin_endpoint = admin_spec.local_base_url();
+        let mut admin_forward =
+            admin_spec.start_with_temp_log(&Kubectl::new(&self.config.cluster))?;
+        admin_forward
+            .wait_ready(cleanup_remaining(deadline)?)
+            .await?;
         let before = self.capture_pod(pod, deadline).await?;
         ensure!(
             pod_generation(
@@ -1704,7 +1762,7 @@ impl IdentityCleanupPort for LiveIdentityCleanupPort {
         );
         let (access, secret) = resources::test_credentials();
         let admin = RustfsIdentityAdminClient::from_transport(RustfsAdminTransport::new(
-            &endpoint,
+            &admin_endpoint,
             "us-east-1",
             access,
             secret,
@@ -1714,13 +1772,13 @@ impl IdentityCleanupPort for LiveIdentityCleanupPort {
         let started = now_ms();
         let users = inventory_receipt(
             admin.users_inventory().await?,
-            "/rustfs/admin/v3/list-users",
+            "/rustfs/admin/v5/users",
             started,
         );
         let started = now_ms();
         let policies = inventory_receipt(
             admin.policies_inventory().await?,
-            "/rustfs/admin/v3/list-canned-policies",
+            "/rustfs/admin/v5/policies",
             started,
         );
         let old_auth = self
@@ -1731,7 +1789,10 @@ impl IdentityCleanupPort for LiveIdentityCleanupPort {
             .await?;
         let after = self.capture_pod(pod, deadline).await?;
         forward.ensure_running()?;
+        admin_forward.ensure_running()?;
         Ok(PodIdentityCleanupProof {
+            admin_endpoint: Some(admin_endpoint),
+            admin_forward_command: Some(admin_forward.command_display().to_string()),
             pod: pod.clone(),
             endpoint,
             port_forward_command: forward.command_display().to_string(),
@@ -2110,6 +2171,8 @@ mod tests {
         };
         let after = generation_receipt(evidence, pod);
         PodIdentityCleanupProof {
+            admin_endpoint: None,
+            admin_forward_command: None,
             pod: pod.clone(),
             endpoint: "http://127.0.0.1:19000".to_string(),
             port_forward_command: format!(

@@ -150,6 +150,7 @@ def exercise(flow):
         accounts.admin(flow, 'add-user', user, secret=secret)
         stack.callback(accounts.admin, flow, 'remove-user', user)
         accounts.admin(flow, 'idp/builtin/policy/attach', user)
+        stack.callback(accounts.admin, flow, 'detach', user)
         clients = {}
         if flow.nodes:
             import boto3
@@ -191,7 +192,7 @@ def exercise(flow):
         inventory.inventory('owner', [a, b, d, protected])
         inventory.inventory('reader', [a, b, d])
         cursor = inventory.page('reader', a, more=True)
-        accounts.admin(flow, 'add-canned-policy', user, policy=policy(hidden, inserted))
+        accounts.admin(flow, 'update-policy', user, policy=policy(hidden, inserted))
         inventory.get('reader', inserted, 403)
         inventory.get('reader', hidden, 403)
         inventory.page('reader', d, previous=cursor)
@@ -215,7 +216,7 @@ def run(args, state):
             state['s3_calls'].append(row)
 
     try:
-        with private_server.private(args, local, dict(permissions.SETTINGS, RUSTFS_S3VECTORS_ENABLE='true')) as host:
+        with private_server.private(args, local, dict(permissions.SETTINGS, RUSTFS_S3VECTORS_ENABLE='true'), management=True) as host:
             state.update(endpoints=local['endpoints'], region=local['region'])
             endpoint = state['endpoints'][0]
             with step('prepare a populated private table bucket'):
@@ -228,7 +229,7 @@ def run(args, state):
                 exercise(flow)
     finally:
         state.update({k: local[k] for k in ('processes', 'binary_sha256', 'private_disks_removed') if k in local})
-        state['cleanup'] = 'passed' if local.get('private_disks_removed') else 'failed'
+        state['cleanup'] = 'passed' if local.get('private_disks_removed') is True else 'failed'
     state.update(status='passed', phase='finished')
 
 
@@ -244,7 +245,7 @@ def complete(data, history):
                 or data['requests'] != history or not http_receipts(history) or len(history) != 11
                 or not all(r['status'] == 200 and r['request_id'] for r in history)
                 or len(set(ids)) != len(records) or len({r['operation_id'] for r in records}) != len(records)
-                or not data['private_disks_removed'] or not re.fullmatch('http://127[.]0[.]0[.]1:[0-9]+', endpoint)
+                or data['private_disks_removed'] is not True or not re.fullmatch('http://127[.]0[.]0[.]1:[0-9]+', endpoint)
                 or data['region'] != 'us-east-1' or not re.fullmatch('[a-f0-9]{64}', data['binary_sha256'])
                 or server['returncode'] != 0 or not 0 < server['start_ns'] < server['ready_ns'] < history[0]['monotonic_end_ns']
                 or fixture['warehouse'] != 'permissions-' + fixture['run_id'] or fixture['endpoints'] != [endpoint]

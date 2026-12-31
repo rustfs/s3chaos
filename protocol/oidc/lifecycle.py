@@ -96,11 +96,11 @@ def distinct(left, right):
             'two independent logins returned the same session')
 
 
-def provider_inventory(http, node, report):
-    reply = send(http, 'GET', node + ROOT + 'providers')
+def provider_inventory(http, node, report, management):
+    reply = send(http, 'GET', management + ROOT + 'providers')
     ids = sorted(p['provider_id'] for p in reply.json())
     require(len(set(ids)) == len(ids), 'duplicate provider ID on ' + node)
-    report['requests'].append({'operation': 'providers', 'node': node, 'status': reply.status_code, 'method': 'GET',
+    report['requests'].append({'operation': 'providers', 'node': node, 'management': management, 'status': reply.status_code, 'method': 'GET',
                                'operation_id': uuid4().hex, 'path': ROOT + 'providers', 'provider_ids': ids,
                                'default_visible': 'default' in ids})
     return ids
@@ -112,8 +112,8 @@ def providers(args, report):
         expected.add(args.secondary_provider)
     with browser_session() as http:
         inventory = []
-        for node in args.endpoint:
-            ids = provider_inventory(http, node, report)
+        for node, management in zip(args.endpoint, args.admin_endpoint, strict=True):
+            ids = provider_inventory(http, node, report, management)
             require(expected <= set(ids), 'provider missing on ' + node)
             inventory.append(ids)
     require(all(ids == inventory[0] for ids in inventory), 'OIDC provider lists differ across nodes')
@@ -126,7 +126,7 @@ def authorize_probe(http, args, service, report, phase):
     entry = {'operation': 'discovery_authorize', 'operation_id': uuid4().hex, 'node': node, 'method': 'GET',
              'path': path, 'provider': 'default', 'phase': phase, 'started': now()}
     report['requests'].append(entry)
-    response = http.get(node + path, timeout=(5, 20), allow_redirects=False)
+    response = http.get(args.admin_endpoint[3] + path, timeout=(5, 20), allow_redirects=False)
     entry.update(status=response.status_code, finished=now(), request_id=response.headers.get('x-amz-request-id'))
     if response.status_code == 400:
         require('Location' not in response.headers and 'rustfs_oidc_state' not in response.cookies,
@@ -145,7 +145,7 @@ def authorize_probe(http, args, service, report, phase):
     require(response.status_code == 302, f'node four authorize returned HTTP {response.status_code}')
     params = destination(response.headers['Location'], service.protocol + 'auth', 'node four authorize')
     redirect = one(params, 'redirect_uri')
-    urls = {origin + ROOT + 'callback/default': mode for mode, origin in [('public', args.public_url), ('direct', node)]}
+    urls = {origin + ROOT + 'callback/default': mode for mode, origin in [('public', args.public_url), ('direct', args.admin_endpoint[3])]}
     require(redirect in urls and one(params, 'client_id') == service.client_id
             and one(params, 'response_type') == 'code' and one(params, 'nonce')
             and one(params, 'code_challenge_method') == 'S256' and one(params, 'code_challenge')
@@ -189,6 +189,7 @@ class Lifecycle:
             stack.callback(cleanup_fixture, path)
             fixture.run('prepare', path, args.endpoint)
             state = json.loads(path.read_text())
+            state['management'] = args.admin_endpoint
             self.resources.append(state)
             policy = self.add_policy(stack, state, 'oidc-', name == 'writer')
             self.policies.append(policy)
@@ -348,7 +349,7 @@ class Lifecycle:
             control(self.args, self.report, 'restart-node-4')
             unavailable(self.provider.http, self.provider.discovery_url)
             with browser_session() as probe:
-                visible = provider_inventory(probe, self.args.endpoint[3], self.report)
+                visible = provider_inventory(probe, self.args.endpoint[3], self.report, self.args.admin_endpoint[3])
                 require(visible == self.report['requests'][3]['provider_ids'], 'node four provider configuration changed')
                 authorize_probe(probe, self.args, self.provider, self.report, 'restarted')
                 stats['status'] = 'provider_not_discovered'
@@ -384,6 +385,8 @@ def cleanup_fixture(path):
 
 def configure(args):
     args.endpoint = fixture.origins(args.endpoint)
+    args.admin_endpoint = fixture.origins(args.admin_endpoint)
+    require(set(args.endpoint).isdisjoint(args.admin_endpoint), 'separate management origins are required')
     args.public_url = base(args.public_url)
     require(not urlsplit(args.public_url).path and re.fullmatch(r'(/[a-zA-Z0-9_-]+)*', args.console_prefix),
             'invalid public origin or Console prefix')
@@ -444,6 +447,7 @@ def run(args, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--endpoint', action='append', required=True, help='four direct nodes in order')
+    parser.add_argument('--admin-endpoint', action='append', required=True, help='four management origins in matching node order')
     parser.add_argument('--public-url', required=True)
     parser.add_argument('--console-prefix', default='/rustfs/console')
     parser.add_argument('--work-dir', type=Path, required=True, help='new private fixture and output directory')

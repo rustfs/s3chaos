@@ -68,7 +68,7 @@ def lifecycle_report(*names):
     def probe(phase, t, status):
         fields = (dict(redirect=True, state_cookie=True, pkce="S256", callback="public") if status == 302 else
                   dict(redirect=False, state_cookie=False, reason="provider_not_discovered", error_code="InvalidRequest"))
-        record("discovery_authorize", NODES[3], status, path="/rustfs/admin/v3/oidc/authorize/default",
+        record("discovery_authorize", NODES[3], status, path="/rustfs/admin/auth/v5/oidc/authorize/default",
                provider="default", phase=phase, started=timestamp(t), finished=timestamp(t + 1), **fields)
 
     discovery()

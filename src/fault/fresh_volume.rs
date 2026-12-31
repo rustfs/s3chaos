@@ -18,6 +18,7 @@
 //! signs requests, retains receipts, and tracks an operation identity owned by
 //! this attempt. Verdict policy remains in the storage-recovery runner.
 
+use super::heal_jobs::{self, Job};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::future::Future;
@@ -113,6 +114,7 @@ pub const FRESH_VOLUME_HEAL_TRANSCRIPT_ARTIFACT: &str = "fresh-volume-heal-trans
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 const RUN_LABEL: &str = "s3chaos.rustfs.com/run";
 const MANAGER: &str = "s3chaos-fresh-volume";
+const REPLACEMENT_RESOURCE: &str = "/rustfs/admin/v5/replacementRecovery";
 const REPLACEMENT_STATUS_PATH: &str = "/rustfs/admin/v4/heal/replacement-recovery";
 const ADMIN_HEAL_PATH: &str = "/rustfs/admin/v3/heal/";
 pub(crate) const FRESH_VOLUME_READ_PROOF_ARTIFACT: &str = "force-read-proof.json";
@@ -1654,6 +1656,65 @@ pub(crate) struct HealWireReceipt {
     pub(crate) response_body: String,
 }
 
+pub(super) fn start_job(receipt: &HealWireReceipt) -> Result<Job> {
+    let body: Value = serde_json::from_str(
+        receipt
+            .request_body
+            .as_deref()
+            .context("missing heal start payload")?,
+    )?;
+    ensure!(
+        receipt.method == "POST"
+            && receipt.path == heal_jobs::COLLECTION
+            && receipt.query.len() == 1
+            && receipt
+                .query
+                .get("requestId")
+                .is_some_and(|v| heal_jobs::valid_id(v))
+            && (200..300).contains(&receipt.status)
+            && body["requireNew"] == true
+            && body.get("forceStart").is_none()
+            && body.get("prefix").is_none()
+            && body["options"]["recursive"] == true
+            && body["options"]["scanMode"] == 2
+            && body["options"]["pool"].is_u64()
+            && body["options"]["set"].is_u64(),
+        "unexpected V5 admin deep heal"
+    );
+    Job::accepted(
+        &receipt.response_body,
+        body["bucket"].as_str().context("missing bucket")?,
+        "",
+    )
+}
+
+fn validate_job_transcript(receipts: &[HealWireReceipt]) -> Result<()> {
+    let job = start_job(&receipts[0])?;
+    let mut observed = false;
+    for (index, receipt) in receipts.iter().enumerate().skip(1) {
+        ensure!(receipt.query.is_empty(), "unexpected heal parameters");
+        if receipt.method == "GET" && receipt.path == job.path() && receipt.request_body.is_none() {
+            job.status(&receipt.response_body)?;
+            observed = true;
+        } else {
+            ensure!(
+                observed
+                    && index + 1 == receipts.len()
+                    && receipt.method == "POST"
+                    && receipt.path == format!("{}:cancel", job.path())
+                    && receipt
+                        .request_body
+                        .as_deref()
+                        .is_some_and(|body| job.is_cancel(body))
+                    && heal_jobs::cancelled(receipt.response_body.as_bytes()),
+                "unexpected job control request"
+            );
+        }
+    }
+    ensure!(observed, "missing observed heal status");
+    Ok(())
+}
+
 pub(crate) fn validate_heal_transcript(
     receipts: &[HealWireReceipt],
     case: StorageRecoveryCase,
@@ -1672,11 +1733,20 @@ pub(crate) fn validate_heal_transcript(
     );
     match case {
         StorageRecoveryCase::FreshVolumeReplacementAutomaticReplacement => ensure!(
-            receipts
-                .iter()
-                .all(|receipt| receipt.method == "GET" && receipt.path == REPLACEMENT_STATUS_PATH),
+            receipts.iter().all(|receipt| receipt.method == "GET"
+                && ((receipt.path == REPLACEMENT_STATUS_PATH && receipt.query.is_empty())
+                    || (receipt.path == REPLACEMENT_RESOURCE
+                        && receipt.query.len() == 1
+                        && receipt.query.get("view").is_some_and(|v| v == "DETAIL")
+                        && parse_replacement_status(receipt).is_ok()))),
             "automatic replacement transcript contains another admin operation"
         ),
+        StorageRecoveryCase::FreshVolumeReplacementAdminDeep
+        | StorageRecoveryCase::FreshVolumeReplacementPartitionDuringHeal
+            if receipts[0].path == heal_jobs::COLLECTION =>
+        {
+            validate_job_transcript(receipts)?
+        }
         StorageRecoveryCase::FreshVolumeReplacementAdminDeep
         | StorageRecoveryCase::FreshVolumeReplacementPartitionDuringHeal => ensure!(
             receipts.iter().all(|receipt| {
@@ -1742,15 +1812,17 @@ struct ReplacementTaskRecord {
 }
 
 pub(crate) struct RustfsFreshHealAdapter {
+    _admin_forward: Option<PortForwardGuard>,
     transport: RustfsAdminTransport,
     case: StorageRecoveryCase,
     pool_index: u32,
     set_index: u32,
     baseline_replacement_tasks: Mutex<BTreeSet<String>>,
     baseline_captured: Mutex<bool>,
-    expected_target_drive: Mutex<Option<String>>,
+    expected_target_drive: Mutex<Option<(String, String)>>,
     owned_observer: Mutex<Option<HealObserverIdentity>>,
-    admin_heal_path: String,
+    heal_bucket: String,
+    request_id: String,
     admin_start: Mutex<AdminHealStartState>,
     transcript: Mutex<Vec<HealWireReceipt>>,
 }
@@ -1765,6 +1837,14 @@ enum AdminHealStartState {
         request_path: String,
         requested_at_ms: u64,
     },
+    V5Owned {
+        job: Job,
+        request_id: String,
+        requested_at_ms: u64,
+        acknowledged_at_ms: u64,
+        reconciled_after_response_loss: bool,
+    },
+    #[cfg(test)]
     Owned {
         bucket: String,
         prefix: String,
@@ -1787,6 +1867,7 @@ impl AdminHealStartState {
         }
     }
 
+    #[cfg(test)]
     fn own(
         &mut self,
         receipt: &HealWireReceipt,
@@ -1869,7 +1950,7 @@ impl AdminHealStartState {
 
 impl RustfsFreshHealAdapter {
     pub(crate) fn new(
-        endpoint: &str,
+        admin: (String, Option<PortForwardGuard>),
         access_key: &str,
         secret_key: &str,
         case: StorageRecoveryCase,
@@ -1891,8 +1972,9 @@ impl RustfsFreshHealAdapter {
             "fresh-volume heal bucket is invalid"
         );
         Ok(Self {
+            _admin_forward: admin.1,
             transport: RustfsAdminTransport::new(
-                endpoint,
+                &admin.0,
                 "us-east-1",
                 access_key,
                 secret_key,
@@ -1906,7 +1988,8 @@ impl RustfsFreshHealAdapter {
             baseline_captured: Mutex::new(false),
             expected_target_drive: Mutex::new(None),
             owned_observer: Mutex::new(None),
-            admin_heal_path: format!("{ADMIN_HEAL_PATH}{bucket}"),
+            heal_bucket: bucket.to_owned(),
+            request_id: uuid::Uuid::new_v4().to_string(),
             admin_start: Mutex::new(AdminHealStartState::NotStarted),
             transcript: Mutex::new(Vec::new()),
         })
@@ -1917,7 +2000,13 @@ impl RustfsFreshHealAdapter {
             return Ok(());
         }
         let receipt = self
-            .request(Method::GET, REPLACEMENT_STATUS_PATH, &[], Vec::new(), None)
+            .request(
+                Method::GET,
+                REPLACEMENT_RESOURCE,
+                &[("view", "DETAIL")],
+                Vec::new(),
+                None,
+            )
             .await?;
         let envelope = parse_replacement_status(&receipt)?;
         let cluster = envelope
@@ -1936,34 +2025,38 @@ impl RustfsFreshHealAdapter {
         Ok(())
     }
 
-    pub(crate) async fn set_expected_target_drive(&self, drive_uuid: String) -> Result<()> {
+    pub(crate) async fn set_expected_target_drive(
+        &self,
+        drive_uuid: String,
+        slot_digest: String,
+    ) -> Result<()> {
         ensure!(
             !drive_uuid.trim().is_empty(),
             "expected heal drive UUID is empty"
         );
+        let target = (drive_uuid, slot_digest);
         let mut expected = self.expected_target_drive.lock().await;
         ensure!(
-            expected
-                .as_ref()
-                .is_none_or(|existing| existing == &drive_uuid),
+            expected.as_ref().is_none_or(|existing| existing == &target),
             "expected heal target drive changed"
         );
-        *expected = Some(drive_uuid);
+        *expected = Some(target);
         Ok(())
     }
 
     pub(crate) async fn register_start_intent(&self) -> Result<String> {
         if self.case.heal_mode() == Some(crate::fault::storage_recovery::HealMode::AdminDeep) {
-            let bucket = self
-                .admin_heal_path
-                .strip_prefix(ADMIN_HEAL_PATH)
-                .context("admin heal path escaped the expected route")?;
             let mut state = self.admin_start.lock().await;
             ensure!(
                 matches!(*state, AdminHealStartState::NotStarted),
                 "admin heal start intent was already registered"
             );
-            *state = AdminHealStartState::ambiguous(bucket, "", &self.admin_heal_path, now_ms());
+            *state = AdminHealStartState::ambiguous(
+                &self.heal_bucket,
+                "",
+                &format!("{}?requestId={}", heal_jobs::COLLECTION, self.request_id),
+                now_ms(),
+            );
         }
         self.start_state_json().await
     }
@@ -1983,24 +2076,27 @@ impl RustfsFreshHealAdapter {
             }
             StorageRecoveryCase::FreshVolumeReplacementAdminDeep
             | StorageRecoveryCase::FreshVolumeReplacementPartitionDuringHeal => {
-                ensure!(
-                    matches!(
-                        *self.admin_start.lock().await,
-                        AdminHealStartState::Ambiguous { .. }
-                    ),
-                    "admin heal request was not registered before transmission"
-                );
-                let body = serde_json::to_vec(&json!({
-                    "recursive": true,
-                    "scanMode": 2,
-                    "pool": self.pool_index,
-                    "set": self.set_index,
-                }))?;
+                let AdminHealStartState::Ambiguous {
+                    requested_at_ms, ..
+                } = self.admin_start.lock().await.clone()
+                else {
+                    bail!("admin heal request was not registered before transmission")
+                };
+                let body = heal_jobs::start(
+                    &self.heal_bucket,
+                    "",
+                    json!({
+                        "recursive": true,
+                        "scanMode": 2,
+                        "pool": self.pool_index,
+                        "set": self.set_index,
+                    }),
+                )?;
                 let first = self
                     .request(
                         Method::POST,
-                        &self.admin_heal_path,
-                        &[],
+                        heal_jobs::COLLECTION,
+                        &[("requestId", &self.request_id)],
                         body.clone(),
                         Some("application/json"),
                     )
@@ -2010,8 +2106,8 @@ impl RustfsFreshHealAdapter {
                     Err(response_loss) => (
                         self.request(
                             Method::POST,
-                            &self.admin_heal_path,
-                            &[],
+                            heal_jobs::COLLECTION,
+                            &[("requestId",&self.request_id)],
                             body,
                             Some("application/json"),
                         )
@@ -2025,30 +2121,20 @@ impl RustfsFreshHealAdapter {
                     ),
                 };
                 ensure_success(&receipt, "start admin deep heal")?;
-                let start_body: Value = serde_json::from_str(&receipt.response_body)
-                    .context("decode admin heal start response")?;
-                let token = start_body
-                    .pointer("/clientToken")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty())
-                    .context("admin heal start response lacks clientToken")?
-                    .to_string();
-                let status = self
-                    .request(
-                        Method::POST,
-                        &self.admin_heal_path,
-                        &[("clientToken", token.as_str())],
-                        Vec::new(),
-                        None,
-                    )
-                    .await
-                    .context("reconcile admin heal start with exact-scope status")?;
-                let observer = self.admin_start.lock().await.own(
-                    &receipt,
-                    &status,
+                let job = Job::accepted(&receipt.response_body, &self.heal_bucket, "")?;
+                let observer = HealObserverIdentity::AdminOperation {
+                    operation_id: job.name.clone(),
+                };
+                *self.admin_start.lock().await = AdminHealStartState::V5Owned {
+                    job,
+                    request_id: self.request_id.clone(),
+                    requested_at_ms,
+                    acknowledged_at_ms: receipt.observed_at_ms,
                     reconciled_after_response_loss,
-                )?;
+                };
                 *self.owned_observer.lock().await = Some(observer);
+                // Return ownership before polling. The runner cancels a job on
+                // wait failure only after this phase has succeeded.
                 Ok(())
             }
             _ => unreachable!("constructor validates fresh-volume case"),
@@ -2059,7 +2145,13 @@ impl RustfsFreshHealAdapter {
         match self.case {
             StorageRecoveryCase::FreshVolumeReplacementAutomaticReplacement => {
                 let receipt = self
-                    .request(Method::GET, REPLACEMENT_STATUS_PATH, &[], Vec::new(), None)
+                    .request(
+                        Method::GET,
+                        REPLACEMENT_RESOURCE,
+                        &[("view", "DETAIL")],
+                        Vec::new(),
+                        None,
+                    )
                     .await?;
                 let envelope = parse_replacement_status(&receipt)?;
                 let cluster = envelope
@@ -2071,10 +2163,16 @@ impl RustfsFreshHealAdapter {
                 );
                 let baseline = self.baseline_replacement_tasks.lock().await.clone();
                 let expected_set = format!("pool_{}_set_{}", self.pool_index, self.set_index);
+                let (expected_drive, expected_slot) = self
+                    .expected_target_drive
+                    .lock()
+                    .await
+                    .clone()
+                    .context("automatic replacement target drive is not bound")?;
                 let mut matching = cluster.records.into_iter().filter(|record| {
                     !baseline.contains(&record.task_id)
                         && record.set_disk_id.as_deref() == Some(expected_set.as_str())
-                        && !record.target_slots.is_empty()
+                        && record.target_slots.contains(&expected_slot)
                 });
                 let Some(record) = matching.next() else {
                     return Ok(None);
@@ -2087,12 +2185,6 @@ impl RustfsFreshHealAdapter {
                     record.generation.as_deref() == Some(record.task_id.as_str()),
                     "automatic replacement task lacks its actual generation identity"
                 );
-                let expected_drive = self
-                    .expected_target_drive
-                    .lock()
-                    .await
-                    .clone()
-                    .context("automatic replacement target drive is not bound")?;
                 ensure!(
                     record.set_disk_id.as_deref() == Some(expected_set.as_str()),
                     "automatic replacement task targets another erasure set"
@@ -2115,7 +2207,7 @@ impl RustfsFreshHealAdapter {
                     repaired: record.repaired,
                     failed: record.failed,
                     cluster_definitive: true,
-                    // The v4 record identifies the exact erasure set and
+                    // The record identifies the exact erasure set and
                     // durable generation, while live membership binds the new
                     // drive UUID to that set.
                     target_drive_uuid: Some(expected_drive),
@@ -2134,31 +2226,59 @@ impl RustfsFreshHealAdapter {
                 let HealObserverIdentity::AdminOperation { operation_id } = &observer else {
                     bail!("owned heal identity is not an admin operation")
                 };
+                let AdminHealStartState::V5Owned {
+                    job,
+                    requested_at_ms,
+                    acknowledged_at_ms,
+                    ..
+                } = self.admin_start.lock().await.clone()
+                else {
+                    bail!("missing owned V5 job")
+                };
+                ensure!(&job.name == operation_id, "job changed");
                 let receipt = self
-                    .request(
-                        Method::POST,
-                        &self.admin_heal_path,
-                        &[("clientToken", operation_id.as_str())],
-                        Vec::new(),
-                        None,
-                    )
+                    .request(Method::GET, &job.path(), &[], Vec::new(), None)
                     .await?;
                 ensure_success(&receipt, "poll admin deep heal")?;
-                let expected_drive = self
+                ensure!(
+                    requested_at_ms <= acknowledged_at_ms
+                        && acknowledged_at_ms <= receipt.observed_at_ms,
+                    "heal acknowledgement out of order"
+                );
+                let progress = job.status(&receipt.response_body)?;
+                let state = match heal_jobs::summary(&progress)? {
+                    "finished" => HealProgressState::Completed,
+                    "running" => HealProgressState::Running,
+                    _ => HealProgressState::Failed,
+                };
+                // Queued jobs have no observed counters yet. Do not emit a
+                // zero sample or accept a terminal job with missing counters.
+                if state == HealProgressState::Running
+                    && ["completed", "objectsHealed", "objectsFailed"]
+                        .iter()
+                        .all(|key| progress.get(key).is_none())
+                {
+                    return Ok(None);
+                }
+                let (scanned, repaired, failed) = heal_jobs::counts(&progress)?;
+                let (expected_drive, _) = self
                     .expected_target_drive
                     .lock()
                     .await
                     .clone()
                     .context("admin replacement target drive is not bound")?;
-                normalize_admin_status(
+                Ok(Some(NormalizedHealObservation {
                     observer,
-                    receipt.observed_at_ms,
-                    &receipt.response_body,
-                    &expected_drive,
-                    self.pool_index,
-                    self.set_index,
-                )
-                .map(Some)
+                    observed_at_ms: receipt.observed_at_ms,
+                    state,
+                    scanned,
+                    repaired,
+                    failed,
+                    cluster_definitive: true,
+                    target_drive_uuid: Some(expected_drive),
+                    pool_index: self.pool_index,
+                    set_index: self.set_index,
+                }))
             }
             _ => unreachable!("constructor validates fresh-volume case"),
         }
@@ -2169,28 +2289,24 @@ impl RustfsFreshHealAdapter {
             return Ok(OwnedHealCancel::NoOwnedHeal);
         }
         let state = self.admin_start.lock().await.clone();
-        let AdminHealStartState::Owned { operation_id, .. } = state else {
+        let AdminHealStartState::V5Owned { job, .. } = state else {
             return Ok(OwnedHealCancel::NoOwnedHeal);
         };
         ensure!(
             self.owned_observer.lock().await.as_ref()
                 == Some(&HealObserverIdentity::AdminOperation {
-                    operation_id: operation_id.clone(),
+                    operation_id: job.name.clone()
                 }),
-            "admin heal ownership state and observer identity diverged"
+            "heal identity diverged"
         );
+        let (path, body) = job.cancel()?;
         let receipt = self
-            .request(
-                Method::POST,
-                &self.admin_heal_path,
-                &[
-                    ("forceStop", "true"),
-                    ("clientToken", operation_id.as_str()),
-                ],
-                Vec::new(),
-                None,
-            )
+            .request(Method::POST, &path, &[], body, Some("application/json"))
             .await?;
+        ensure!(
+            heal_jobs::cancelled(receipt.response_body.as_bytes()),
+            "heal cancellation not confirmed"
+        );
         ensure_success(&receipt, "cancel owned admin deep heal")?;
         Ok(OwnedHealCancel::Canceled)
     }
@@ -2260,6 +2376,68 @@ fn ensure_success(receipt: &HealWireReceipt, operation: &str) -> Result<()> {
 
 fn parse_replacement_status(receipt: &HealWireReceipt) -> Result<ReplacementStatusEnvelope> {
     ensure_success(receipt, "read automatic replacement status")?;
+    if receipt.path == REPLACEMENT_RESOURCE {
+        let doc: serde_json::Value = serde_json::from_str(&receipt.response_body)?;
+        ensure!(
+            doc["name"] == "replacementRecovery"
+                && doc["progress"]["state"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s != "UNKNOWN"),
+            "indeterminate replacement recovery"
+        );
+        let mut records = vec![];
+        for item in doc["records"]
+            .as_array()
+            .context("missing replacement detail")?
+        {
+            let generation = item["generation"]
+                .as_str()
+                .context("missing replacement generation")?;
+            let id = uuid::Uuid::parse_str(generation)?;
+            let slots: Vec<String> = serde_json::from_value(item["targetSlotDigests"].clone())?;
+            ensure!(
+                !id.is_nil()
+                    && id.to_string() == generation
+                    && !slots.is_empty()
+                    && slots.iter().all(|s| s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
+                "invalid replacement identity"
+            );
+            let state = item["state"]
+                .as_str()
+                .context("missing replacement state")?
+                .to_ascii_lowercase();
+            normalize_replacement_state(&state)?;
+            ensure!(
+                state != "completed" || item["verifiedAt"].is_string(),
+                "unverified replacement completion"
+            );
+            records.push(ReplacementTaskRecord {
+                task_id: generation.to_string(),
+                generation: Some(generation.to_string()),
+                set_disk_id: Some(
+                    item["setDiskId"]
+                        .as_str()
+                        .context("missing replacement set")?
+                        .to_owned(),
+                ),
+                state,
+                target_slots: slots,
+                scanned: 0,
+                repaired: 0,
+                failed: 0,
+                pool_index: None,
+                set_index: None,
+            });
+        }
+        return Ok(ReplacementStatusEnvelope {
+            cluster: Some(ReplacementClusterStatus {
+                definitive: true,
+                records,
+            }),
+        });
+    }
     serde_json::from_str(&receipt.response_body)
         .context("decode automatic replacement status response")
 }
@@ -2274,6 +2452,7 @@ fn normalize_replacement_state(state: &str) -> Result<HealProgressState> {
     }
 }
 
+#[cfg(test)]
 fn normalize_admin_status(
     observer: HealObserverIdentity,
     observed_at_ms: u64,
@@ -3287,7 +3466,10 @@ impl<'a> FreshVolumeDriver<'a> {
             .clone();
         let inventory = rustfs_target_inventory(&self.config.cluster, true, false)?;
         let (access_key, secret_key) = resources::test_credentials();
-        let layout = read_erasure_layout(&endpoint, "us-east-1", access_key, secret_key).await?;
+        let (admin_endpoint, _admin_forward) =
+            super::runner::access::management_access(&self.config.cluster, &endpoint).await?;
+        let layout =
+            read_erasure_layout(&admin_endpoint, "us-east-1", access_key, secret_key).await?;
         let (shape, membership) = single_set_runtime_topology(&inventory, &layout)?;
         Ok((inventory, layout, shape, membership))
     }
@@ -4235,7 +4417,10 @@ impl StorageRecoveryCaseDriver for FreshVolumeDriver<'_> {
         );
 
         let (access_key, secret_key) = resources::test_credentials();
-        let layout = read_erasure_layout(&endpoint, "us-east-1", access_key, secret_key).await?;
+        let (admin_endpoint, _admin_forward) =
+            super::runner::access::management_access(&self.config.cluster, &endpoint).await?;
+        let layout =
+            read_erasure_layout(&admin_endpoint, "us-east-1", access_key, secret_key).await?;
         let shape = ErasureSetShape::from_runtime_single_set(
             inventory.pod_proofs.len(),
             1,
@@ -4605,7 +4790,8 @@ impl StorageRecoveryCaseDriver for FreshVolumeDriver<'_> {
             &serde_json::to_string_pretty(&vec![observation])?,
         )?;
         let heal_adapter = Arc::new(RustfsFreshHealAdapter::new(
-            &endpoint,
+            crate::fault::runner::access::management_access(&self.config.cluster, &endpoint)
+                .await?,
             access_key,
             secret_key,
             self.plan.case,
@@ -4912,6 +5098,19 @@ impl StorageRecoveryCaseDriver for FreshVolumeDriver<'_> {
             .rustfs_drive_uuid
             .clone()
             .context("adopted replacement lacks a RustFS drive UUID")?;
+        let mut slots = layout
+            .servers
+            .iter()
+            .flat_map(|server| &server.drives)
+            .filter(|d| d.uuid == replacement_drive && d.pool_index == 0 && d.set_index == 0);
+        let slot = slots
+            .next()
+            .and_then(|drive| drive.slot_digest.clone())
+            .context("no runtime endpoint for the adopted drive")?;
+        ensure!(
+            slots.next().is_none(),
+            "ambiguous runtime slot for the adopted drive"
+        );
         let replacement_mount_device_id = adopted_probe.device_major_minor.clone();
         ensure!(
             adopted_probe.canonical_device == empty_probe.canonical_device
@@ -5058,7 +5257,7 @@ impl StorageRecoveryCaseDriver for FreshVolumeDriver<'_> {
                 .context("fresh-volume heal adapter was not initialized")?
         };
         heal_adapter
-            .set_expected_target_drive(replacement_drive)
+            .set_expected_target_drive(replacement_drive, slot)
             .await?;
         if let Some(pause) = self
             .operator_pause
@@ -6384,6 +6583,49 @@ mod tests {
 
         config.host_mutation_allowed_persistent_volumes.pop();
         assert!(StaticLocalPvFixturePlan::parse(&config).is_err());
+    }
+
+    #[tokio::test]
+    async fn first_status_failure_preserves_the_admitted_heal_for_cleanup() {
+        use axum::{Json, Router, http::StatusCode, routing::any};
+        let id = uuid::Uuid::new_v4();
+        let service = Router::new().fallback(any(move |request:axum::extract::Request|async move {
+            match (request.method().as_str(), request.uri().path()) {
+                ("POST", heal_jobs::COLLECTION) => (StatusCode::ACCEPTED,Json(json!({
+                    "name":format!("healJobs/{id}"), "etag":format!("\"{}\"","1".repeat(64)),
+                    "taskIdDigest":"2".repeat(64), "bucket":"dedicated", "progress":{"state":"ACCEPTED"}
+                }))),
+                ("GET",path) if path==format!("{}/{id}",heal_jobs::COLLECTION) =>
+                    (StatusCode::SERVICE_UNAVAILABLE,Json(json!({}))),
+                ("POST",path) if path==format!("{}/{id}:cancel",heal_jobs::COLLECTION) =>
+                    (StatusCode::OK,Json(json!({"accepted":true,"state":"CANCELLED"}))),
+                _ => (StatusCode::BAD_REQUEST,Json(json!({}))),
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+        let adapter = RustfsFreshHealAdapter::new(
+            (endpoint, None),
+            "access",
+            "secret",
+            StorageRecoveryCase::FreshVolumeReplacementAdminDeep,
+            0,
+            0,
+            "dedicated",
+        )
+        .unwrap();
+        adapter.register_start_intent().await.unwrap();
+        adapter
+            .start_registered()
+            .await
+            .expect("the runner must see admission before the first poll");
+        assert!(adapter.observe().await.is_err());
+        assert!(matches!(
+            adapter.cancel_owned().await.unwrap(),
+            OwnedHealCancel::Canceled
+        ));
+        server.abort();
     }
 
     #[test]

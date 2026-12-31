@@ -29,7 +29,7 @@ use std::{sync::Arc, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const STATE: &str = "rustfs_oidc_state";
-const CALLBACK: &str = "/rustfs/admin/v3/oidc/callback/default";
+const CALLBACK: &str = "/rustfs/admin/auth/v5/oidc/callback/default";
 
 fn client(jar: Arc<Jar>) -> Result<Client> {
     Ok(Client::builder()
@@ -164,7 +164,9 @@ pub(crate) async fn login(
     let browser = client(jar.clone())?;
     let callback = format!("{endpoint}{CALLBACK}");
     let auth = send(
-        browser.get(format!("{endpoint}/rustfs/admin/v3/oidc/authorize/default")),
+        browser.get(format!(
+            "{endpoint}/rustfs/admin/auth/v5/oidc/authorize/default"
+        )),
         StatusCode::FOUND,
         "RustFS authorize",
     )

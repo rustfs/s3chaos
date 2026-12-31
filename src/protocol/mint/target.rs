@@ -702,7 +702,7 @@ async fn read_mint_target_identity(
 ) -> Result<TargetFingerprint> {
     let endpoint = mint_admin_endpoint(server_endpoint, enable_https)?;
     let credentials = EnvCredentialProvider.resolve("root")?;
-    let server_info = RustfsAdminClient::new(&endpoint, region, credentials)?
+    let server_info = RustfsAdminClient::for_data_endpoint(&endpoint, region, credentials)?
         .server_info()
         .await
         .context("query the live RustFS target identity for Mint")?;

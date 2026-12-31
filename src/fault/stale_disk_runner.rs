@@ -14,6 +14,7 @@
 
 //! Fail-closed execution route for the planned stale-disk-return qualification.
 
+use super::heal_jobs::{self, Job};
 use std::{
     net::SocketAddr,
     sync::mpsc::{self, Receiver, RecvTimeoutError},
@@ -132,21 +133,6 @@ struct StalePathHealEvidence {
     start: RawStaleAdminReceipt,
     status_samples: Vec<RawStaleAdminReceipt>,
     terminal_summary: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HealStartBody {
-    client_token: String,
-    client_address: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HealStatusBody {
-    summary: String,
-    #[serde(rename = "detail", default)]
-    failure_detail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1139,23 +1125,22 @@ async fn run_stale_path_heal(
     request: StaleHealRequest<'_>,
 ) -> Result<StalePathHealEvidence> {
     let operation_id = uuid::Uuid::new_v4().to_string();
-    let path = format!(
-        "/rustfs/admin/v3/heal/{}/{}",
-        percent_encode_path_segment(&request.identity.bucket),
-        percent_encode_path_segment(request.object_key)
-    );
-    let request_body = serde_json::to_vec(&serde_json::json!({
-        "recursive": false,
-        "dryRun": request.dry_run,
-        "remove": true,
-        "recreate": false,
-        "scanMode": 0,
-        "updateParity": false,
-        "nolock": false,
-        "pool": environment.volume.pool_index,
-        "set": environment.volume.set_index,
-    }))?;
-    let mut owned_token = None::<String>;
+    let request_body = heal_jobs::start(
+        &request.identity.bucket,
+        request.object_key,
+        serde_json::json!({
+            "recursive": false,
+            "dryRun": request.dry_run,
+            "remove": true,
+            "recreate": false,
+            "scanMode": 1,
+            "updateParity": false,
+            "nolock": false,
+            "pool": environment.volume.pool_index,
+            "set": environment.volume.set_index,
+        }),
+    )?;
+    let mut owned_job = None::<Job>;
     let attempt = async {
         request.deadline.check()?;
         renew_stale_ownership(environment, disk, owned_context, false).await?;
@@ -1166,27 +1151,25 @@ async fn run_stale_path_heal(
             .admin
             .request(
                 Method::POST,
-                &path,
-                &[],
+                heal_jobs::COLLECTION,
+                &[("requestId", &operation_id)],
                 request_body,
                 Some("application/json"),
             )
             .await?;
         let completed_at_ms = now_ms()?.max(started_at_ms + 1);
         let start = raw_stale_admin_receipt(
-            "v3/heal/path-start",
+            "v5/healJobs/start",
             started_at_ms,
             completed_at_ms,
             response,
         )?;
-        let start_body = serde_json::from_str::<HealStartBody>(&start.response_body)
-            .context("decode stale path heal start")?;
-        ensure!(
-            !start_body.client_token.trim().is_empty()
-                && !start_body.client_address.trim().is_empty(),
-            "stale path heal start lacks an owned client token or address"
-        );
-        owned_token = Some(start_body.client_token.clone());
+        let job = Job::accepted(
+            &start.response_body,
+            &request.identity.bucket,
+            request.object_key,
+        )?;
+        owned_job = Some(job.clone());
         let mut status_samples = Vec::new();
         loop {
             request.deadline.check()?;
@@ -1194,29 +1177,22 @@ async fn run_stale_path_heal(
             let status_started_at_ms = now_ms()?;
             let response = request
                 .admin
-                .request(
-                    Method::POST,
-                    &path,
-                    &[("clientToken", start_body.client_token.as_str())],
-                    Vec::new(),
-                    None,
-                )
+                .request(Method::GET, &job.path(), &[], Vec::new(), None)
                 .await?;
             let status_completed_at_ms = now_ms()?.max(status_started_at_ms + 1);
             let status = raw_stale_admin_receipt(
-                "v3/heal/path-status",
+                "v5/healJobs/status",
                 status_started_at_ms,
                 status_completed_at_ms,
                 response,
             )?;
-            let body = serde_json::from_str::<HealStatusBody>(&status.response_body)
-                .context("decode stale path heal status")?;
-            let summary = body.summary.clone();
+            let progress = job.status(&status.response_body)?;
+            let summary = heal_jobs::summary(&progress)?.to_owned();
             status_samples.push(status);
             match summary.as_str() {
                 "running" => tokio::time::sleep(STALE_HEAL_POLL_INTERVAL).await,
-                "finished" if body.failure_detail.is_empty() => {
-                    owned_token = None;
+                "finished" => {
+                    owned_job = None;
                     return Ok(StalePathHealEvidence {
                         operation_id,
                         bucket: request.identity.bucket.clone(),
@@ -1230,16 +1206,13 @@ async fn run_stale_path_heal(
                         terminal_summary: summary,
                     });
                 }
-                other => bail!(
-                    "owned stale path heal ended in unsupported state {other:?}: {}",
-                    body.failure_detail
-                ),
+                other => bail!("owned stale path heal ended in unsupported state {other:?}"),
             }
         }
     }
     .await;
     if let Err(primary) = attempt {
-        let Some(token) = owned_token else {
+        let Some(job) = owned_job else {
             return Err(primary);
         };
         if let Err(ownership) = renew_stale_ownership(environment, disk, owned_context, false).await
@@ -1248,18 +1221,18 @@ async fn run_stale_path_heal(
                 "owned path-heal cancellation skipped because storage ownership could not be renewed: {ownership:#}"
             )));
         }
+        let (path, payload) = job.cancel()?;
         let cancel = request
             .admin
-            .request(
-                Method::POST,
-                &path,
-                &[("forceStop", "true"), ("clientToken", token.as_str())],
-                Vec::new(),
-                None,
-            )
+            .request(Method::POST, &path, &[], payload, Some("application/json"))
             .await;
         return match cancel {
-            Ok(response) if (200..300).contains(&response.status) => Err(primary),
+            Ok(response)
+                if (200..300).contains(&response.status)
+                    && heal_jobs::cancelled(&response.body) =>
+            {
+                Err(primary)
+            }
             Ok(response) => Err(primary.context(format!(
                 "owned path-heal cancellation also returned HTTP {}",
                 response.status
@@ -1269,20 +1242,7 @@ async fn run_stale_path_heal(
             ))),
         };
     }
-    unreachable!("successful path heal returns from its terminal status branch")
-}
-
-fn percent_encode_path_segment(segment: &str) -> String {
-    let mut encoded = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write as _;
-            write!(&mut encoded, "%{byte:02X}").expect("write to String");
-        }
-    }
-    encoded
+    attempt
 }
 
 async fn resolve_stale_volume_identity(
@@ -1749,8 +1709,10 @@ pub(crate) async fn run_stale_disk_case(
         case_name: scenario.case_name.to_string(),
         bucket: context.bucket.clone(),
     };
+    let (admin_endpoint, _admin_forward) =
+        crate::fault::runner::access::management_access(&config.cluster, &endpoint).await?;
     let admin = RustfsAdminTransport::new(
-        &endpoint,
+        &admin_endpoint,
         "us-east-1",
         access_key,
         secret_key,

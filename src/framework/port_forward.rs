@@ -109,6 +109,18 @@ impl PortForwardSpec {
         ))
     }
 
+    pub fn tenant_management_on_available_port(
+        namespace: impl Into<String>,
+        tenant_name: impl Into<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            namespace: namespace.into(),
+            service: format!("svc/{}-console", tenant_name.into()),
+            local_port: available_local_port()?,
+            remote_port: 9001,
+        })
+    }
+
     pub fn pod_on_available_port(
         namespace: impl Into<String>,
         pod_name: impl Into<String>,

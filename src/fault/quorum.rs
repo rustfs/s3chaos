@@ -254,7 +254,7 @@ pub struct QuorumVolumeTargetProof {
     pub candidates: Vec<QuorumVolumeBinding>,
 }
 
-/// One bounded `/rustfs/admin/v3/info` observation made while the volume
+/// One bounded `/rustfs/admin/v5/cluster?view=DETAIL` observation made while the volume
 /// fault is active. This proves endpoint health only at the observation
 /// boundary; it is not evidence of continuous health between observations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,5 +1,6 @@
 """Replay a complete migration and reject independent faults in its timeline and S3 receipts."""
 
+from hashlib import sha256
 from itertools import count
 from unittest import TestCase
 from unittest.mock import patch
@@ -111,6 +112,45 @@ def example():
 
 
 class MigrationTests(TestCase):
+    def test_v5_replay_binds_topology_and_decommission_receipts(self):
+        data = example()
+        paths = m.volumes(9000)
+        hashes = {k: "sha256:" + sha256(v.encode()).hexdigest() for k, v in paths.items()}
+        names = {k: "pools/" + str(i)*64 for i, k in enumerate(paths)}
+        endpoint = "http://127.0.0.1:9001"
+        tag = '"'+"f"*64+'"'
+        job = dict(name="decommissions/" + "a"*64, pools=[names[m.migration.PATHS[0]]])
+        for label, entry in data["checks"].items():
+            row = entry["result"]
+            row.update(management=endpoint, hashes=hashes, body=None)
+            if label == "evacuate":
+                rid = str(uuid4())
+                row.update(requestId=rid, url=endpoint+"/rustfs/admin/v5/decommissions?requestId="+rid,
+                           body=dict(pools=job["pools"], etag=tag), receipt=job)
+                continue
+            status = not label.endswith("-layout")
+            keys = m.migration.PATHS if status else m.migration.layout(label.removesuffix("-layout"))
+            items = [dict(poolIndex=i, name=names[k], endpointSetHash=hashes[k], state="CONFIGURED")
+                     for i, k in enumerate(keys)]
+            for record in row["pools"]:
+                record["name"] = names[record["path"]]
+            if status:
+                record = row["pools"][0]
+                progress = dict(state=record["state"].upper(), objectsDecommissioned=str(record["moved"]),
+                                objectsDecommissionedFailed="0")
+                items[0].update(state=record["status"].upper(), decommission=job | dict(progress=progress))
+            row.update(url=endpoint+"/rustfs/admin/v5/pools?view=OPERATIONS",
+                       receipt=dict(pools=items, snapshotEtag=tag, decommissionStatus=dict(state="AVAILABLE")))
+        self.assertTrue(m.complete(data, data["requests"]))
+        checks = data["checks"]
+        for target, change in (
+                (checks["moving"]["result"], dict(management=data["endpoints"][0])),
+                (checks["evacuate"]["result"]["body"], dict(etag='"'+"e"*64+'"')),
+                (checks["evacuate"]["result"]["body"], dict(pools=[names[m.migration.PATHS[1]]])),
+                (checks["progress-0"]["result"]["receipt"]["pools"][0], dict(endpointSetHash=hashes[m.migration.PATHS[1]]))):
+            with self.subTest(change=change), patch.dict(target, change):
+                self.assertFalse(m.complete(data, data["requests"]))
+
     def test_pages_writes_pools_and_processes_are_bound_to_the_same_move(self):
         case = qualification.catalog()[m.CASE]
         data = example()

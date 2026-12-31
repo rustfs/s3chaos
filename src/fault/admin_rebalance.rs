@@ -876,14 +876,16 @@ fn rebalance_window(requests: &[AdminRequestEvidence]) -> Result<(u64, u64)> {
     let start = requests
         .iter()
         .find(|request| {
-            request.method == "POST" && request.path == "/rustfs/admin/v3/rebalance/start"
+            request.method == "POST"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/start"
         })
         .context("admin-rebalance operation lacks its start receipt")?;
     let terminal = requests
         .iter()
         .rev()
         .find(|request| {
-            request.method == "GET" && request.path == "/rustfs/admin/v3/rebalance/status"
+            request.method == "GET"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/status"
         })
         .context("admin-rebalance operation lacks its terminal status receipt")?;
     ensure!(
@@ -907,7 +909,7 @@ fn overlapping_status_request_ids(
         .iter()
         .filter(|request| {
             request.method == "GET"
-                && request.path == "/rustfs/admin/v3/rebalance/status"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/status"
                 && strict_intervals_overlap(
                     request.started_at_ms,
                     request.observed_at_ms,
@@ -947,7 +949,8 @@ fn validate_overlap_progress_receipts(
     let status_requests = requests
         .iter()
         .filter(|request| {
-            request.method == "GET" && request.path == "/rustfs/admin/v3/rebalance/status"
+            request.method == "GET"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/status"
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -1205,10 +1208,21 @@ impl LiveAdminRebalanceDriver {
         fixture.validate_complete()?;
         self.persist_fixture(&fixture).await?;
 
-        let layout =
-            crate::rustfs::read_erasure_layout(&endpoint, "us-east-1", access_key, secret_key)
-                .await
-                .context("capture healthy two-pool RustFS layout")?;
+        let (admin_endpoint, mut admin_forward) = tenant_port_forward(&self.config.cluster)?;
+        wait_for_tenant_s3(
+            &mut admin_forward,
+            &admin_endpoint,
+            self.config.cluster.timeout,
+        )
+        .await?;
+        let layout = crate::rustfs::read_erasure_layout(
+            &admin_endpoint,
+            "us-east-1",
+            access_key,
+            secret_key,
+        )
+        .await
+        .context("capture healthy two-pool RustFS layout")?;
         let health_baseline = RecoveryHealthBaseline::from_layout(&layout, now_ms())
             .context("two-pool RustFS layout is not healthy before rebalance")?;
         context.events.record(
@@ -1218,13 +1232,6 @@ impl LiveAdminRebalanceDriver {
             Some(serde_json::to_value(&health_baseline)?),
         )?;
 
-        let (admin_endpoint, mut admin_forward) = tenant_port_forward(&self.config.cluster)?;
-        wait_for_tenant_s3(
-            &mut admin_forward,
-            &admin_endpoint,
-            self.config.cluster.timeout,
-        )
-        .await?;
         let adapter = Arc::new(
             RustfsAdminTopologyAdapter::connect(admin_forward, "us-east-1", access_key, secret_key)
                 .await

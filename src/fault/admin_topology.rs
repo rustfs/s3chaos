@@ -31,6 +31,9 @@ use crate::framework::port_forward::{
 };
 use crate::rustfs::{RustfsAdminResponse, RustfsAdminTransport};
 
+mod v5;
+
+// Historical operation labels for saved transcripts.
 pub const ADMIN_PREFIX: &str = "/rustfs/admin/v3";
 pub const ADMIN_TOPOLOGY_PROOF_ARTIFACT: &str = "admin-topology-proof.json";
 pub const ADMIN_OPERATION_ARTIFACT: &str = "admin-operation.json";
@@ -290,6 +293,10 @@ pub struct RebalanceStopPropagationStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminRequestEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<v5::Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<Value>,
     pub target: AdminRequestTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_probe: Option<AdminRuntimeBinding>,
@@ -350,6 +357,10 @@ impl AdminEndpointIdentity {
 
     fn from_live_port_forward(port_forward: &mut PortForwardGuard) -> Result<Self> {
         let snapshot = port_forward.capture_target()?;
+        ensure!(
+            snapshot.spec().remote_port == 9001,
+            "live admin requests require the management port"
+        );
         let service: Value = serde_json::from_str(snapshot.service_response_body())
             .context("decode captured Kubernetes Service GET response")?;
         let tenant_name = required_string(&service, "/spec/selector/rustfs.tenant")?;
@@ -451,8 +462,18 @@ impl AdminEndpointIdentity {
                 && endpoint.query().is_none()
                 && endpoint.fragment().is_none()
                 && self.local_endpoint == format!("http://127.0.0.1:{local_port}")
-                && self.remote_port == 9000,
-            "admin endpoint is not an exact loopback port-forward to the current Tenant I/O service"
+                && matches!(self.remote_port, 9000 | 9001)
+                && self.service_name
+                    == format!(
+                        "{}-{}",
+                        self.tenant_name,
+                        if self.remote_port == 9001 {
+                            "console"
+                        } else {
+                            "io"
+                        }
+                    ),
+            "admin endpoint is not an exact loopback port-forward to the current Tenant service"
         );
         let cluster: Value = serde_json::from_str(&self.cluster_response_body)
             .context("decode captured Kubernetes cluster identity response")?;
@@ -509,7 +530,15 @@ impl AdminEndpointIdentity {
         self.validate()?;
         ensure!(
             self.namespace == namespace
-                && self.service_name == format!("{tenant}-io")
+                && self.service_name
+                    == format!(
+                        "{tenant}-{}",
+                        if self.remote_port == 9001 {
+                            "console"
+                        } else {
+                            "io"
+                        }
+                    )
                 && self.tenant_name == tenant
                 && self.tenant_uid == tenant_uid
                 && serde_json::from_str::<Value>(&self.service_response_body)
@@ -594,7 +623,7 @@ impl AdminRuntimeBinding {
         started_at_ms: u64,
         observed_at_ms: u64,
     ) -> Result<Self> {
-        require_success(response, &format!("{ADMIN_PREFIX}/info"))?;
+        require_success(response, "/rustfs/admin/v5/cluster")?;
         let response_body = String::from_utf8(response.body.clone())
             .context("RustFS admin info response is not UTF-8 JSON")?;
         let deployment_id = deployment_id_from_info(&response_body)?;
@@ -643,6 +672,7 @@ impl AdminRuntimeBinding {
 
 impl AdminRequestEvidence {
     pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_v5()?;
         self.target.endpoint.validate()?;
         ensure!(
             !self.target.deployment_id.trim().is_empty()
@@ -838,8 +868,8 @@ impl AdminPoolSnapshot {
                     <= request_runtime.target.endpoint.cluster_started_at_ms
                 && request_runtime.observed_at_ms <= self.request.started_at_ms
                 && self.request.method == "GET"
-                && self.request.path == "/rustfs/admin/v3/pools/list"
-                && self.request.query.is_empty()
+                && self.request.operation_path() == "/rustfs/admin/v3/pools/list"
+                && self.request.matches_query(None)
                 && (200..300).contains(&self.request.status),
             "pool snapshot is not bound to one Kubernetes Tenant GET and one successful pools/list observation"
         );
@@ -932,6 +962,10 @@ impl RustfsAdminTopologyAdapter {
         secret_key: &str,
         port_forward: Option<PortForwardGuard>,
     ) -> Result<Self> {
+        ensure!(
+            endpoint.remote_port == 9001,
+            "live admin requests require the management port"
+        );
         let transport = RustfsAdminTransport::new(
             &endpoint.local_endpoint,
             region,
@@ -992,7 +1026,7 @@ impl RustfsAdminTopologyAdapter {
             endpoint,
             deployment_id: self.runtime.target.deployment_id.clone(),
         };
-        let runtime_probe = if *method != Method::GET || path == "/rustfs/admin/v3/pools/list" {
+        let runtime_probe = if *method != Method::GET || path == v5::POOLS {
             let current = probe_runtime_binding(&self.transport, target.endpoint.clone()).await?;
             self.runtime.require_same_runtime(&current)?;
             Some(current)
@@ -1005,62 +1039,6 @@ impl RustfsAdminTopologyAdapter {
         Ok(AdminRequestPreflight {
             target,
             runtime_probe,
-        })
-    }
-
-    async fn json<T: for<'de> Deserialize<'de>>(
-        &self,
-        method: Method,
-        path: &str,
-        query: &[(&str, &str)],
-    ) -> Result<AdminCall<T>> {
-        let preflight = self.ensure_request_target(&method, path).await?;
-        let started_at_ms = now_ms();
-        let response = self
-            .transport
-            .request(method.clone(), path, query, Vec::new(), None)
-            .await?;
-        let observed_at_ms = now_ms();
-        require_success(&response, path)?;
-        let request = request_evidence(
-            preflight,
-            method,
-            path,
-            query,
-            &response,
-            (started_at_ms, observed_at_ms),
-            Some(&response.body),
-        );
-        let value = serde_json::from_slice(&response.body)
-            .with_context(|| format!("decode RustFS admin response for {path}"))?;
-        Ok(AdminCall { value, request })
-    }
-
-    async fn empty(
-        &self,
-        method: Method,
-        path: &str,
-        query: &[(&str, &str)],
-    ) -> Result<AdminCall<()>> {
-        let preflight = self.ensure_request_target(&method, path).await?;
-        let started_at_ms = now_ms();
-        let response = self
-            .transport
-            .request(method.clone(), path, query, Vec::new(), None)
-            .await?;
-        let observed_at_ms = now_ms();
-        require_success(&response, path)?;
-        Ok(AdminCall {
-            value: (),
-            request: request_evidence(
-                preflight,
-                method,
-                path,
-                query,
-                &response,
-                (started_at_ms, observed_at_ms),
-                None,
-            ),
         })
     }
 }
@@ -1079,6 +1057,8 @@ fn request_evidence(
         runtime_probe,
     } = preflight;
     AdminRequestEvidence {
+        selection: None,
+        request_body: None,
         target,
         runtime_probe,
         method: method.to_string(),
@@ -1104,8 +1084,8 @@ async fn probe_runtime_binding(
     let response = transport
         .request(
             Method::GET,
-            &format!("{ADMIN_PREFIX}/info"),
-            &[],
+            "/rustfs/admin/v5/cluster",
+            &[("view", "DETAIL")],
             Vec::new(),
             None,
         )
@@ -1151,77 +1131,6 @@ fn validate_pool_expression(expression: &str) -> Result<()> {
         "pool expression must not be empty"
     );
     Ok(())
-}
-
-#[async_trait]
-impl AdminTopologyPort for RustfsAdminTopologyAdapter {
-    async fn list_pools(&self) -> Result<AdminCall<Vec<AdminPool>>> {
-        self.json(Method::GET, "/rustfs/admin/v3/pools/list", &[])
-            .await
-    }
-
-    async fn start_decommission(&self, pool_id: usize, expression: &str) -> Result<AdminCall<()>> {
-        validate_pool_expression(expression)?;
-        let pool_id = pool_id.to_string();
-        self.empty(
-            Method::POST,
-            "/rustfs/admin/v3/pools/decommission",
-            &[("pool", pool_id.as_str()), ("by-id", "true")],
-        )
-        .await
-    }
-
-    async fn decommission_status(
-        &self,
-        pool_id: usize,
-        expression: &str,
-    ) -> Result<AdminCall<DecommissionPoolStatus>> {
-        validate_pool_expression(expression)?;
-        let pool_id = pool_id.to_string();
-        self.json(
-            Method::GET,
-            "/rustfs/admin/v3/decommission/status",
-            &[("pool", pool_id.as_str()), ("by-id", "true")],
-        )
-        .await
-    }
-
-    async fn cancel_decommission(&self, pool_id: usize, expression: &str) -> Result<AdminCall<()>> {
-        validate_pool_expression(expression)?;
-        let pool_id = pool_id.to_string();
-        self.empty(
-            Method::POST,
-            "/rustfs/admin/v3/pools/cancel",
-            &[("pool", pool_id.as_str()), ("by-id", "true")],
-        )
-        .await
-    }
-
-    async fn clear_decommission(&self, pool_id: usize, expression: &str) -> Result<AdminCall<()>> {
-        validate_pool_expression(expression)?;
-        let pool_id = pool_id.to_string();
-        self.empty(
-            Method::POST,
-            "/rustfs/admin/v3/pools/clear",
-            &[("pool", pool_id.as_str()), ("by-id", "true")],
-        )
-        .await
-    }
-
-    async fn start_rebalance(&self) -> Result<AdminCall<RebalanceStart>> {
-        self.json(Method::POST, "/rustfs/admin/v3/rebalance/start", &[])
-            .await
-    }
-
-    async fn rebalance_status(&self) -> Result<AdminCall<RebalanceStatus>> {
-        self.json(Method::GET, "/rustfs/admin/v3/rebalance/status", &[])
-            .await
-    }
-
-    async fn stop_rebalance(&self) -> Result<AdminCall<()>> {
-        self.empty(Method::POST, "/rustfs/admin/v3/rebalance/stop", &[])
-            .await
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1822,7 +1731,7 @@ fn validate_pre_start_snapshot(
     let (start_path, _) = admin_request_paths(&proof.scenario)?;
     let start_runtime_probe = operation_requests
         .iter()
-        .find(|request| request.method == "POST" && request.path == start_path)
+        .find(|request| request.method == "POST" && request.operation_path() == start_path)
         .and_then(|request| request.runtime_probe.as_ref())
         .context("admin start request lacks its fresh RustFS runtime probe")?;
     ensure!(
@@ -2303,7 +2212,7 @@ impl AdminOperationEvidence {
                 .as_deref()
                 .filter(|value| !value.is_empty())
                 .context("decommission target expression is missing")?;
-            let target_id_string = target_id.to_string();
+
             ensure!(
                 self.participating_pool_ids == [target_id]
                     && self.versions_moved.is_none()
@@ -2314,22 +2223,12 @@ impl AdminOperationEvidence {
             ensure!(
                 self.requests.iter().any(|request| {
                     request.method == "POST"
-                        && request.path == format!("{ADMIN_PREFIX}/pools/decommission")
-                        && request.query.len() == 2
-                        && request.query.get("pool") == Some(&target_id_string)
-                        && request
-                            .query
-                            .get("by-id")
-                            .is_some_and(|value| value == "true")
+                        && request.operation_path() == format!("{ADMIN_PREFIX}/pools/decommission")
+                        && request.matches_query(Some(target_id))
                 }) && self.requests.iter().any(|request| {
                     request.method == "GET"
-                        && request.path == format!("{ADMIN_PREFIX}/decommission/status")
-                        && request.query.len() == 2
-                        && request.query.get("pool") == Some(&target_id_string)
-                        && request
-                            .query
-                            .get("by-id")
-                            .is_some_and(|value| value == "true")
+                        && request.operation_path() == format!("{ADMIN_PREFIX}/decommission/status")
+                        && request.matches_query(Some(target_id))
                 }),
                 "decommission evidence must contain exact start and status requests for the proven pool ID"
             );
@@ -2409,12 +2308,12 @@ impl AdminOperationEvidence {
             ensure!(
                 self.requests.iter().any(|request| {
                     request.method == "POST"
-                        && request.path == format!("{ADMIN_PREFIX}/rebalance/start")
-                        && request.query.is_empty()
+                        && request.operation_path() == format!("{ADMIN_PREFIX}/rebalance/start")
+                        && request.matches_query(None)
                 }) && self.requests.iter().any(|request| {
                     request.method == "GET"
-                        && request.path == format!("{ADMIN_PREFIX}/rebalance/status")
-                        && request.query.is_empty()
+                        && request.operation_path() == format!("{ADMIN_PREFIX}/rebalance/status")
+                        && request.matches_query(None)
                 }),
                 "rebalance evidence must contain start and status requests"
             );
@@ -2443,7 +2342,7 @@ impl AdminOperationEvidence {
             .requests
             .iter()
             .rev()
-            .find(|request| request.method == "GET" && request.path == status_path)
+            .find(|request| request.method == "GET" && request.operation_path() == status_path)
             .context("admin operation lacks a terminal status response")?;
         match self.scenario.as_str() {
             ADMIN_DECOMMISSION_SCENARIO => {
@@ -2482,7 +2381,7 @@ impl AdminOperationEvidence {
                     .iter()
                     .find(|request| {
                         request.method == "POST"
-                            && request.path == "/rustfs/admin/v3/rebalance/start"
+                            && request.operation_path() == "/rustfs/admin/v3/rebalance/start"
                     })
                     .context("rebalance operation lacks its start response")?;
                 let start = parse_captured_json_response::<RebalanceStart>(
@@ -2646,7 +2545,7 @@ pub fn decommission_progress_sample(
         .require_same_runtime_identity(&call.request.target)?;
     ensure!(
         call.request.method == Method::GET.as_str()
-            && call.request.path == format!("{ADMIN_PREFIX}/decommission/status")
+            && call.request.operation_path() == format!("{ADMIN_PREFIX}/decommission/status")
             && has_exact_operation_query(
                 &call.request,
                 ADMIN_DECOMMISSION_SCENARIO,
@@ -2717,7 +2616,7 @@ pub fn validate_decommission_control_call(
         .require_same_runtime_identity(&call.request.target)?;
     ensure!(
         call.request.method == Method::POST.as_str()
-            && call.request.path == expected_path
+            && call.request.operation_path() == expected_path
             && has_exact_operation_query(
                 &call.request,
                 ADMIN_DECOMMISSION_SCENARIO,
@@ -2882,8 +2781,8 @@ pub fn rebalance_progress_sample(
         .require_same_runtime_identity(&call.request.target)?;
     ensure!(
         call.request.method == Method::GET.as_str()
-            && call.request.path == format!("{ADMIN_PREFIX}/rebalance/status")
-            && call.request.query.is_empty()
+            && call.request.operation_path() == format!("{ADMIN_PREFIX}/rebalance/status")
+            && call.request.matches_query(None)
             && (200..300).contains(&call.request.status),
         "rebalance progress source is not a successful status request"
     );
@@ -2933,7 +2832,9 @@ fn parse_captured_json_response<T: for<'de> Deserialize<'de>>(
         response_sha256 == sha256_hex(response_body.as_bytes()),
         "{label} digest does not match its captured body"
     );
-    serde_json::from_str(response_body).with_context(|| format!("decode captured {label}"))
+    request
+        .decode_response()
+        .with_context(|| format!("decode captured {label}"))
 }
 
 fn validate_request_timing(
@@ -2995,10 +2896,11 @@ fn validate_start_before_status(
     ensure!(
         requests
             .iter()
-            .filter(|request| request.path == start_path || request.path == status_path)
+            .filter(|request| request.operation_path() == start_path
+                || request.operation_path() == status_path)
             .all(|request| {
-                ((request.path == start_path && request.method == "POST")
-                    || (request.path == status_path && request.method == "GET"))
+                ((request.operation_path() == start_path && request.method == "POST")
+                    || (request.operation_path() == status_path && request.method == "GET"))
                     && exact_query(request)
             }),
         "admin start/status transcript contains a request for the wrong operation target"
@@ -3006,7 +2908,7 @@ fn validate_start_before_status(
     let starts = requests
         .iter()
         .enumerate()
-        .filter(|(_, request)| request.method == "POST" && request.path == start_path)
+        .filter(|(_, request)| request.method == "POST" && request.operation_path() == start_path)
         .collect::<Vec<_>>();
     let [(start_index, start)] = starts.as_slice() else {
         bail!("admin operation must contain exactly one start request")
@@ -3014,7 +2916,7 @@ fn validate_start_before_status(
     let statuses = requests
         .iter()
         .enumerate()
-        .filter(|(_, request)| request.method == "GET" && request.path == status_path)
+        .filter(|(_, request)| request.method == "GET" && request.operation_path() == status_path)
         .collect::<Vec<_>>();
     ensure!(
         !statuses.is_empty()
@@ -3042,12 +2944,16 @@ fn validate_operation_request_allowlist(
     let (start_path, status_path) = admin_request_paths(scenario)?;
     ensure!(
         requests.iter().all(|request| {
-            let is_start = request.method == "POST" && request.path == start_path;
-            let is_status = request.method == "GET" && request.path == status_path;
+            let is_start = request.method == "POST" && request.operation_path() == start_path;
+            let is_status = request.method == "GET" && request.operation_path() == status_path;
             let is_rollback = request.method == "POST"
                 && match scenario {
-                    ADMIN_DECOMMISSION_SCENARIO => request.path == "/rustfs/admin/v3/pools/cancel",
-                    ADMIN_REBALANCE_SCENARIO => request.path == "/rustfs/admin/v3/rebalance/stop",
+                    ADMIN_DECOMMISSION_SCENARIO => {
+                        request.operation_path() == "/rustfs/admin/v3/pools/cancel"
+                    }
+                    ADMIN_REBALANCE_SCENARIO => {
+                        request.operation_path() == "/rustfs/admin/v3/rebalance/stop"
+                    }
                     _ => false,
                 };
             (is_start || is_status || is_rollback)
@@ -3064,15 +2970,10 @@ fn has_exact_operation_query(
     target_pool_id: Option<usize>,
 ) -> bool {
     match scenario {
-        ADMIN_DECOMMISSION_SCENARIO => target_pool_id.is_some_and(|target_pool_id| {
-            request.query.len() == 2
-                && request.query.get("pool") == Some(&target_pool_id.to_string())
-                && request
-                    .query
-                    .get("by-id")
-                    .is_some_and(|value| value == "true")
-        }),
-        ADMIN_REBALANCE_SCENARIO => request.query.is_empty(),
+        ADMIN_DECOMMISSION_SCENARIO => {
+            target_pool_id.is_some() && request.matches_query(target_pool_id)
+        }
+        ADMIN_REBALANCE_SCENARIO => request.matches_query(None),
         _ => false,
     }
 }
@@ -3147,7 +3048,7 @@ pub fn validate_admin_operation_progress(
     let status_requests = operation
         .requests
         .iter()
-        .filter(|request| request.method == "GET" && request.path == status_path)
+        .filter(|request| request.method == "GET" && request.operation_path() == status_path)
         .collect::<Vec<_>>();
     let status_request_ids = status_requests
         .iter()
@@ -3703,6 +3604,8 @@ mod tests {
     fn rebalance_requests() -> Vec<AdminRequestEvidence> {
         let mut requests = vec![
             AdminRequestEvidence {
+                selection: None,
+                request_body: None,
                 target: fresh_request_target(95),
                 runtime_probe: mutation_runtime_probe(95),
                 method: "POST".to_string(),
@@ -3716,6 +3619,8 @@ mod tests {
                 response_body: None,
             },
             AdminRequestEvidence {
+                selection: None,
+                request_body: None,
                 target: fresh_request_target(195),
                 runtime_probe: None,
                 method: "GET".to_string(),
@@ -3754,6 +3659,8 @@ mod tests {
         requests.insert(
             1,
             AdminRequestEvidence {
+                selection: None,
+                request_body: None,
                 target: fresh_request_target(110),
                 runtime_probe: None,
                 method: "GET".to_string(),
@@ -3791,6 +3698,8 @@ mod tests {
         let pool_id = pool_id.to_string();
         let mut requests = vec![
             AdminRequestEvidence {
+                selection: None,
+                request_body: None,
                 target: fresh_request_target(95),
                 runtime_probe: mutation_runtime_probe(95),
                 method: "POST".to_string(),
@@ -3807,6 +3716,8 @@ mod tests {
                 response_body: None,
             },
             AdminRequestEvidence {
+                selection: None,
+                request_body: None,
                 target: fresh_request_target(195),
                 runtime_probe: None,
                 method: "GET".to_string(),
@@ -3850,6 +3761,8 @@ mod tests {
             requests.insert(
                 1,
                 AdminRequestEvidence {
+                    selection: None,
+                    request_body: None,
                     target: fresh_request_target(started_at_ms),
                     runtime_probe: None,
                     method: "GET".to_string(),
@@ -3938,6 +3851,8 @@ mod tests {
         let list_started_at_ms = observed_at_ms;
         let request = with_json_response(
             AdminRequestEvidence {
+                selection: None,
+                request_body: None,
                 target: fresh_request_target(list_started_at_ms),
                 runtime_probe: Some(request_runtime_probe(list_started_at_ms)),
                 method: "GET".to_string(),
@@ -4058,7 +3973,7 @@ mod tests {
     async fn adapter_captures_rustfs_admin_x_request_id() {
         let app = Router::new()
             .route(
-                "/rustfs/admin/v3/info",
+                "/rustfs/admin/v5/cluster",
                 get(|| async {
                     (
                         [("x-request-id", "rustfs-admin-info-request-1")],
@@ -4067,8 +3982,13 @@ mod tests {
                 }),
             )
             .route(
-                "/rustfs/admin/v3/pools/list",
-                get(|| async { ([("x-request-id", "rustfs-admin-request-1")], "[]") }),
+                "/rustfs/admin/v5/pools",
+                get(|| async {
+                    (
+                        [("x-request-id", "rustfs-admin-request-1")],
+                        r#"{"pools":[],"snapshotEtag":"test"}"#,
+                    )
+                }),
             );
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -4078,12 +3998,20 @@ mod tests {
             axum::serve(listener, app).await.expect("mock server");
         });
         let mut endpoint_identity = endpoint_identity();
+        endpoint_identity.remote_port = 9001;
+        endpoint_identity.service_name = "fault-tenant-console".into();
+        endpoint_identity.service_response_body = endpoint_identity
+            .service_response_body
+            .replace("fault-tenant-io", "fault-tenant-console")
+            .replace("9000", "9001");
+        endpoint_identity.service_response_sha256 =
+            sha256_hex(endpoint_identity.service_response_body.as_bytes());
         let local_port = reqwest::Url::parse(&endpoint)
             .expect("mock endpoint")
             .port()
             .expect("mock port");
         endpoint_identity.port_forward_command = format!(
-            "kubectl --context kind-admin-test -n fault-ns port-forward svc/fault-tenant-io {local_port}:9000"
+            "kubectl --context kind-admin-test -n fault-ns port-forward svc/fault-tenant-console {local_port}:9001"
         );
         endpoint_identity.local_endpoint = endpoint;
         let adapter = RustfsAdminTopologyAdapter::connect_for_test(
@@ -4104,7 +4032,10 @@ mod tests {
             response.request.request_id.as_deref(),
             Some("rustfs-admin-request-1")
         );
-        assert_eq!(response.request.response_body.as_deref(), Some("[]"));
+        assert_eq!(
+            response.request.response_body.as_deref(),
+            Some(r#"{"pools":[],"snapshotEtag":"test"}"#)
+        );
         assert!(response.request.runtime_probe.is_some());
         assert_eq!(
             response.request.target,
@@ -4120,7 +4051,7 @@ mod tests {
         let runtime_drifted = Arc::new(AtomicBool::new(false));
         let app = Router::new()
             .route(
-                "/rustfs/admin/v3/info",
+                "/rustfs/admin/v5/cluster",
                 get({
                     let info_calls = info_calls.clone();
                     let runtime_drifted = runtime_drifted.clone();
@@ -4138,12 +4069,12 @@ mod tests {
                 }),
             )
             .route(
-                "/rustfs/admin/v3/rebalance/start",
+                "/rustfs/admin/v5/cluster:startRebalance",
                 post({
                     let destructive_calls = destructive_calls.clone();
                     move || {
                         destructive_calls.fetch_add(1, Ordering::SeqCst);
-                        async { r#"{"id":"rebalance-1"}"# }
+                        async { r#"{"name":"operations/rebalance-rebalance-1","done":false}"# }
                     }
                 }),
             );
@@ -4155,12 +4086,20 @@ mod tests {
             axum::serve(listener, app).await.expect("mock server");
         });
         let mut endpoint_identity = endpoint_identity();
+        endpoint_identity.remote_port = 9001;
+        endpoint_identity.service_name = "fault-tenant-console".into();
+        endpoint_identity.service_response_body = endpoint_identity
+            .service_response_body
+            .replace("fault-tenant-io", "fault-tenant-console")
+            .replace("9000", "9001");
+        endpoint_identity.service_response_sha256 =
+            sha256_hex(endpoint_identity.service_response_body.as_bytes());
         let local_port = reqwest::Url::parse(&endpoint)
             .expect("mock endpoint")
             .port()
             .expect("mock port");
         endpoint_identity.port_forward_command = format!(
-            "kubectl --context kind-admin-test -n fault-ns port-forward svc/fault-tenant-io {local_port}:9000"
+            "kubectl --context kind-admin-test -n fault-ns port-forward svc/fault-tenant-console {local_port}:9001"
         );
         endpoint_identity.local_endpoint = endpoint;
         let adapter = RustfsAdminTopologyAdapter::connect_for_test(
@@ -4220,6 +4159,8 @@ mod tests {
                 value: current_pools.clone(),
                 request: with_json_response(
                     AdminRequestEvidence {
+                        selection: None,
+                        request_body: None,
                         target: fresh_request_target(85),
                         runtime_probe: Some(request_runtime_probe(85)),
                         method: "GET".to_string(),
@@ -4258,6 +4199,8 @@ mod tests {
                     value: current_pools.clone(),
                     request: with_json_response(
                         AdminRequestEvidence {
+                            selection: None,
+                            request_body: None,
                             target: fresh_request_target(85),
                             runtime_probe: Some(request_runtime_probe(85)),
                             method: "GET".to_string(),
@@ -4292,6 +4235,8 @@ mod tests {
                     value: current_pools.clone(),
                     request: with_json_response(
                         AdminRequestEvidence {
+                            selection: None,
+                            request_body: None,
                             target: fresh_request_target(85),
                             runtime_probe: Some(request_runtime_probe(85)),
                             method: "GET".to_string(),
@@ -5240,6 +5185,8 @@ mod tests {
         );
         operation.canceled_or_stopped = false;
         operation.requests.push(AdminRequestEvidence {
+            selection: None,
+            request_body: None,
             target: fresh_request_target(240),
             runtime_probe: mutation_runtime_probe(240),
             method: "POST".to_string(),
@@ -5278,6 +5225,8 @@ mod tests {
         ] {
             let mut injected_mutation = operation.clone();
             injected_mutation.requests.push(AdminRequestEvidence {
+                selection: None,
+                request_body: None,
                 target: fresh_request_target(240),
                 runtime_probe: mutation_runtime_probe(240),
                 method: "POST".to_string(),
@@ -5396,6 +5345,8 @@ mod tests {
         repeated_terminal_operation
             .requests
             .push(AdminRequestEvidence {
+                selection: None,
+                request_body: None,
                 target: fresh_request_target(205),
                 runtime_probe: None,
                 method: "GET".to_string(),
@@ -5597,6 +5548,8 @@ mod tests {
 
         let mut wrong_terminal_request = operation.clone();
         wrong_terminal_request.requests.push(AdminRequestEvidence {
+            selection: None,
+            request_body: None,
             target: fresh_request_target(205),
             runtime_probe: None,
             method: "GET".to_string(),
@@ -5657,6 +5610,8 @@ mod tests {
             bytes_moved: Some(20),
             requests: vec![
                 AdminRequestEvidence {
+                    selection: None,
+                    request_body: None,
                     target: fresh_request_target(95),
                     runtime_probe: mutation_runtime_probe(95),
                     method: "POST".to_string(),
@@ -5670,6 +5625,8 @@ mod tests {
                     response_body: None,
                 },
                 AdminRequestEvidence {
+                    selection: None,
+                    request_body: None,
                     target: fresh_request_target(195),
                     runtime_probe: None,
                     method: "GET".to_string(),

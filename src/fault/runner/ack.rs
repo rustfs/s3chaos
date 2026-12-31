@@ -179,8 +179,10 @@ impl FaultRun<'_> {
             "calibration requires a homogeneous RustFS image digest"
         );
         let (access_key, secret_key) = crate::framework::resources::test_credentials();
+        let (admin_endpoint, _admin_forward) =
+            crate::fault::runner::access::management_access(&self.config.cluster, endpoint).await?;
         let admin = crate::rustfs::RustfsAdminTransport::new(
-            endpoint,
+            &admin_endpoint,
             "us-east-1",
             access_key,
             secret_key,
@@ -191,7 +193,10 @@ impl FaultRun<'_> {
             .deadline
             .run(admin.request(
                 http::Method::GET,
-                &format!("/rustfs/admin/v3/bucket-durability/{}", self.context.bucket),
+                &format!(
+                    "/rustfs/admin/v5/buckets/{}/durability",
+                    self.context.bucket
+                ),
                 &[],
                 Vec::new(),
                 None,
@@ -202,7 +207,17 @@ impl FaultRun<'_> {
             "calibration bucket durability GET failed: {}",
             response.status
         );
-        let bucket_response: AckBucketMode = serde_json::from_slice(&response.body)?;
+        let resource: serde_json::Value = serde_json::from_slice(&response.body)?;
+        ensure!(
+            resource["name"] == format!("buckets/{}/durability", self.context.bucket)
+                && resource["inherited"] == false
+                && resource["etag"].as_str().is_some_and(|v| !v.is_empty()),
+            "ACK calibration requires an explicit bucket override"
+        );
+        let bucket_response = AckBucketMode {
+            bucket: self.context.bucket.clone(),
+            mode: resource["mode"].as_str().map(str::to_owned),
+        };
         ensure!(
             bucket_response.bucket == self.context.bucket
                 && bucket_response.mode.as_deref() == Some(mode.as_str()),

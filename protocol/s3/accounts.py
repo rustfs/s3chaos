@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta
+import re
 import secrets
 import time
 
@@ -10,38 +11,97 @@ from protocol.s3.fixture import Node, checksum
 from protocol.s3.protection import ABSENT, DENIED, reboot
 
 
-def admin(flow, action, account, policy=None, secret=None):
+def archived_admin(flow, action, account, policy):
+    """Read an older report without opening a connection."""
     from protocol.s3.cycles import canonical
 
-    policy_name = 'scoped-' + account
-    method, query, payload = {
-        'add-user': ('PUT', {'accessKey': account}, {'secretKey': secret, 'status': 'enabled'}),
-        'add-canned-policy': ('PUT', {'name': policy_name}, policy),
-        'idp/builtin/policy/attach': ('POST', None, {'policies': [policy_name], 'user': account}),
-        'remove-user': ('DELETE', {'accessKey': account}, None),
-        'remove-canned-policy': ('DELETE', {'name': policy_name}, None),
-    }[action]
+    method = {'add-user': 'PUT', 'add-canned-policy': 'PUT', 'idp/builtin/policy/attach': 'POST',
+              'remove-user': 'DELETE', 'remove-canned-policy': 'DELETE'}[action]
     endpoint = flow.endpoints[0]
     path = '/rustfs/admin/v3/' + action
     expected = dict(method=method, path=path, endpoint=endpoint, account_sha256=checksum(account.encode()))
     if policy:
         expected['policy_sha256'] = checksum(canonical(policy).encode())
-    if flow.calls is None:
-        from protocol.oidc.access import signed
-
-        require(endpoint == 'http://' + flow.host.address and flow.host.child.poll() is None,
-                'IAM setup requires the live private process')
-        record = dict(expected, sent_ns=time.monotonic_ns())
-        flow.row.setdefault('probes', []).append(record)
-        with signed(endpoint, flow.region, method, path, payload=payload, query=query) as response:
-            record.update(http_status=response.status_code, finished_ns=time.monotonic_ns(),
-                          signed=response.request.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 '))
-    else:
-        record = next(flow.probes)
+    record = next(flow.probes)
     require(all(record[k] == v for k, v in expected.items()) and record['signed'] is True
             and record['http_status'] == 200 and flow.previous <= record['sent_ns'] < record['finished_ns'],
             f'{action} failed for private fixture')
     flow.previous = record['finished_ns']
+
+
+def admin(flow, action, account, policy=None, secret=None):
+    from protocol.s3.cycles import canonical
+
+    if flow.calls is not None and 'iam_admin' not in getattr(flow, 'row', {}):
+        if action == 'detach':
+            return
+        old_action = 'add-canned-policy' if action == 'update-policy' else action
+        return archived_admin(flow, old_action, account, policy)
+    if flow.calls is None:
+        require(flow.endpoints[0] == 'http://' + flow.host.address and flow.host.child.poll() is None,
+                'IAM setup requires the live private process')
+        address = 'http://' + flow.host.settings['RUSTFS_CONSOLE_ADDRESS']
+        require(flow.row.setdefault('iam_admin', address) == address, 'private listener changed')
+    endpoint = flow.row['iam_admin']
+    require(re.fullmatch(r'http://127\.0\.0\.1:[1-9][0-9]{0,4}', endpoint)
+            and int(endpoint.rsplit(':', 1)[1]) <= 65535 and endpoint not in flow.endpoints,
+            'missing private IAM listener')
+    principal, policy_id = 'users/' + account, 'scoped-' + account
+    policy_ref = 'policies/' + policy_id
+
+    def request(method, resource, payload=None, query=None, revision=None):
+        path = '/rustfs/admin/v5/' + resource
+        expected = dict(method=method, path=path, endpoint=endpoint, account_sha256=checksum(account.encode()))
+        if policy is not None:
+            expected['policy_sha256'] = checksum(canonical(policy).encode())
+        if revision:
+            expected['expected_revision'] = revision
+        if flow.calls is None:
+            from protocol.oidc.access import signed
+
+            event = dict(expected, sent_ns=time.monotonic_ns())
+            flow.row.setdefault('probes', []).append(event)
+            with signed(endpoint, flow.region, method, path, payload=payload, query=query) as response:
+                event.update(http_status=response.status_code, finished_ns=time.monotonic_ns(),
+                             signed=response.request.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 '))
+                require(response.status_code == 200, f'{action} returned HTTP {response.status_code}')
+                reply = response.json()
+                if method != 'DELETE':
+                    field = 'accessEtag' if resource.endswith(':setAccess') or query == {'view': 'DETAIL'} else 'etag'
+                    event.update(resource=reply['name'], revision=reply[field])
+                    if query == {'view': 'DETAIL'}:
+                        event['policies'] = reply['policies']
+        else:
+            event = next(flow.probes)
+        require(all(event[k] == v for k, v in expected.items()) and event['signed'] is True
+                and event['http_status'] == 200 and flow.previous <= event['sent_ns'] < event['finished_ns'],
+                f'{action} failed for private fixture')
+        flow.previous = event['finished_ns']
+        if method != 'DELETE':
+            target = policy_ref if resource in ('policies', policy_ref) else principal
+            require(event['resource'] == target and isinstance(event['revision'], str) and event['revision'],
+                    'unexpected private IAM resource or revision')
+            if query == {'view': 'DETAIL'}:
+                require(event['policies'] == ([policy_ref] if action == 'detach' else []),
+                        'unexpected private policy binding')
+            return event['revision']
+
+    if action == 'add-user':
+        request('POST', 'users', {'secretKey': secret}, {'userId': account})
+    elif action == 'add-canned-policy':
+        request('POST', 'policies', {'document': policy}, {'policyId': policy_id})
+    elif action == 'update-policy':
+        revision = request('GET', policy_ref)
+        request('PATCH', policy_ref, {'name': policy_ref, 'document': policy, 'etag': revision},
+                {'updateMask': 'document'}, revision=revision)
+    elif action in ('idp/builtin/policy/attach', 'detach'):
+        revision = request('GET', principal, query={'view': 'DETAIL'})
+        policies = [] if action == 'detach' else [policy_ref]
+        request('POST', principal + ':setAccess', {'policies': policies, 'etag': revision}, revision=revision)
+    else:
+        name = {'remove-user': principal, 'remove-canned-policy': policy_ref}[action]
+        revision = request('GET', name)
+        request('DELETE', name, query={'etag': revision}, revision=revision)
 
 
 @contextmanager
@@ -61,6 +121,7 @@ def users(flow, accounts, buckets, shared):
                 admin(flow, 'add-user', account, secret=secret)
                 stack.callback(admin, flow, 'remove-user', account)
                 admin(flow, 'idp/builtin/policy/attach', account)
+                stack.callback(admin, flow, 'detach', account)
                 flow.sessions[i] = checksum((flow.bucket + ':' + account).encode())
                 if nodes:
                     credentials = dict(aws_access_key_id=account, aws_secret_access_key=secret)

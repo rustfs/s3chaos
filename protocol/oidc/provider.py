@@ -14,7 +14,7 @@ import requests
 from protocol.cross_node import require
 
 
-ROOT = '/rustfs/admin/v3/oidc/'
+ROOT = '/rustfs/admin/auth/v5/oidc/'
 ENV = 'RUSTFS_PROTOCOL_OIDC_'
 
 
@@ -34,7 +34,7 @@ def safe_path(url):
                    '/login-actions/registration', '/auth/oidc-callback/', '/auth/login'):
         if path.endswith(suffix):
             return suffix
-    if re.search(r'/rustfs/admin/v3/oidc/callback/[^/]+$', path):
+    if re.search(r'/rustfs/admin/auth/v5/oidc/callback/[^/]+$', path):
         return ROOT + 'callback/{provider}'
     return '<unrecognized>'
 

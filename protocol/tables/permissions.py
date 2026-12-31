@@ -177,7 +177,7 @@ def read_only(flow, actor, fixture):
     scoped = policy(fixture['warehouse'], False)
     scoped['Statement'].pop()
     scoped['Statement'][0]['Action'].append('admin:GetTableLifecycle')
-    accounts.admin(flow, 'add-canned-policy', account, policy=scoped)
+    accounts.admin(flow, 'update-policy', account, policy=scoped)
     query(flow, actor, fixture, ns, 200, resource='namespace')
     query(flow, actor, fixture, ns + '/properties', 403, register={'updates': {OWNER: 'modified'}, 'removals': []})
     query(flow, actor, fixture, ns, 200, resource='namespace')
@@ -213,8 +213,12 @@ def exercise(flow):
             accounts.admin(flow, 'add-canned-policy', user, policy=policy(fixture['warehouse'], True))
             stack.callback(accounts.admin, flow, 'remove-canned-policy', user)
             accounts.admin(flow, 'add-user', user, secret=secret)
-            stack.callback(accounts.admin, flow, 'remove-user', user)
+            # Both readers receive STS credentials. Their parent accounts live
+            # until private disk removal, which complete() requires independently.
+            if flow.calls is not None and 'iam_admin' not in flow.row:
+                stack.callback(accounts.admin, flow, 'remove-user', user)
             accounts.admin(flow, 'idp/builtin/policy/attach', user)
+            stack.callback(accounts.admin, flow, 'detach', user)
         for i, actor in enumerate(actors):
             for j, fixture in enumerate(fixtures):
                 for suffix in ('', '/' + fixture['namespace'] + '/tables', '/' + fixture['namespace'] + '/views'):
@@ -226,7 +230,7 @@ def exercise(flow):
               register={'name': 'unauthorized', 'metadata-location': owner['metadata_location']})
         query(flow, actors[0], owner, '/' + owner['namespace'] + '/tables', 200)
         read_only(flow, actors[0], owner)
-        accounts.admin(flow, 'add-canned-policy', actors[0][0], policy=policy(owner['warehouse'], True))
+        accounts.admin(flow, 'update-policy', actors[0][0], policy=policy(owner['warehouse'], True))
         original = query(flow, actors[0], owner, path, 200)
         access(flow, original, fixtures)
         if flow.nodes:
@@ -238,7 +242,7 @@ def exercise(flow):
         require(original[0]['session'] != renewed[0]['session'] and renewed[0]['issued'] > original[0]['expires'],
                 'Renewal reused the expired session')
         access(flow, renewed, fixtures)
-        accounts.admin(flow, 'add-canned-policy', actors[0][0], policy=policy(owner['warehouse'], False))
+        accounts.admin(flow, 'update-policy', actors[0][0], policy=policy(owner['warehouse'], False))
         query(flow, actors[0], owner, path, 403)
         query(flow, actors[0], owner, '/' + owner['namespace'] + '/tables', 200)
         query(flow, actors[1], other, '/' + scope.route(other) + '/credentials', 200)
@@ -250,7 +254,7 @@ def run(args, state):
     state.update(status='running', phase='permissions', cleanup='pending', fixtures=[],
                  requests=restart.Exchanges(), catalog_calls=[], reads=[])
     try:
-        with private_server.private(args, local, SETTINGS) as host:
+        with private_server.private(args, local, SETTINGS, management=True) as host:
             state.update(endpoints=local['endpoints'], region=local['region'])
             for _ in range(2):
                 prepare(state, state['endpoints'][0], state['region'])
@@ -259,7 +263,7 @@ def run(args, state):
             exercise(flow)
     finally:
         state.update({k: local[k] for k in ('processes', 'binary_sha256', 'private_disks_removed') if k in local})
-        state['cleanup'] = 'passed' if local.get('private_disks_removed') else 'failed'
+        state['cleanup'] = 'passed' if local.get('private_disks_removed') is True else 'failed'
     state.update(status='passed', phase='finished')
 
 
@@ -270,7 +274,7 @@ def complete(data, history):
         if (data['case'] != 'permissions' or data['status'] != data['cleanup'] or data['status'] != 'passed'
                 or data['phase'] != 'finished' or data.get('failure') or data.get('error')
                 or data['requests'] != history or not http_receipts(history)
-                or not data['private_disks_removed'] or not re.fullmatch('http://127[.]0[.]0[.]1:[0-9]+', endpoint)
+                or data['private_disks_removed'] is not True or not re.fullmatch('http://127[.]0[.]0[.]1:[0-9]+', endpoint)
                 or not re.fullmatch('[a-f0-9]{64}', data['binary_sha256']) or server['returncode'] != 0
                 or not 0 < server['start_ns'] < server['ready_ns'] < history[0]['monotonic_end_ns']
                 or len({f['warehouse'] for f in data['fixtures']}) != 2):

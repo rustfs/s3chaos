@@ -79,7 +79,7 @@ def private(args, result):
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            with restart.private(args, result, settings) as host:
+            with restart.private(args, result, settings, management=True) as host:
                 host.opa = server
                 yield host
         finally:

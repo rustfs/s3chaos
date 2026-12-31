@@ -14,6 +14,7 @@
 
 //! Receipt-bound on-disk bitrot workflow and artifact contracts.
 
+use super::heal_jobs::{self, Job};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -106,6 +107,8 @@ pub(crate) fn corruption_artifact_name(scenario: &str, name: &str) -> String {
     }
 }
 const MIN_NON_INLINE_PROBE_BYTES: u64 = 8 * 1024;
+const SCANNER_RESOURCE: &str = "/rustfs/admin/v5/scanner";
+const SCANNER_DETAIL: &str = "/rustfs/admin/v5/scanner?view=DETAIL";
 const SCANNER_STATUS_PATH: &str = "/rustfs/admin/v3/scanner/status";
 const LEASE_RENEWAL_MARGIN_MS: u64 = 5_000;
 const ENV_HEAL_OBJECT_SELECT_PROB: &str = "RUSTFS_HEAL_OBJECT_SELECT_PROB";
@@ -1155,18 +1158,23 @@ pub(crate) fn validate_heal_progress(
                     "failed" | "stopped" | "canceled"
                 );
                 ensure!(
-                    sample.receipt.api_revision == "v3/scanner/status"
-                        && sample
-                            .receipt
-                            .observer_pod_name
-                            .as_deref()
-                            .is_some_and(|value| !value.trim().is_empty())
+                    matches!(
+                        (
+                            sample.receipt.api_revision.as_str(),
+                            sample.receipt.request_path.as_deref()
+                        ),
+                        ("v5/scanner", Some(SCANNER_DETAIL))
+                            | ("v3/scanner/status", Some(SCANNER_STATUS_PATH))
+                    ) && sample
+                        .receipt
+                        .observer_pod_name
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())
                         && sample
                             .receipt
                             .observer_pod_uid
                             .as_deref()
                             .is_some_and(|value| !value.trim().is_empty())
-                        && sample.receipt.request_path.as_deref() == Some(SCANNER_STATUS_PATH)
                         && sample.receipt.request_body_sha256.is_none()
                         && sample.receipt.request_body.is_none()
                         && sample.receipt.request_client_token_sha256.is_none()
@@ -1187,6 +1195,17 @@ pub(crate) fn validate_heal_progress(
                         && (sample.state != HealProgressState::Failed
                             || (body.metrics.leader_lock_held_by_this_process && failed)),
                     "scanner progress source or state differs from the captured response"
+                );
+            }
+            BitrotHealProgressSource::AdminDeep
+                if sample.receipt.api_revision == "v5/healJobs/repair" =>
+            {
+                ensure!(
+                    v5_observation(
+                        &sample.receipt,
+                        client_token.context("missing V5 job identity")?
+                    )? == (sample.state, sample.failure_detail.clone()),
+                    "V5 status or reason differs from receipt"
                 );
             }
             BitrotHealProgressSource::AdminDeep => {
@@ -1747,6 +1766,46 @@ impl BitrotHealEvidence {
                     "successful admin-deep recovery has the wrong case or a cancel receipt"
                 );
                 terminal_status.validate("admin heal terminal status")?;
+                let matching_members = selection
+                    .membership
+                    .members
+                    .iter()
+                    .filter(|member| {
+                        member.pod_name == selection.context.volume.pod
+                            && member.shard_ids.as_slice()
+                                == [selection.context.volume.rustfs_drive_uuid.as_str()]
+                    })
+                    .collect::<Vec<_>>();
+                let [target_member] = matching_members.as_slice() else {
+                    bail!("admin-deep target drive has no unique live server endpoint")
+                };
+                if start.api_revision == "v5/healJobs/start" {
+                    let job = v5_job(start, &selection.probe.bucket)?;
+                    validate_heal_progress(
+                        progress,
+                        BitrotHealProgressSource::AdminDeep,
+                        Some(&job.name),
+                    )?;
+                    verify_job_samples(&job, progress)?;
+                    ensure!(
+                        progress.last().map(|v| &v.receipt) == Some(terminal_status.as_ref())
+                            && progress
+                                .last()
+                                .is_some_and(|v| v.state == HealProgressState::Completed)
+                            && start.started_at_ms >= corruption_closed_at_ms
+                            && progress
+                                .iter()
+                                .all(|v| v.receipt.started_at_ms >= start.completed_at_ms)
+                            && terminal_status.completed_at_ms <= post_inspected_at_ms,
+                        "missing or out-of-window repair receipt"
+                    );
+                    return verify_job_repair(
+                        &selection.probe,
+                        &target_member.server_endpoint,
+                        &selection.context.volume.rustfs_drive_uuid,
+                        terminal_status,
+                    );
+                }
                 let expected_path = format!("/rustfs/admin/v3/heal/{}", selection.probe.bucket);
                 let start_body = validate_admin_deep_start_receipt(start, &selection.probe.bucket)?;
                 validate_heal_progress(
@@ -1763,19 +1822,6 @@ impl BitrotHealEvidence {
                 let status_body =
                     serde_json::from_str::<AdminHealStatusBody>(&terminal_status.response_body)
                         .context("decode raw admin heal status")?;
-                let matching_members = selection
-                    .membership
-                    .members
-                    .iter()
-                    .filter(|member| {
-                        member.pod_name == selection.context.volume.pod
-                            && member.shard_ids.as_slice()
-                                == [selection.context.volume.rustfs_drive_uuid.as_str()]
-                    })
-                    .collect::<Vec<_>>();
-                let [target_member] = matching_members.as_slice() else {
-                    bail!("admin-deep target drive has no unique live server endpoint")
-                };
                 ensure!(
                     !start_body.client_token.trim().is_empty()
                         && !start_body.client_address.trim().is_empty()
@@ -2021,6 +2067,8 @@ pub struct BitrotEmergencyCleanupEvidence {
     pub helper_closed: bool,
     #[serde(default)]
     pub admin_heal_cleanup_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_heal_start: Option<RawBitrotEvidenceReceipt>,
     #[serde(default)]
     pub admin_heal_cleanup: Option<RawBitrotEvidenceReceipt>,
     pub mutation_lookup: Option<MutationJournalLookup>,
@@ -2092,66 +2140,95 @@ impl BitrotEmergencyCleanupEvidence {
             );
             if let Some(receipt) = &self.admin_heal_cleanup {
                 receipt.validate("admin heal emergency cleanup")?;
-                let expected_path = format!("/rustfs/admin/v3/heal/{}", context.identity.bucket);
-                ensure!(
-                    matches!(
-                        context.case,
-                        StorageRecoveryCase::OnDiskBitrotAdminDeep
-                            | StorageRecoveryCase::MetadataShardCorruptionAdminDeep
-                    ) && receipt.request_path.as_deref() == Some(expected_path.as_str())
-                        && matches!(
-                            receipt.api_revision.as_str(),
-                            "v3/heal/cancel" | "v3/heal/exact-scope-cancel"
-                        ),
-                    "admin heal cleanup is outside the owned bucket scope"
-                );
-                match receipt.api_revision.as_str() {
-                    "v3/heal/cancel" => {
-                        ensure!(
-                            receipt.request_body.is_none()
-                                && receipt.request_client_token_sha256.is_some(),
-                            "owned admin heal cleanup lacks its token binding"
-                        );
-                        let status =
-                            serde_json::from_str::<AdminHealStatusBody>(&receipt.response_body)
-                                .context("decode owned admin heal cleanup status")?;
-                        ensure!(
-                            matches!(status.summary.as_str(), "stopped" | "finished"),
-                            "owned admin heal cleanup did not reach a terminal status"
-                        );
+                if receipt.api_revision == "v5/healJobs/cancel" {
+                    let start = self
+                        .admin_heal_start
+                        .as_ref()
+                        .context("no accepted heal job for cancellation")?;
+                    let job = v5_job(start, &context.identity.bucket)?;
+                    ensure!(
+                        matches!(
+                            context.case,
+                            StorageRecoveryCase::OnDiskBitrotAdminDeep
+                                | StorageRecoveryCase::MetadataShardCorruptionAdminDeep
+                        ) && receipt.started_at_ms >= start.completed_at_ms
+                            && receipt.request_path == Some(format!("{}:cancel", job.path()))
+                            && receipt.request_client_token_sha256
+                                == Some(sha256_bytes(job.name.as_bytes()))
+                            && receipt
+                                .request_body
+                                .as_deref()
+                                .is_some_and(|s| job.is_cancel(s))
+                            && heal_jobs::cancelled(receipt.response_body.as_bytes()),
+                        "unbound V5 cancellation"
+                    );
+                } else {
+                    let expected_path =
+                        format!("/rustfs/admin/v3/heal/{}", context.identity.bucket);
+                    ensure!(
+                        matches!(
+                            context.case,
+                            StorageRecoveryCase::OnDiskBitrotAdminDeep
+                                | StorageRecoveryCase::MetadataShardCorruptionAdminDeep
+                        ) && receipt.request_path.as_deref() == Some(expected_path.as_str())
+                            && matches!(
+                                receipt.api_revision.as_str(),
+                                "v3/heal/cancel" | "v3/heal/exact-scope-cancel"
+                            ),
+                        "admin heal cleanup is outside the owned bucket scope"
+                    );
+                    match receipt.api_revision.as_str() {
+                        "v3/heal/cancel" => {
+                            ensure!(
+                                receipt.request_body.is_none()
+                                    && receipt.request_client_token_sha256.is_some(),
+                                "owned admin heal cleanup lacks its token binding"
+                            );
+                            let status =
+                                serde_json::from_str::<AdminHealStatusBody>(&receipt.response_body)
+                                    .context("decode owned admin heal cleanup status")?;
+                            ensure!(
+                                matches!(status.summary.as_str(), "stopped" | "finished"),
+                                "owned admin heal cleanup did not reach a terminal status"
+                            );
+                        }
+                        "v3/heal/exact-scope-cancel" => {
+                            ensure!(
+                                receipt.request_client_token_sha256.is_none(),
+                                "exact-scope admin heal cleanup unexpectedly used a token"
+                            );
+                            let request: Value =
+                                serde_json::from_str(receipt.request_body.as_deref().context(
+                                    "exact-scope admin heal cleanup lacks its request body",
+                                )?)
+                                .context("decode exact-scope admin heal cleanup request")?;
+                            ensure!(
+                                request.get("recursive").and_then(Value::as_bool) == Some(true)
+                                    && request.get("scanMode").and_then(Value::as_u64) == Some(2)
+                                    && request.get("dryRun").and_then(Value::as_bool)
+                                        == Some(false)
+                                    && request.get("remove").and_then(Value::as_bool)
+                                        == Some(false)
+                                    && request.get("recreate").and_then(Value::as_bool)
+                                        == Some(false)
+                                    && request.get("updateParity").and_then(Value::as_bool)
+                                        == Some(false)
+                                    && request.get("nolock").and_then(Value::as_bool)
+                                        == Some(false),
+                                "exact-scope admin heal cleanup request changed its safe scope"
+                            );
+                            let stopped =
+                                serde_json::from_str::<AdminHealStartBody>(&receipt.response_body)
+                                    .context("decode exact-scope admin heal cleanup receipt")?;
+                            ensure!(
+                                stopped.client_token == context.identity.bucket
+                                    && !stopped.client_address.trim().is_empty()
+                                    && !stopped.start_time.trim().is_empty(),
+                                "exact-scope admin heal cleanup response identifies another scope"
+                            );
+                        }
+                        _ => unreachable!(),
                     }
-                    "v3/heal/exact-scope-cancel" => {
-                        ensure!(
-                            receipt.request_client_token_sha256.is_none(),
-                            "exact-scope admin heal cleanup unexpectedly used a token"
-                        );
-                        let request: Value =
-                            serde_json::from_str(receipt.request_body.as_deref().context(
-                                "exact-scope admin heal cleanup lacks its request body",
-                            )?)
-                            .context("decode exact-scope admin heal cleanup request")?;
-                        ensure!(
-                            request.get("recursive").and_then(Value::as_bool) == Some(true)
-                                && request.get("scanMode").and_then(Value::as_u64) == Some(2)
-                                && request.get("dryRun").and_then(Value::as_bool) == Some(false)
-                                && request.get("remove").and_then(Value::as_bool) == Some(false)
-                                && request.get("recreate").and_then(Value::as_bool) == Some(false)
-                                && request.get("updateParity").and_then(Value::as_bool)
-                                    == Some(false)
-                                && request.get("nolock").and_then(Value::as_bool) == Some(false),
-                            "exact-scope admin heal cleanup request changed its safe scope"
-                        );
-                        let stopped =
-                            serde_json::from_str::<AdminHealStartBody>(&receipt.response_body)
-                                .context("decode exact-scope admin heal cleanup receipt")?;
-                        ensure!(
-                            stopped.client_token == context.identity.bucket
-                                && !stopped.client_address.trim().is_empty()
-                                && !stopped.start_time.trim().is_empty(),
-                            "exact-scope admin heal cleanup response identifies another scope"
-                        );
-                    }
-                    _ => unreachable!(),
                 }
             }
             if let Some(lookup) = &self.mutation_lookup {
@@ -2555,6 +2632,132 @@ struct KubernetesTargetObservation {
     scanner_pod_spec_sha256: BTreeMap<String, String>,
 }
 
+#[derive(Debug)]
+enum LiveHeal {
+    NotStarted,
+    Pending,
+    Active {
+        job: Job,
+        start: Box<RawBitrotEvidenceReceipt>,
+    },
+}
+
+pub(super) fn v5_job(start: &RawBitrotEvidenceReceipt, bucket: &str) -> Result<Job> {
+    start.validate("V5 heal start")?;
+    ensure!(
+        start.api_revision == "v5/healJobs/start"
+            && start
+                .request_path
+                .as_deref()
+                .and_then(|p| p.strip_prefix("/rustfs/admin/v5/healJobs?requestId="))
+                .is_some_and(heal_jobs::valid_id)
+            && start.request_client_token_sha256.is_none()
+            && serde_json::from_str::<Value>(
+                start
+                    .request_body
+                    .as_deref()
+                    .context("missing heal start request")?
+            )? == serde_json::json!({"bucket":bucket,"requireNew":true,"options":{"scanMode":2,"recursive":true}}),
+        "unscoped V5 deep heal"
+    );
+    Job::accepted(&start.response_body, bucket, "")
+}
+
+fn v5_observation(
+    receipt: &RawBitrotEvidenceReceipt,
+    name: &str,
+) -> Result<(HealProgressState, Option<String>)> {
+    ensure!(
+        receipt.api_revision == "v5/healJobs/repair"
+            && receipt.request_path.as_deref() == Some(&format!("/rustfs/admin/v5/{name}"))
+            && receipt.request_client_token_sha256.as_deref()
+                == Some(sha256_bytes(name.as_bytes()).as_str())
+            && receipt.request_body.is_none(),
+        "job status not bound to its request"
+    );
+    let doc = serde_json::from_str::<Value>(&receipt.response_body)?;
+    ensure!(doc["name"] == name, "wrong repair job");
+    Ok(match heal_jobs::summary(&doc["progress"])? {
+        "running" => (HealProgressState::Running, None),
+        "finished" => (HealProgressState::Completed, None),
+        _ => (
+            HealProgressState::Failed,
+            Some("V5 heal did not complete".into()),
+        ),
+    })
+}
+
+pub(super) fn verify_job_samples(job: &Job, progress: &[BitrotHealProgressSample]) -> Result<()> {
+    for sample in progress {
+        job.status(&sample.receipt.response_body)?;
+        ensure!(
+            v5_observation(&sample.receipt, &job.name)?
+                == (sample.state, sample.failure_detail.clone()),
+            "heal progress changed"
+        );
+    }
+    Ok(())
+}
+
+fn verify_job_repair(
+    probe: &ExplicitVersionProbe,
+    server: &str,
+    uuid: &str,
+    receipt: &RawBitrotEvidenceReceipt,
+) -> Result<()> {
+    let doc: Value = serde_json::from_str(&receipt.response_body)?;
+    let evidence = &doc["repairEvidence"];
+    let digest = sha256_bytes(&serde_json::to_vec(&[
+        &probe.bucket,
+        &probe.object_key,
+        &probe.version_id,
+    ])?);
+    ensure!(
+        evidence["targetDigest"] == digest,
+        "different version in V5 repair evidence"
+    );
+    let server = if server.contains("://") {
+        server.to_owned()
+    } else {
+        format!("http://{server}")
+    };
+    let uri = server.parse::<Uri>()?;
+    let authority = uri
+        .authority()
+        .context("missing server")?
+        .as_str()
+        .to_ascii_lowercase();
+    let server_digest = sha256_bytes(authority.as_bytes());
+    let drive_digest = sha256_bytes(uuid.as_bytes());
+    let rows = |name: &str| -> Result<(usize, Value)> {
+        let set = evidence[name].as_array().context("no drive evidence")?;
+        let mut matches = set.iter().filter(|d| {
+            d["serverDigest"] == server_digest
+                && (d.get("driveDigest").is_none() || d["driveDigest"] == drive_digest)
+        });
+        let row = matches.next().context("missing target drive")?;
+        validate_sha256(
+            row["endpointDigest"]
+                .as_str()
+                .context("missing drive location")?,
+            "endpoint",
+        )?;
+        ensure!(matches.next().is_none(), "ambiguous drive");
+        Ok((set.len(), row.clone()))
+    };
+    let (before_count, before) = rows("before")?;
+    let (after_count, after) = rows("after")?;
+    ensure!(
+        before_count == after_count
+            && before["state"] == "ISSUE"
+            && after["state"] == "OK"
+            && before["endpointDigest"] == after["endpointDigest"],
+        "no exact drive transition"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BitrotAdminHealStartState {
     NotStarted,
@@ -2573,6 +2776,7 @@ enum BitrotAdminHealStartState {
     },
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AdminHealCleanupPlan {
     api_revision: &'static str,
@@ -2580,6 +2784,7 @@ struct AdminHealCleanupPlan {
     request_body: Vec<u8>,
 }
 
+#[cfg(test)]
 impl BitrotAdminHealStartState {
     fn ambiguous(bucket: &str, request_path: &str, requested_at_ms: u64) -> Self {
         Self::Ambiguous {
@@ -2912,6 +3117,7 @@ struct LiveOnDiskBitrotRuntime {
     deadline: RunDeadline,
     endpoint: String,
     _port_forward: PortForwardGuard,
+    _admin_forward: Option<PortForwardGuard>,
     admin: RustfsAdminTransport,
     scanner_admin_nodes: Vec<ScannerAdminNode>,
     s3: S3WorkloadClient,
@@ -2931,7 +3137,7 @@ struct LiveOnDiskBitrotRuntime {
     cleanup: Option<BitrotCleanupEvidence>,
     pending_cleanup_proof: Option<StorageRecoveryCleanupProof>,
     baseline: Option<ExactCohortReadReceipt>,
-    admin_heal: BitrotAdminHealStartState,
+    admin_heal: LiveHeal,
     heal_progress: Vec<BitrotHealProgressSample>,
     heal_progress_bytes: usize,
     diagnostic_errors: Vec<String>,
@@ -2989,8 +3195,10 @@ impl LiveOnDiskBitrotRuntime {
             config.request_timeout,
         )
         .await?;
+        let (admin_endpoint, admin_forward) =
+            crate::fault::runner::access::management_access(&config.cluster, &endpoint).await?;
         let admin = RustfsAdminTransport::new(
-            &endpoint,
+            &admin_endpoint,
             "us-east-1",
             access_key,
             secret_key,
@@ -3006,7 +3214,7 @@ impl LiveOnDiskBitrotRuntime {
                 let spec = PortForwardSpec::pod_on_available_port(
                     target.volume.namespace.clone(),
                     pod_name.clone(),
-                    9000,
+                    9001,
                 )?;
                 let pod_endpoint = spec.local_base_url();
                 let mut guard = spec.start(
@@ -3105,6 +3313,7 @@ impl LiveOnDiskBitrotRuntime {
             deadline,
             endpoint,
             _port_forward: port_forward,
+            _admin_forward: admin_forward,
             admin,
             scanner_admin_nodes,
             s3,
@@ -3124,7 +3333,7 @@ impl LiveOnDiskBitrotRuntime {
             cleanup: None,
             pending_cleanup_proof: None,
             baseline: None,
-            admin_heal: BitrotAdminHealStartState::NotStarted,
+            admin_heal: LiveHeal::NotStarted,
             heal_progress: Vec::new(),
             heal_progress_bytes: 0,
             diagnostic_errors: Vec::new(),
@@ -3606,18 +3815,24 @@ impl LiveOnDiskBitrotRuntime {
                 let started_at_ms = now_ms()?;
                 let response = node
                     .admin
-                    .request(Method::GET, SCANNER_STATUS_PATH, &[], Vec::new(), None)
+                    .request(
+                        Method::GET,
+                        SCANNER_RESOURCE,
+                        &[("view", "DETAIL")],
+                        Vec::new(),
+                        None,
+                    )
                     .await?;
                 let completed_at_ms = now_ms()?.max(started_at_ms);
                 let mut receipt = Self::raw_admin_receipt(
-                    "v3/scanner/status",
+                    "v5/scanner",
                     started_at_ms,
                     completed_at_ms,
                     response,
                 )?;
                 receipt.observer_pod_name = Some(node.pod_name.clone());
                 receipt.observer_pod_uid = Some(node.pod_uid.clone());
-                receipt.request_path = Some(SCANNER_STATUS_PATH.to_string());
+                receipt.request_path = Some(SCANNER_DETAIL.to_string());
                 ensure!(
                     receipt.response_body.len() <= MAX_SCANNER_STATUS_RESPONSE_BYTES,
                     "scanner status response exceeds the bounded evidence size"
@@ -3777,97 +3992,100 @@ impl LiveOnDiskBitrotRuntime {
 
     async fn admin_deep_evidence(
         &mut self,
+        probe: &ExplicitVersionProbe,
     ) -> Result<(
         RawBitrotEvidenceReceipt,
         RawBitrotEvidenceReceipt,
         Vec<BitrotHealProgressSample>,
     )> {
         self.reset_heal_progress()?;
-        let path = format!("/rustfs/admin/v3/heal/{}", self.target.bucket);
-        let request_body = serde_json::to_vec(&serde_json::json!({
-            "recursive": true,
-            "scanMode": 2
-        }))?;
-        let _ = self.renew_current().await?;
-        let started_at_ms = now_ms()?;
         ensure!(
-            matches!(self.admin_heal, BitrotAdminHealStartState::NotStarted),
-            "admin heal ownership already exists"
+            probe.bucket == self.target.bucket && matches!(self.admin_heal, LiveHeal::NotStarted),
+            "wrong bucket or existing heal"
         );
-        self.admin_heal =
-            BitrotAdminHealStartState::ambiguous(&self.target.bucket, &path, started_at_ms);
-        let response = self
-            .admin
-            .request(
+        let _ = self.renew_current().await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let body = heal_jobs::start(
+            &probe.bucket,
+            "",
+            serde_json::json!({"recursive":true,"scanMode":2}),
+        )?;
+        let started = now_ms()?;
+        self.admin_heal = LiveHeal::Pending;
+        let params = [("requestId", id.as_str())];
+        let create = || {
+            self.admin.request(
                 Method::POST,
-                &path,
-                &[],
-                request_body.clone(),
+                heal_jobs::COLLECTION,
+                &params,
+                body.clone(),
                 Some("application/json"),
             )
-            .await
-            .context(
-                "admin heal start response was lost; exact-scope cleanup is required because RustFS cannot query an active heal without its clientToken",
-            )?;
-        let completed_at_ms = now_ms()?.max(started_at_ms);
-        let mut start =
-            Self::raw_admin_receipt("v3/heal/start", started_at_ms, completed_at_ms, response)?;
-        let request_body_text =
-            String::from_utf8(request_body).context("encode admin heal request")?;
-        start.request_path = Some(path.clone());
-        start.request_body_sha256 = Some(sha256_bytes(request_body_text.as_bytes()));
-        start.request_body = Some(request_body_text);
-        let start_body = self.admin_heal.own_from_start(&start)?;
-        let token = start_body.client_token.clone();
+        };
+        let response = match create().await {
+            Ok(receipt) => receipt,
+            Err(_) => {
+                self.deadline.check()?;
+                create().await?
+            }
+        };
+        let mut start = Self::raw_admin_receipt(
+            "v5/healJobs/start",
+            started,
+            now_ms()?.max(started),
+            response,
+        )?;
+        start.request_path = Some(format!("{}?requestId={id}", heal_jobs::COLLECTION));
+        start.request_body_sha256 = Some(sha256_bytes(&body));
+        start.request_body = Some(String::from_utf8(body)?);
+        let job = v5_job(&start, &probe.bucket)?;
+        self.admin_heal = LiveHeal::Active {
+            job: job.clone(),
+            start: Box::new(start.clone()),
+        };
         self.persist_json(BITROT_ADMIN_HEAL_START_ARTIFACT, &start)?;
+        let token = job.name.clone();
         self.events.record(
             "admin-heal",
             RunEventStatus::Started,
             "owned AdminDeep heal started",
-            Some(serde_json::json!({
-                "clientTokenSha256": sha256_bytes(start_body.client_token.as_bytes()),
-                "startedAtMs": start.started_at_ms,
-            })),
+            Some(serde_json::json!({"jobName":token,"startedAtMs":started})),
         )?;
-        let _ = self.renew_current().await?;
-        let status_started_at_ms = now_ms()?;
-        let response = self
-            .admin
-            .request(
-                Method::POST,
-                &path,
-                &[("clientToken", token.as_str())],
-                Vec::new(),
-                None,
-            )
-            .await
-            .context("reconcile admin heal start with exact-scope status")?;
-        let status_completed_at_ms = now_ms()?.max(status_started_at_ms);
-        let mut status = Self::raw_admin_receipt(
-            "v3/heal/status",
-            status_started_at_ms,
-            status_completed_at_ms,
-            response,
-        )?;
-        status.request_path = Some(path.clone());
-        status.request_client_token_sha256 = Some(sha256_bytes(token.as_bytes()));
         loop {
             self.deadline.check()?;
-            let body = self.admin_heal.validate_owned_status(&status)?;
-            let state = match body.summary.as_str() {
-                "finished" if body.failure_detail.is_empty() => HealProgressState::Completed,
-                "failed" | "stopped" | "canceled" => HealProgressState::Failed,
-                "finished" => HealProgressState::Failed,
-                "running" => HealProgressState::Running,
-                _ => HealProgressState::Failed,
-            };
-            let failure_detail = (state == HealProgressState::Failed).then(|| {
-                if body.failure_detail.trim().is_empty() {
-                    format!("admin heal ended in state {:?}", body.summary)
-                } else {
-                    body.failure_detail.clone()
-                }
-            });
+            let _ = self.renew_current().await?;
+            let started_at = now_ms()?;
+            let response = self
+                .admin
+                .request(
+                    Method::GET,
+                    &job.path(),
+                    &[
+                        ("view", "REPAIR"),
+                        ("bucket", &probe.bucket),
+                        ("object", &probe.object_key),
+                        ("versionId", &probe.version_id),
+                    ],
+                    Vec::new(),
+                    None,
+                )
+                .await?;
+            let mut status = Self::raw_admin_receipt(
+                "v5/healJobs/repair",
+                started_at,
+                now_ms()?.max(started_at),
+                response,
+            )?;
+            status.request_path = Some(job.path());
+            status.request_client_token_sha256 = Some(sha256_bytes(token.as_bytes()));
+            job.status(&status.response_body)?;
+            let (state, failure_detail) = v5_observation(&status, &token)?;
+            if matches!(
+                state,
+                HealProgressState::Failed | HealProgressState::Completed
+            ) {
+                self.admin_heal = LiveHeal::NotStarted;
+            }
             self.record_heal_progress(BitrotHealProgressSample {
                 schema_version: BITROT_ARTIFACT_SCHEMA_VERSION,
                 source: BitrotHealProgressSource::AdminDeep,
@@ -3885,109 +4103,74 @@ impl LiveOnDiskBitrotRuntime {
                         BitrotHealProgressSource::AdminDeep,
                         Some(&token),
                     )?;
-                    self.admin_heal = BitrotAdminHealStartState::NotStarted;
+
                     self.events.record(
                         "admin-heal",
                         RunEventStatus::Succeeded,
                         "owned AdminDeep heal reached a successful terminal status",
-                        Some(serde_json::json!({
-                            "progressSamples": progress.len(),
-                        })),
+                        Some(serde_json::json!({"progressSamples":progress.len()})),
                     )?;
                     return Ok((start, status, progress));
                 }
                 HealProgressState::Running | HealProgressState::Queued => {
                     tokio::time::sleep(Duration::from_millis(self.target.scanner_poll_interval_ms))
-                        .await;
-                    let _ = self.renew_current().await?;
-                    let status_started_at_ms = now_ms()?;
-                    let response = self
-                        .admin
-                        .request(
-                            Method::POST,
-                            &path,
-                            &[("clientToken", token.as_str())],
-                            Vec::new(),
-                            None,
-                        )
-                        .await?;
-                    let status_completed_at_ms = now_ms()?.max(status_started_at_ms);
-                    status = Self::raw_admin_receipt(
-                        "v3/heal/status",
-                        status_started_at_ms,
-                        status_completed_at_ms,
-                        response,
-                    )?;
-                    status.request_path = Some(path.clone());
-                    status.request_client_token_sha256 = Some(sha256_bytes(token.as_bytes()));
+                        .await
                 }
                 HealProgressState::Failed => {
-                    let failure_detail =
-                        failure_detail.context("failed admin heal lacks a reason")?;
+                    let detail = failure_detail.context("failed admin heal lacks a reason")?;
                     self.events.record(
                         "admin-heal",
                         RunEventStatus::Failed,
                         "owned AdminDeep heal reached a failed terminal status",
-                        Some(serde_json::json!({
-                            "failureDetail": failure_detail.clone(),
-                        })),
+                        Some(serde_json::json!({"failureDetail":detail})),
                     )?;
-                    bail!("owned admin heal failed: {failure_detail}")
+                    bail!("owned admin heal failed: {detail}");
                 }
             }
         }
     }
 
     async fn cancel_owned_admin(&mut self) -> Result<Option<RawBitrotEvidenceReceipt>> {
-        let path = format!("/rustfs/admin/v3/heal/{}", self.target.bucket);
-        let Some(plan) = self.admin_heal.cleanup_plan(&self.target.bucket, &path)? else {
-            return Ok(None);
+        let job = match &self.admin_heal {
+            LiveHeal::NotStarted => return Ok(None),
+            LiveHeal::Pending => {
+                bail!("unconfirmed V5 heal start, refusing cancellation without an owned revision")
+            }
+            LiveHeal::Active { job, start } => {
+                ensure!(
+                    v5_job(start, &self.target.bucket)? == *job,
+                    "heal cancellation scope drifted"
+                );
+                job.clone()
+            }
         };
-        let query = if let Some(token) = plan.client_token.as_deref() {
-            vec![("forceStop", "true"), ("clientToken", token)]
-        } else {
-            vec![("forceStop", "true")]
-        };
-        let started_at_ms = now_ms()?;
+        let (path, body) = job.cancel()?;
+        let started = now_ms()?;
         let response = self
             .admin
             .request(
                 Method::POST,
                 &path,
-                &query,
-                plan.request_body.clone(),
-                (!plan.request_body.is_empty()).then_some("application/json"),
+                &[],
+                body.clone(),
+                Some("application/json"),
             )
             .await?;
-        let completed_at_ms = now_ms()?.max(started_at_ms);
-        let mut receipt =
-            Self::raw_admin_receipt(plan.api_revision, started_at_ms, completed_at_ms, response)?;
+        ensure!(
+            heal_jobs::cancelled(&response.body),
+            "cancellation did not reach a terminal status"
+        );
+        let mut receipt = Self::raw_admin_receipt(
+            "v5/healJobs/cancel",
+            started,
+            now_ms()?.max(started),
+            response,
+        )?;
         receipt.request_path = Some(path);
-        if !plan.request_body.is_empty() {
-            let body = String::from_utf8(plan.request_body)
-                .context("encode exact-scope cancel request")?;
-            receipt.request_body_sha256 = Some(sha256_bytes(body.as_bytes()));
-            receipt.request_body = Some(body);
-        }
-        if let Some(token) = plan.client_token {
-            receipt.request_client_token_sha256 = Some(sha256_bytes(token.as_bytes()));
-            let status = serde_json::from_str::<AdminHealStatusBody>(&receipt.response_body)
-                .context("decode owned admin heal cancel status")?;
-            ensure!(
-                matches!(status.summary.as_str(), "stopped" | "finished"),
-                "owned admin heal cancel did not return a terminal status"
-            );
-        } else {
-            let stopped = serde_json::from_str::<AdminHealStartBody>(&receipt.response_body)
-                .context("decode exact-scope admin heal cancel receipt")?;
-            ensure!(
-                stopped.client_token == self.target.bucket
-                    && !stopped.client_address.trim().is_empty()
-                    && !stopped.start_time.trim().is_empty(),
-                "exact-scope admin heal cancel receipt does not identify the owned bucket path"
-            );
-        }
-        self.admin_heal = BitrotAdminHealStartState::NotStarted;
+        receipt.request_client_token_sha256 = Some(sha256_bytes(job.name.as_bytes()));
+        receipt.request_body_sha256 = Some(sha256_bytes(&body));
+        receipt.request_body = Some(String::from_utf8(body)?);
+        self.admin_heal = LiveHeal::NotStarted;
         Ok(Some(receipt))
     }
 
@@ -4149,8 +4332,11 @@ impl LiveOnDiskBitrotRuntime {
         let mut errors = Vec::new();
         let mut mutation_lookup = None;
         let mut admin_heal_cleanup = None;
-        let admin_heal_cleanup_required =
-            !matches!(self.admin_heal, BitrotAdminHealStartState::NotStarted);
+        let admin_heal_start = match &self.admin_heal {
+            LiveHeal::Active { start, .. } => Some((**start).clone()),
+            _ => None,
+        };
+        let admin_heal_cleanup_required = !matches!(self.admin_heal, LiveHeal::NotStarted);
         let mut cleanup_proof = self
             .cleanup
             .as_ref()
@@ -4245,9 +4431,10 @@ impl LiveOnDiskBitrotRuntime {
         BitrotEmergencyCleanupEvidence {
             attempted: true,
             chaos_removed: self.active_chaos.is_none(),
-            admin_heal_closed: matches!(self.admin_heal, BitrotAdminHealStartState::NotStarted),
+            admin_heal_closed: matches!(self.admin_heal, LiveHeal::NotStarted),
             helper_closed,
             admin_heal_cleanup_required,
+            admin_heal_start,
             admin_heal_cleanup,
             mutation_lookup,
             cleanup_proof,
@@ -4690,7 +4877,7 @@ impl OnDiskBitrotRuntimePort for LiveOnDiskBitrotRuntime {
                 }
             }
             HealMode::AdminDeep => {
-                let (start, terminal_status, progress) = self.admin_deep_evidence().await?;
+                let (start, terminal_status, progress) = self.admin_deep_evidence(probe).await?;
                 BitrotHealEvidence::AdminDeep {
                     start,
                     progress,
@@ -6647,6 +6834,7 @@ mod tests {
             admin_heal_closed: true,
             helper_closed: false,
             admin_heal_cleanup_required: false,
+            admin_heal_start: None,
             admin_heal_cleanup: None,
             mutation_lookup: None,
             cleanup_proof: None,
@@ -6670,6 +6858,7 @@ mod tests {
             admin_heal_closed: true,
             helper_closed: true,
             admin_heal_cleanup_required: false,
+            admin_heal_start: None,
             admin_heal_cleanup: None,
             mutation_lookup: None,
             cleanup_proof: None,
@@ -6740,6 +6929,7 @@ mod tests {
                 admin_heal_closed: true,
                 helper_closed: true,
                 admin_heal_cleanup_required: false,
+                admin_heal_start: None,
                 admin_heal_cleanup: None,
                 mutation_lookup: None,
                 cleanup_proof: None,
@@ -6807,6 +6997,7 @@ mod tests {
             admin_heal_closed: true,
             helper_closed: true,
             admin_heal_cleanup_required: true,
+            admin_heal_start: None,
             admin_heal_cleanup: Some(receipt),
             mutation_lookup: None,
             cleanup_proof: Some(StorageRecoveryCleanupProof::AbortedBeforeMutation {
@@ -6898,6 +7089,7 @@ mod tests {
                 admin_heal_closed: true,
                 helper_closed: false,
                 admin_heal_cleanup_required: false,
+                admin_heal_start: None,
                 admin_heal_cleanup: None,
                 mutation_lookup: None,
                 cleanup_proof: None,
@@ -7008,6 +7200,12 @@ mod tests {
     fn lost_admin_start_response_uses_only_exact_bucket_scope_cleanup() {
         let bucket = "s3chaos-bitrot-run-1";
         let path = format!("/rustfs/admin/v3/heal/{bucket}");
+        assert!(
+            BitrotAdminHealStartState::NotStarted
+                .cleanup_plan(bucket, &path)
+                .unwrap()
+                .is_none()
+        );
         let ambiguous = BitrotAdminHealStartState::ambiguous(bucket, &path, 1_000);
         let plan = ambiguous
             .cleanup_plan(bucket, &path)
@@ -7159,6 +7357,42 @@ mod tests {
             terminal_status: Box::new(terminal_status),
             cancel: None,
         }
+    }
+
+    #[test]
+    fn v5_proof_rejects_a_different_version_or_drive_and_ambiguous_transitions() {
+        let probe = selection(&context()).probe;
+        let mut receipt = RawBitrotEvidenceReceipt {
+            api_revision: "v5/healJobs/repair".into(),
+            observer_pod_name: None,
+            observer_pod_uid: None,
+            request_path: None,
+            request_body_sha256: None,
+            request_body: None,
+            request_client_token_sha256: None,
+            response_sha256: String::new(),
+            response_body: String::new(),
+            started_at_ms: 1,
+            completed_at_ms: 2,
+        };
+        let before = serde_json::json!({"state":"ISSUE","endpointDigest":sha256_bytes(b"http://host:9000/data"),"serverDigest":sha256_bytes(b"host:9000"),"driveDigest":sha256_bytes(b"drive")});
+        let mut after = before.clone();
+        after["state"] = serde_json::json!("OK");
+        let mut doc = serde_json::json!({"repairEvidence":{"targetDigest":sha256_bytes(&serde_json::to_vec(&[&probe.bucket,&probe.object_key,&probe.version_id]).unwrap()),"before":[before],"after":[after]}});
+        receipt.response_body = doc.to_string();
+        assert!(verify_job_repair(&probe, "host:9000", "drive", &receipt).is_ok());
+        assert!(verify_job_repair(&probe, "other:9000", "drive", &receipt).is_err());
+        assert!(verify_job_repair(&probe, "host:9000", "other", &receipt).is_err());
+        let mut changed = probe.clone();
+        changed.version_id = "v2".into();
+        assert!(verify_job_repair(&changed, "host:9000", "drive", &receipt).is_err());
+        doc["repairEvidence"]["after"][0]["endpointDigest"] = serde_json::json!("3".repeat(64));
+        receipt.response_body = doc.to_string();
+        assert!(verify_job_repair(&probe, "host:9000", "drive", &receipt).is_err());
+        doc["repairEvidence"]["before"] = serde_json::json!([before, before]);
+        doc["repairEvidence"]["after"] = serde_json::json!([after, after]);
+        receipt.response_body = doc.to_string();
+        assert!(verify_job_repair(&probe, "host:9000", "drive", &receipt).is_err());
     }
 
     #[test]

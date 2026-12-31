@@ -62,10 +62,11 @@ python -m unittest protocol.oidc.test_lifecycle
 python -m protocol.oidc.lifecycle \
   --public-url "$PUBLIC" --work-dir "$NEW_PRIVATE_DIR" \
   --endpoint "$N1" --endpoint "$N2" --endpoint "$N3" --endpoint "$N4" \
+  --admin-endpoint "$A1" --admin-endpoint "$A2" --admin-endpoint "$A3" --admin-endpoint "$A4" \\
   --case sessions --case refresh --case services --case policy --case expiry
 ```
 
-Use a new directory for each invocation. Omit `--case` to run all configured
+Supply four management origins in the same order as the S3 nodes. Use the Console origin for `--public-url`. Use a new directory for each invocation. Omit `--case` to run all configured
 cases. An explicitly selected case fails if its required options are missing.
 Use the same base command with the following options to exercise the
 additional cases.

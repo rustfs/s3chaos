@@ -162,6 +162,17 @@ class DistributedRecoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.check_view({'deployment_id': 'id', 'members': members}, nodes, None, None)
 
+    def test_membership_reads_use_the_management_listener(self):
+        with patch.dict(runner.os.environ, {}, clear=True):
+            self.assertEqual(runner.management_origin("http://[::1]:9000"), "http://[::1]:9001")
+            with self.assertRaisesRegex(ValueError, "nonstandard"):
+                runner.management_origin("http://localhost:19000")
+            runner.os.environ["S3CHAOS_RUSTFS_ADMIN_ENDPOINT"] = "http://localhost:19001"
+            self.assertEqual(runner.management_origin("http://localhost:19000"), "http://localhost:19001")
+            for endpoint in ("http://localhost:19001", "https://localhost:19000"):
+                with self.assertRaisesRegex(ValueError, "separate"):
+                    runner.management_origin(endpoint)
+
     def test_admin_deadline_interrupts_a_stalled_response(self):
         def retry_address(_endpoint):
             try:
