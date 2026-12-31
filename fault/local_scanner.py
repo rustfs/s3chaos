@@ -1,7 +1,7 @@
 """Exercise a never-certified bucket across a private RustFS process crash (#10810)."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import http.client
 import json
 import math
@@ -9,6 +9,7 @@ import os
 import signal
 import socket
 import time
+from urllib.parse import urlencode
 
 from botocore.auth import S3SigV4Auth
 from botocore.awsrequest import AWSRequest
@@ -56,16 +57,26 @@ def inventory(s3, bucket):
     return {"objects": count, "size": size}
 
 
-def admin(address, route):
-    path = f"/rustfs/admin/v5/{route}?view=DETAIL"
+@contextmanager
+def pending_admin(address, route, **query):
+    path = f"/rustfs/admin/v5/{route}?" + urlencode(dict(view="DETAIL", **query))
     request = AWSRequest(method="GET", url="http://" + address + path)
     credentials = Credentials(os.environ["AWS_ACCESS_KEY_ID"], os.environ["AWS_SECRET_ACCESS_KEY"])
     S3SigV4Auth(credentials, "s3", REGION).add_auth(request)
     with closing(http.client.HTTPConnection(address, timeout=10)) as connection:
         connection.request("GET", path, headers=dict(request.headers))
-        with connection.getresponse() as response:
-            require(response.status == 200, f"{route} returned HTTP {response.status}")
-            return json.loads(response.read())
+        yield connection
+
+
+def read_admin(connection, route):
+    with connection.getresponse() as response:
+        require(response.status == 200, f"{route} returned HTTP {response.status}")
+        return json.loads(response.read())
+
+
+def admin(address, route, **query):
+    with pending_admin(address, route, **query) as connection:
+        return read_admin(connection, route)
 
 
 def usage(address):
@@ -281,13 +292,18 @@ def churn(s3, address, frames, checkpoint, prior=None):
         time.sleep(0.4)
 
 
-def trial(binary, root, record, checkpoint):
+def scanner_listeners():
     with socket.socket() as reservation, socket.socket() as management:
         reservation.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{reservation.getsockname()[1]}"
         management.bind(("127.0.0.1", 0))
         admin_address = f"127.0.0.1:{management.getsockname()[1]}"
     listeners = {"RUSTFS_CONSOLE_ADDRESS": admin_address, "RUSTFS_ADMIN_LEGACY_ON_S3": "false"}
+    return address, admin_address, listeners
+
+
+def trial(binary, root, record, checkpoint):
+    address, admin_address, listeners = scanner_listeners()
     settings = {**SETTINGS, **listeners}
     endpoint = "http://" + address
     disk = root / "disk"

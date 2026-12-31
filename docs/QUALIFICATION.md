@@ -174,18 +174,23 @@ A successful release inspection requires the complete ordered release plan, a fi
 
 ## Isolated storage checks
 
-Use a local RustFS executable with Tables and Vectors enabled for the default process suite. Five additional checks run only by explicit selection. They create private loopback servers and temporary data on the runner. They require no credentials for an existing deployment. Allow 4 minutes for replication, 7 minutes for the scanner and 6 minutes for repair, with at least 1 GiB of available scratch space.
+Use a local RustFS executable with Tables and Vectors enabled for the default process suite. Six additional checks run only by explicit selection. They create private loopback servers and temporary data on the runner. They require no credentials for an existing deployment. Allow 4 minutes each for replication and prefix usage, 7 minutes for scanner restart and 6 minutes for repair, with at least 1 GiB of available scratch space.
 
 ```bash
 export RUSTFS_BINARY=/absolute/path/to/rustfs
 python -m protocol.qualification run --case replication-outage
 python -m protocol.qualification run --case scanner-restart
+python -m protocol.qualification run --case prefix-usage
 python -m protocol.qualification run --case shard-repair
 python -m protocol.qualification run --case shard-corruption
 python -m protocol.qualification run --case metadata-corruption
 ```
 
 Replication checks a prefix rule, an excluded control key, both delete markers, object versions and both histories after restarting a stopped destination. [Shard repair](LOCAL_REPAIR.md) checks two revisions and independent missing data or metadata files on four temporary drives. Success requires complete observations and removal of the temporary directory. Inspect the run directory printed by the launcher with `python -m protocol.qualification inspect <directory>`.
+
+### Concurrent prefix usage after a client disconnect
+
+`prefix-usage` writes a five-byte object, waits for the scanner to report it through a separate query limit, and pauses its own loopback server. It queues signed V5 requests on separate connections, disconnects one caller, then resumes the server. All eight surviving callers and a subsequent read must report the same object and byte counts. An absent prefix must have no usage. The trial repeats on the same process after a six-byte write, when the result must advance to two objects and eleven bytes. Inspection rechecks both batches. These observations cover progress and isolation. Counting internal computations requires a scanner test.
 
 ### Scanner restart under continuous writes
 

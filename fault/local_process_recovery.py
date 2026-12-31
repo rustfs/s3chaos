@@ -203,6 +203,9 @@ def worker(binary, mode, root, path):
         elif mode == "replication-outage":
             from fault import local_replication
             local_replication.trial(binary, root, record, checkpoint)
+        elif mode == "prefix-usage":
+            from fault import local_prefix_usage
+            local_prefix_usage.trial(binary, root, record, checkpoint)
         elif mode == "scanner-restart":
             from fault import local_scanner
             local_scanner.trial(binary, root, record, checkpoint)
