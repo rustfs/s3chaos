@@ -42,17 +42,29 @@ class QuotaTests(unittest.TestCase):
     def admin(self, request, **kwargs):
         self.assertIn('Credential=owner-id/', request.headers['Authorization'])
         self.assertFalse(kwargs['proxies'])
-        self.assertEqual(urlsplit(request.url).netloc, '127.0.0.1:9000')
-        if '/quota-stats/' in request.url:
-            used = sum(map(len, self.objects.values()))
-            output = dict(bucket=self.bucket, quota_limit=self.limit, current_usage=used, remaining_quota=self.limit - used)
+        url = urlsplit(request.url)
+        self.assertEqual(url.netloc, '127.0.0.1:9001')
+        name = f'buckets/{self.bucket}/quota'
+        revision = '"' + ('a' if self.limit else 'b') * 64 + '"'
+        if url.path.endswith('/quotaStats'):
+            self.assertEqual(url.path, '/rustfs/admin/v5/' + name + 'Stats')
+            output = dict(name=name+'Stats', limitBytes=str(self.limit), usedBytes=str(sum(map(len, self.objects.values()))),
+                          usageState='MEASURED')
         else:
-            if request.method == 'PUT':
-                self.assertEqual(json.loads(request.body), dict(quota=quota.LIMIT, quota_type='HARD'))
+            self.assertEqual(url.path, '/rustfs/admin/v5/' + name + (':clear' if request.method == 'POST' else ''))
+            if request.method == 'PATCH':
+                self.assertEqual(url.query, 'updateMask=limitBytes')
+                self.assertEqual(json.loads(request.body), dict(name=name, etag=revision, limitBytes=str(quota.LIMIT)))
                 self.limit = quota.LIMIT
-            if request.method == 'DELETE':
+            elif request.method == 'POST':
+                self.assertEqual(json.loads(request.body), dict(etag=revision))
                 self.limit = None
-            output = dict(bucket=self.bucket, quota=self.limit, quota_type='HARD')
+            else:
+                self.assertEqual((request.method, url.query), ('GET', 'view=CONFIG'))
+            output = dict(name=name, etag='"' + ('a' if self.limit else 'b') * 64 + '"',
+                          mode='HARD' if self.limit else 'UNLIMITED')
+            if self.limit:
+                output['limitBytes'] = str(self.limit)
         response = Response()
         response.status_code = 200
         response.request = request
@@ -133,7 +145,7 @@ class QuotaTests(unittest.TestCase):
         self.assertTrue(cycles.check_receipts(self.data, self.row, self.calls))
         for secret in ('owner-id', 'owner-secret', 'Authorization', 'private-detail', 'discard-this-field'):
             self.assertNotIn(secret, json.dumps([self.row, self.calls]))
-        for key, value in [('signed', False), ('path', '/other'), ('body_sha256', checksum(b'wrong'))]:
+        for key, value in [('endpoint', self.endpoints[0]), ('signed', False), ('path', '/other'), ('body_sha256', checksum(b'wrong'))]:
             row = deepcopy(self.row)
             row['probes'][0][key] = value
             with self.subTest(key=key), self.assertRaises(SmokeFailure):
@@ -148,7 +160,7 @@ class QuotaTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(SmokeFailure):
                 cycles.check_receipts(self.data, self.row, calls)
         row = deepcopy(self.row)
-        row['probes'][2]['response']['remaining_quota'] = 1
+        next(p for p in row['probes'] if p['path'].endswith('/quotaStats'))['response']['remaining_quota'] = 1
         with self.assertRaises(SmokeFailure):
             cycles.check_receipts(self.data, row, self.calls)
 

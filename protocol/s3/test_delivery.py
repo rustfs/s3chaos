@@ -52,6 +52,27 @@ class Replay:
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_registration_requires_the_private_management_listener(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as path, patch('protocol.oidc.access.signed') as signed:
+            host = SimpleNamespace(address='127.0.0.1:9000', settings={'RUSTFS_CONSOLE_ADDRESS': '127.0.0.1:9001'},
+                                   child=SimpleNamespace(poll=lambda: None), root=Path(path), origin='http://127.0.0.1:9090')
+            reply = signed.return_value.__enter__.return_value
+            reply.status_code = 200
+            reply.json.return_value = {'name': 'notificationTargets/webhook:a', 'etag': 'rev'}
+            delivery.register(host, 'http://' + host.address, 'a')
+            self.assertEqual(signed.call_args.args, ('http://127.0.0.1:9001', 'us-east-1', 'POST',
+                                                     '/rustfs/admin/v5/notificationTargets'))
+            self.assertEqual(signed.call_args.kwargs['query'], {'targetId': 'webhook:a'})
+            with self.assertRaises(SmokeFailure):
+                delivery.register(host, 'http://' + host.address, 'b')
+            host.settings['RUSTFS_CONSOLE_ADDRESS'] = host.address
+            with self.assertRaises(SmokeFailure):
+                delivery.register(host, 'http://' + host.address, 'c')
+            self.assertEqual(signed.call_count, 2)
+
     def test_multiple_destinations_and_retried_events(self):
         source = Replay()
         keys = delivery.notifications(source)

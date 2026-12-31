@@ -1,10 +1,12 @@
 """Probe hard bucket quota enforcement on four independent S3 clients."""
 
 import json
+import os
 import re
 import time
 from urllib.parse import urlsplit
 
+from protocol import bucket_quota
 from protocol.cross_node import require
 from protocol.s3.fixture import checksum, etag
 
@@ -14,14 +16,18 @@ QUARTER = LIMIT // 4
 REFUSAL = (400, 'InvalidRequest')
 
 
-def admin(flow, method, resource='quota', payload=None):
-    """Sign owner calls on the local admin endpoint. Store only selected quota fields."""
-    endpoint = flow.endpoints[0]
-    path = f'/rustfs/admin/v3/{resource}/{flow.bucket}'
+def admin(flow, method, resource='quota', *, etag=None, limit=None):
+    stats = resource == 'quota-stats'
+    historical = flow.calls is not None and 'quota_admin' not in flow.row
+    if historical:
+        endpoint = flow.endpoints[0]
+        path = f'/rustfs/admin/v3/{resource}/{flow.bucket}'
+        payload = {'quota': limit, 'quota_type': 'HARD'} if method == 'PUT' else None
+    else:
+        endpoint = bucket_quota.listener(flow.row['quota_admin'], flow.endpoints)
+        path, payload = bucket_quota.request(flow.bucket, method, stats=stats, etag=etag, limit=limit)
     body = json.dumps(payload).encode() if payload is not None else b''
     expected = dict(endpoint=endpoint, method=method, path=path, body_sha256=checksum(body))
-    fields = (('bucket', 'quota', 'quota_type') if resource == 'quota'
-              else ('bucket', 'quota_limit', 'current_usage', 'remaining_quota'))
     if flow.calls is None:
         from protocol.oidc.access import signed
 
@@ -35,34 +41,40 @@ def admin(flow, method, resource='quota', payload=None):
                           signed=request.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 '))
             if response.status_code == 200:
                 reply = response.json()
-                record['response'] = {k: reply[k] for k in fields}
+                record['response'] = bucket_quota.observe(reply, flow.bucket, stats)
     else:
         record = next(flow.probes)
     require(all(record[k] == v for k, v in expected.items()) and record['signed'] is True
             and flow.previous <= record['sent_ns'] < record['finished_ns'], 'invalid quota request evidence')
     flow.previous = record['finished_ns']
     status = record['http_status']
-    if status == 503 and (method == 'PUT' or resource == 'quota-stats'):
+    if status == 503 and (method in ('PUT', 'PATCH') or stats):
         return None
     require(status == 200, f'{method} {resource} returned HTTP {status}')
-    reply = record['response']
-    require(set(reply) == set(fields) and reply['bucket'] == flow.bucket, 'wrong quota resource')
-    return reply
+    if historical:
+        fields = {'bucket', 'quota_limit', 'current_usage', 'remaining_quota'} if stats else {'bucket', 'quota', 'quota_type'}
+        reply = record['response']
+        require(set(reply) == fields and reply['bucket'] == flow.bucket, 'wrong historical quota resource')
+        return reply
+    return bucket_quota.verify(record['response'], flow.bucket, stats)
 
 
 def configure(flow, limit):
+    historical = flow.calls is not None and 'quota_admin' not in flow.row
+    etag = None if historical else admin(flow, 'GET')['etag']
     if limit is None:
-        result = admin(flow, 'DELETE')
+        result = admin(flow, 'DELETE' if historical else 'POST', etag=etag)
     else:
         for _ in range(31):
-            result = admin(flow, 'PUT', payload={'quota': limit, 'quota_type': 'HARD'})
+            result = admin(flow, 'PUT' if historical else 'PATCH', etag=etag, limit=limit)
             if result is not None:
                 break
             if flow.calls is None:
                 time.sleep(1)
         require(result is not None, 'quota service unavailable')
     for receipt in (result, admin(flow, 'GET')):
-        require(receipt['quota'] == limit and receipt['quota_type'] == 'HARD', 'wrong hard quota configuration')
+        require(receipt['quota'] == limit and receipt['quota_type'] == ('HARD' if limit or historical else 'UNLIMITED'),
+                'wrong hard quota configuration')
 
 
 def usage(flow, expected):
@@ -212,10 +224,20 @@ def multipart(flow):
     remove(flow, 'seed', 'multipart')
 
 
+def management_origin(endpoints):
+    origin = os.environ.get('S3CHAOS_RUSTFS_ADMIN_ENDPOINT')
+    if not origin:
+        require(endpoints[0] == 'http://127.0.0.1:9000', 'set S3CHAOS_RUSTFS_ADMIN_ENDPOINT for this listener')
+        origin = 'http://127.0.0.1:9001'
+    return bucket_quota.listener(origin, endpoints)
+
+
 def run(flow, step):
     require(len(flow.endpoints) == 4 and urlsplit(flow.endpoints[0]).hostname == '127.0.0.1'
             and re.fullmatch('qualification-[a-f0-9]{32}', flow.bucket),
             'quota-cycle requires four nodes, a loopback first node and an owned bucket')
+    if flow.calls is None:
+        flow.row['quota_admin'] = management_origin(flow.endpoints)
     try:
         configure(flow, LIMIT)
         {'limits': limits, 'race': race, 'multipart': multipart}[step](flow)

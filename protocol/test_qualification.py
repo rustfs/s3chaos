@@ -382,6 +382,7 @@ time.sleep(5)
                "S3CHAOS_CAPACITY_ROOT": "/run/s3chaos-scratch",
                "S3CHAOS_TIER_CONTROL": sys.executable, "S3CHAOS_RESTORE_CONTROL": sys.executable,
                "S3CHAOS_TABLE_WORKER_CONTROL": sys.executable,
+               "S3CHAOS_RUSTFS_ADMIN_ENDPOINT": "http://127.0.0.1:9443",
                "S3CHAOS_REPLICA_ENDPOINT": "https://destination:9000", "S3CHAOS_ARCHIVE_TIER": "COLD", "S3CHAOS_ARCHIVE_BUCKET": "tier-target",
                "S3CHAOS_REPLICA_ACCESS_KEY_ID": "target", "S3CHAOS_REPLICA_SECRET_ACCESS_KEY": "test",
                "S3CHAOS_REPLICA_CONTROL": sys.executable, "RUSTFS_BINARY": sys.executable, "OLD_RUSTFS_BINARY": sys.executable,
@@ -405,6 +406,12 @@ time.sleep(5)
                     self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "--endpoint"],
                                      nodes if "nodes" in case else [])
                     self.assertFalse(q.complete(case, {"case": key, "status": "passed"}, []))
+            replication = self.cases["s3-replication-cycle"]
+            with patch.dict(os.environ, NODE_1="http://node1.private:9000", S3CHAOS_RUSTFS_ADMIN_ENDPOINT="https://admin.test"):
+                self.assertEqual(q.prerequisites(replication), [])
+                for origin in ("", "https://destination:9000/", "http://admin.test:9001"):
+                    os.environ["S3CHAOS_RUSTFS_ADMIN_ENDPOINT"] = origin
+                    self.assertIn("S3CHAOS_RUSTFS_ADMIN_ENDPOINT", q.prerequisites(replication))
             os.environ.update(S3CHAOS_OPERATOR_WAREHOUSE="one", S3CHAOS_REPLICA_ENDPOINT=NODES[2],
                               S3CHAOS_ARCHIVE_TIER="STANDARD", S3CHAOS_TIER_CONTROL="relative")
             for key in ("tables-directory", "tables-scope", "tables-discovery"):

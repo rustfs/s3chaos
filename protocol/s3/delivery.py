@@ -5,7 +5,6 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
-import os
 from threading import Condition, Thread
 from time import monotonic_ns, sleep
 from urllib.parse import unquote_plus
@@ -64,7 +63,8 @@ def private(args, data):
         worker.start()
         origin = f'http://127.0.0.1:{server.server_port}'
         try:
-            with restart.private(args, data, {'RUSTFS_OUTBOUND_ALLOW_ORIGINS': origin, 'RUSTFS_NOTIFY_ENABLE': 'true'}) as host:
+            with restart.private(args, data, {'RUSTFS_OUTBOUND_ALLOW_ORIGINS': origin, 'RUSTFS_NOTIFY_ENABLE': 'true'},
+                                 management=True) as host:
                 host.receiver = server
                 host.origin = origin
                 yield host
@@ -74,22 +74,22 @@ def private(args, data):
 
 
 def register(host, endpoint, name):
-    import requests
-    from botocore.auth import S3SigV4Auth
-    from botocore.awsrequest import AWSRequest
-    from botocore.credentials import Credentials
+    from protocol.oidc.access import signed
+
+    admin = 'http://' + host.settings['RUSTFS_CONSOLE_ADDRESS']
+    require(endpoint == 'http://' + host.address and host.child.poll() is None and admin != endpoint
+            and re.fullmatch(r'http://127\.0\.0\.1:[1-9][0-9]{0,4}', admin),
+            'missing private notification management listener')
     queue = host.root / ('queue-' + name)
     queue.mkdir()
-    body = json.dumps({'key_values': [{'key': 'endpoint', 'value': host.origin + '/' + name},
-                                      {'key': 'queue_dir', 'value': str(queue)}]}).encode()
-    url = endpoint + '/rustfs/admin/v3/target/notify_webhook/' + name
-    credentials = Credentials(os.environ['AWS_ACCESS_KEY_ID'], os.environ['AWS_SECRET_ACCESS_KEY'])
-    request = AWSRequest(method='PUT', url=url, data=body, headers={'Content-Type': 'application/json'})
-    S3SigV4Auth(credentials, 's3', 'us-east-1').add_auth(request)
-    with requests.Session() as session:
-        session.trust_env = False
-        with session.put(url, headers=dict(request.headers), data=body, timeout=20, allow_redirects=False) as response:
-            require(response.status_code == 200, f'webhook registration HTTP {response.status_code}')
+    payload = {'kind': 'webhook', 'settings': {'endpoint': host.origin + '/' + name, 'queue_dir': str(queue)}}
+    target = 'webhook:' + name
+    with signed(admin, 'us-east-1', 'POST', '/rustfs/admin/v5/notificationTargets', payload=payload,
+                query={'targetId': target}) as response:
+        require(response.status_code == 200, f'webhook registration HTTP {response.status_code}')
+        receipt = response.json()
+        require(receipt['name'] == 'notificationTargets/' + target and receipt['etag'],
+                'unexpected notification target receipt')
 
 
 def log_matches(content, bucket, requests):

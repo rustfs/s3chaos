@@ -15,6 +15,14 @@ from protocol.cross_node import OWNER, require
 from protocol.s3.fixture import checksum, defer_cancellation, etag, version
 
 
+def management_settings(data_addresses):
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        address = f'127.0.0.1:{sock.getsockname()[1]}'
+    require(address not in data_addresses, 'private listeners must be separate')
+    return dict(RUSTFS_CONSOLE_ADDRESS=address, RUSTFS_ADMIN_LEGACY_ON_S3='false')
+
+
 class Server:
     """Limit process signals and disk removal to children and directories created by this case."""
 
@@ -59,7 +67,7 @@ class Server:
 
 
 @contextmanager
-def private(args, result, settings=None, *, temp_parent=None, host_factory=Server):
+def private(args, result, settings=None, *, temp_parent=None, host_factory=Server, management=False):
     """Run with fresh credentials, four private drives and no connection to the supplied cluster."""
     import boto3
 
@@ -83,6 +91,8 @@ def private(args, result, settings=None, *, temp_parent=None, host_factory=Serve
         with ExitStack() as resources:
             directory = resources.enter_context(TemporaryDirectory(prefix='s3chaos-restart-', dir=temp_parent))
             host = host_factory(binary, Path(directory), address, result, settings)
+            if management:
+                host.settings.update(management_settings([address]))
             try:
                 with defer_cancellation():
                     host.start()
