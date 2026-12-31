@@ -63,9 +63,10 @@ def access(data, server=None):
         accounts.admin(flow, 'add-user', user, secret=secret)
         stack.callback(accounts.admin, flow, 'remove-user', user)
         accounts.admin(flow, 'idp/builtin/policy/attach', user)
+        stack.callback(accounts.admin, flow, 'detach', user)
         for allowed in (False, True):
             if allowed:
-                accounts.admin(flow, 'add-canned-policy', user, policy=permissions.policy(bucket, False))
+                accounts.admin(flow, 'update-policy', user, policy=permissions.policy(bucket, False))
             for uri in sorted(data['history'][1]['files']):
                 path = '/' + bucket + urlsplit(uri).path
                 if live:
@@ -143,7 +144,7 @@ def run(args, data):
                 status='running', phase='index', cleanup='pending')
     settings = dict(restart.SETTINGS, RUSTFS_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED='true')
     try:
-        with private_server.private(args, host, settings) as server:
+        with private_server.private(args, host, settings, management=True) as server:
             data.update(endpoints=host['endpoints'], region=host['region'])
             endpoint, = data['endpoints']
             restart.bucket(data, True)
@@ -185,7 +186,7 @@ def run(args, data):
                 commits.readback([node], data)
     finally:
         data.update({k: v for k, v in host.items() if k != 'requests'})
-        data['cleanup'] = 'passed' if host.get('private_disks_removed') else 'failed'
+        data['cleanup'] = 'passed' if host.get('private_disks_removed') is True else 'failed'
     verify(data)
     data.update(status='passed', phase='finished')
 

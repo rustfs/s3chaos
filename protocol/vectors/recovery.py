@@ -137,6 +137,10 @@ class PrivateServer:
         if label != "kms-offline":
             settings.update(RUSTFS_KMS_ENABLE="true", RUSTFS_KMS_BACKEND="static",
                             RUSTFS_KMS_STATIC_SECRET_KEY="default:" + self.key)
+        if self.report["case"] == "vectors-accounts":
+            from protocol.s3.restart import management_settings
+            self.iam_settings = management_settings([self.endpoint.removeprefix("http://")])
+            settings.update(self.iam_settings)
         settings.update(settings_override or {})
         self.launched_ns = time.time_ns()
         entry = dict(phase=label, request_start=len(self.report["requests"]), start_ns=self.launched_ns)

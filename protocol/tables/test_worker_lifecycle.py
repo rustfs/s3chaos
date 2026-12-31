@@ -339,21 +339,22 @@ class WorkerLifecycleTests(TestCase):
     def test_release_and_abandon_must_use_different_scoped_administrators(self):
         endpoint = 'http://127.0.0.1:9000'
         data = fixture('quarantine', [endpoint])
-        server = SimpleNamespace(address='127.0.0.1:9000', child=SimpleNamespace(poll=lambda: None))
+        from protocol.s3.test_isolated import PrivateIAM
+
+        server = SimpleNamespace(address='127.0.0.1:9000', child=SimpleNamespace(poll=lambda: None),
+                                 settings=dict(RUSTFS_CONSOLE_ADDRESS='127.0.0.1:9191'))
         pair = []
-        with patch('protocol.oidc.access.signed') as signed:
-            request = SimpleNamespace(headers={'Authorization': 'AWS4-HMAC-SHA256 test'})
-            signed.return_value.__enter__.return_value = SimpleNamespace(status_code=200, request=request)
+        with patch('protocol.oidc.access.signed', side_effect=PrivateIAM()) as signed:
             with quarantine.administrators(server, data) as users:
                 for action, actor in users.items():
                     pair.append(dict(principal_sha256=sha256(actor['aws_access_key_id'].encode()).hexdigest(),
                                      request_sha256=heartbeat.digest(quarantine.command(action)),
                                      finished_ns=10_000, monotonic_end_ns=monotonic_ns(), latency_us=1,
                                      status=200 if action == 'RELEASE' else 409))
-            self.assertEqual(signed.call_count, 10)
+            self.assertEqual(signed.call_count, 20)
             self.assertTrue(all(user['aws_secret_access_key'] not in json.dumps(data) for user in users.values()))
             quarantine.verify_administrators(data, pair, 'RELEASE')
-            self.assertEqual(signed.call_count, 10)
+            self.assertEqual(signed.call_count, 20)
         for row, changes in [(pair[1], dict(principal_sha256=pair[0]['principal_sha256'])),
                              (pair[1], dict(request_sha256=pair[0]['request_sha256'])), (pair[0], dict(status=409)),
                              (data, dict(probes=data['probes'][:-1])), (data['probes'][0], dict(policy_sha256='foreign')),

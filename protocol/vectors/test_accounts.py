@@ -1,6 +1,6 @@
 """Replay real SDK request bodies and reject invalid actor, grant, ownership and cleanup evidence."""
 
-from contextlib import closing, nullcontext, redirect_stderr
+from contextlib import closing, redirect_stderr
 from copy import deepcopy
 import io
 import json
@@ -20,6 +20,7 @@ class AccountCatalog(ControlsCatalog):
     def __init__(self, data, endpoint):
         super().__init__()
         self.data, self.endpoint = data, endpoint
+        self.iam_settings = dict(RUSTFS_CONSOLE_ADDRESS="127.0.0.1:9191")
         self.signer = local()
         self.process = SimpleNamespace(poll=lambda: None)
 
@@ -72,14 +73,13 @@ def archive():
     with redirect_stderr(io.StringIO()), closing(sdk.client("s3vectors", endpoint_url="http://127.0.0.1:9988")) as node:
         host = AccountCatalog(data, node.meta.endpoint_url)
         node.meta.events.register_last("before-call.s3vectors", host)
-        request = SimpleNamespace(headers={"Authorization": "AWS4-HMAC-SHA256 fixture"})
-        response = SimpleNamespace(status_code=200, request=request)
+        from protocol.s3.test_isolated import PrivateIAM
 
         def exercise(a):
             accounts.exercise(a, host)
             data["private_disks_removed"] = True
 
-        with patch("protocol.oidc.access.signed", return_value=nullcontext(response)), patch.object(boto3, "client", host.client):
+        with patch("protocol.oidc.access.signed", PrivateIAM()), patch.object(boto3, "client", host.client):
             activity.run([node], data, accounts.PREFIX, exercise, accounts.complete, count=1)
     return json.loads(json.dumps(data))
 

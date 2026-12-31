@@ -9,6 +9,33 @@ from protocol.s3 import accounts, engine_recovery, expiry_races, member, metadat
 from protocol.s3.fixture import checksum
 
 
+class PrivateIAM:
+    """Return revisioned receipts for SDK scenarios that own a private server."""
+
+    def __init__(self):
+        self.policies = {}
+
+    def __call__(self, endpoint, region, method, path, *, payload=None, query=None):
+        from contextlib import nullcontext
+
+        assert endpoint == 'http://127.0.0.1:9191'
+        assert path.startswith('/rustfs/admin/v5/')
+        name = path.removeprefix('/rustfs/admin/v5/')
+        if name == 'policies':
+            name += '/' + query['policyId']
+        elif name == 'users':
+            name += '/' + query['userId']
+        elif name.endswith(':setAccess'):
+            name = name.removesuffix(':setAccess')
+            assert payload['etag'] == 'access-rev'
+            self.policies[name] = payload['policies']
+        elif method == 'DELETE':
+            assert query == {'etag': 'revision'}
+        reply = dict(name=name, etag='revision', accessEtag='access-rev', policies=self.policies.get(name, []))
+        request = SimpleNamespace(headers={'Authorization': 'AWS4-HMAC-SHA256 fixture'})
+        return nullcontext(SimpleNamespace(status_code=200, request=request, json=lambda: reply))
+
+
 class PrivateCaseTests(TestCase):
     def test_private_admin_proof_is_bound_to_account_and_operation(self):
         endpoint = 'http://127.0.0.1:9000'
@@ -25,6 +52,27 @@ class PrivateCaseTests(TestCase):
                        dict(sent_ns=3), dict(http_status=403), dict(method='DELETE')):
             with self.subTest(change=change), self.assertRaises(SmokeFailure):
                 check(**change)
+
+    def test_private_v5_binding_replay_requires_a_matching_revision_and_separate_listener(self):
+        endpoint, admin = 'http://127.0.0.1:9000', 'http://127.0.0.1:9001'
+        base = dict(method='POST', endpoint=admin, account_sha256=checksum(b'actor'), signed=True,
+                    http_status=200, resource='users/actor')
+        search = dict(base, method='GET', path='/rustfs/admin/v5/users/actor', policies=[],
+                      sent_ns=2, finished_ns=3, revision='before')
+        attach = dict(base, path='/rustfs/admin/v5/users/actor:setAccess', sent_ns=4, finished_ns=5,
+                      expected_revision='before', revision='after')
+
+        def replay(origin=admin, **changes):
+            flow = SimpleNamespace(calls=[], endpoints=[endpoint], row={'iam_admin': origin},
+                                   probes=iter([search, dict(attach, **changes)]), previous=1)
+            accounts.admin(flow, 'idp/builtin/policy/attach', 'actor')
+            self.assertEqual(flow.previous, 5)
+
+        replay()
+        for change in (dict(origin=endpoint), dict(expected_revision='other'), dict(signed=False),
+                       dict(resource='users/other'), dict(endpoint=endpoint), dict(http_status=409)):
+            with self.subTest(change=change), self.assertRaises(SmokeFailure):
+                replay(**change)
 
     def test_opa_decisions_match_the_signed_read_and_current_tag(self):
         data = dict(identity=dict(account='actor', is_owner=False), action='s3:GetObject',

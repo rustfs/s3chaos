@@ -48,7 +48,7 @@ def actors(a, host, arn, *, peer=0):
     flow.region = recovery.REGION
     if host:
         a.data["checks"][label] = dict(status="failed", result=receipt)
-        flow.host = SimpleNamespace(address=host.endpoint.removeprefix("http://"), child=host.process)
+        flow.host = SimpleNamespace(address=host.endpoint.removeprefix("http://"), child=host.process, settings=host.iam_settings)
     accounts = []
     with ExitStack() as stack:
         for user in (1, 2):
@@ -65,10 +65,14 @@ def actors(a, host, arn, *, peer=0):
             accounts.append(account)
             secret = secrets.token_hex(24) if host else None
             admin(flow, "add-canned-policy", account, policy=identity_policy(arn, user))
-            stack.callback(admin, flow, "remove-canned-policy", account)
+            # V5 DeletePolicy is local-only. Distributed cases already require
+            # removal of all private drives after the last member exits.
+            if not peer or (not host and "iam_admin" not in receipt):
+                stack.callback(admin, flow, "remove-canned-policy", account)
             admin(flow, "add-user", account, secret=secret)
             stack.callback(admin, flow, "remove-user", account)
             admin(flow, "idp/builtin/policy/attach", account)
+            stack.callback(admin, flow, "detach", account)
             a.sessions[user] = sha256((a.name+":"+account).encode()).hexdigest()
             a.endpoints[user] = a.endpoints[0 if user == 1 else peer]
             if host:
@@ -82,7 +86,8 @@ def actors(a, host, arn, *, peer=0):
                 observe_requests(node, a.data["requests"], session_id=a.sessions[user])
                 a.nodes[user] = node
         yield accounts
-    verify(len(receipt["probes"]) == 10)
+    expected = (16 if peer else 20) if "iam_admin" in receipt else 10
+    verify(len(receipt["probes"]) == expected)
     a.checks[label] = dict(status="passed", result=receipt)
     if host:
         a.data["checks"][label] = a.checks[label]

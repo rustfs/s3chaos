@@ -41,16 +41,22 @@ class Cluster:
 
         self.binary = binary
         self.nodes = []
+        self.management = []
         with ExitStack() as reservations:
             for i in MEMBERS:
                 sock = reservations.enter_context(socket.socket())
                 sock.bind(("127.0.0.1", 0))
+                admin = reservations.enter_context(socket.socket())
+                admin.bind(("127.0.0.1", 0))
+                self.management.append(dict(RUSTFS_CONSOLE_ADDRESS=f"127.0.0.1:{admin.getsockname()[1]}",
+                                            RUSTFS_ADMIN_LEGACY_ON_S3="false"))
                 folder = root / f"node-{i}"
                 (folder / "disk").mkdir(parents=True)
                 self.nodes.append(Node(i, folder, f"127.0.0.1:{sock.getsockname()[1]}"))
         self.disks = [n.root / "disk" for n in self.nodes]
         self.volumes = [f"{n.endpoint}{disk}" for n, disk in zip(self.nodes, self.disks, strict=True)]
         self.endpoint = self.nodes[0].endpoint
+        self.iam_settings = self.management[0]
 
     @property
     def process(self):
@@ -64,6 +70,7 @@ class Cluster:
                    RUSTFS_RUNTIME_WORKER_THREADS="2", RUSTFS_S3VECTORS_ENABLE="true",
                    RUSTFS_S3VECTORS_MAINTENANCE_ENABLE="on" if maintenance else "off",
                    RUSTFS_OBS_LOGGER_LEVEL="warn,rustfs_table_catalog::maintenance=debug")
+        env.update(self.management[self.nodes.index(node)])
         if explicit_host:
             env.update(RUSTFS_LOCAL_ENDPOINT_HOST=node.address.split(":")[0],
                        RUSTFS_STARTUP_TOPOLOGY_WAIT_MODE="orchestrated")
