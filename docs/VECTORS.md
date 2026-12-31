@@ -304,8 +304,7 @@ S3CHAOS_VECTOR_OBSERVE_RELEASE=1 python -m protocol.vectors.quota --binary "$RUS
 python -m protocol.vectors.index_release --binary "$RUSTFS_BINARY" > vectors-index-release.json
 ```
 
-`vectors-quota` identifies the two physical buckets created on its private disks. Signed Admin v3 requests
-set independent hard quotas using reservation protocol 2. The first bucket has existing data when the
+`vectors-quota` identifies the two physical buckets created on its private disks. The worker signs V5 requests to the separate management listener and reads each bucket’s current revision before setting its hard quota with reservation protocol 2. The first bucket has existing data when the
 worker reduces its limit to one byte. A batch containing a replacement and an insertion must fail with
 HTTP 402 and ServiceQuotaExceededException. The same batch must succeed in the control bucket under its
 8 MiB limit. After clearing the first limit, the worker retries the original batch and checks both buckets'

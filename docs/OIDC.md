@@ -35,9 +35,9 @@ the standard Keycloak login form, a public subject identifier, RS256 signing
 and an ID-token mapper from the user attribute to the policy claim. The
 realm user profile must allow the administrator to set and read the
 attribute. Register these exact URLs with the test client, replacing
-`$PUBLIC` with the shared RustFS origin.
+`$PUBLIC` with the shared, browser-facing Console origin.
 
-* The callback is `$PUBLIC/rustfs/admin/v3/oidc/callback/default`.
+* The callback is `$PUBLIC/rustfs/admin/auth/v5/oidc/callback/default`.
 * The post-logout redirect URI is `$PUBLIC/rustfs/console/auth/login`.
 
 On every node configure the corresponding `RUSTFS_IDENTITY_OPENID_`
@@ -96,7 +96,7 @@ a finally block, including when the outage assertions fail.
 The recovery check treats the public provider list as a configuration
 inventory. RustFS retains visible, enabled providers when network discovery
 fails. Node four must show the same inventory after restart. The runner sends
-direct `GET /rustfs/admin/v3/oidc/authorize/default` requests to that node
+direct `GET /rustfs/admin/auth/v5/oidc/authorize/default` requests to that node’s management listener
 without following redirects. Before the outage it requires HTTP 302 with
 the expected Keycloak endpoint, client, callback, PKCE S256 and matching
 state cookie. During the outage the restarted node must return HTTP 400
