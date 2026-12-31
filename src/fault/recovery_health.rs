@@ -38,7 +38,7 @@ pub const RUSTFS_READINESS_PATH: &str = "/health/ready";
 pub const RUSTFS_CONTAINER_PORT: u16 = 9000;
 const HEALTHY_DRIVE_STATE: &str = "ok";
 
-/// The healthy pre-fault RustFS layout. Captured from `/rustfs/admin/v3/info`
+/// The healthy pre-fault RustFS layout. Captured from `/rustfs/admin/v5/cluster?view=DETAIL`
 /// before the fault is applied, it defines what "recovered" must look like.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -185,7 +185,7 @@ pub struct RecoveryDriveState {
     pub set_index: i32,
 }
 
-/// One bounded `/rustfs/admin/v3/info` read taken after the recovery gate.
+/// One bounded `/rustfs/admin/v5/cluster?view=DETAIL` read taken after the recovery gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryHealthObservation {
@@ -460,6 +460,7 @@ mod tests {
                 .map(|index| RustfsServerLayout {
                     endpoint: format!("http://rustfs-{index}.rustfs:9000"),
                     drives: vec![RustfsDriveLayout {
+                        slot_digest: None,
                         path: "/data/rustfs0".to_string(),
                         uuid: format!("drive-{index}"),
                         state: "ok".to_string(),

@@ -531,6 +531,8 @@ pub(crate) async fn observe_recovery_health(
     run_id: &str,
     persist: &(dyn Fn(&RecoveryHealthReport) -> Result<()> + Sync),
 ) -> Result<RecoveryHealthReport> {
+    let (admin_endpoint, _admin_forward) =
+        crate::fault::runner::access::management_access(cluster, endpoint).await?;
     let (access_key, secret_key) = resources::test_credentials();
     let started_at_ms = now_ms();
     let deadline = Instant::now() + cluster.timeout;
@@ -551,25 +553,29 @@ pub(crate) async fn observe_recovery_health(
     loop {
         report.attempts += 1;
         let attempt_started_at_ms = now_ms();
-        let mut violations =
-            match crate::rustfs::read_erasure_layout(endpoint, "us-east-1", access_key, secret_key)
-                .await
-            {
-                Ok(layout) => {
-                    let observation = RecoveryHealthObservation::from_layout(
-                        &layout,
-                        attempt_started_at_ms,
-                        now_ms(),
-                    );
-                    let violations = observation.violations(baseline);
-                    report.observation = Some(observation);
-                    violations
-                }
-                Err(error) => {
-                    report.observation = None;
-                    vec![format!("RustFS admin info unavailable: {error:#}")]
-                }
-            };
+        let mut violations = match crate::rustfs::read_erasure_layout(
+            &admin_endpoint,
+            "us-east-1",
+            access_key,
+            secret_key,
+        )
+        .await
+        {
+            Ok(layout) => {
+                let observation = RecoveryHealthObservation::from_layout(
+                    &layout,
+                    attempt_started_at_ms,
+                    now_ms(),
+                );
+                let violations = observation.violations(baseline);
+                report.observation = Some(observation);
+                violations
+            }
+            Err(error) => {
+                report.observation = None;
+                vec![format!("RustFS admin info unavailable: {error:#}")]
+            }
+        };
         let mut readiness = Vec::with_capacity(pods.len());
         for pod in pods {
             // Each probe is also capped by the remaining recovery budget so N

@@ -453,6 +453,7 @@ impl FaultRun<'_> {
             let observation = match self
                 .deadline
                 .run(observe_volume_quorum_health(
+                    &self.config.cluster,
                     endpoint,
                     access_key,
                     secret_key,
@@ -854,6 +855,7 @@ impl FaultRun<'_> {
             let observation = match self
                 .deadline
                 .run(observe_volume_quorum_health(
+                    &self.config.cluster,
                     endpoint,
                     access_key,
                     secret_key,

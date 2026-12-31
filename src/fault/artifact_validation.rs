@@ -89,9 +89,9 @@ use crate::fault::{
         BITROT_WORKFLOW_ARTIFACT, BitrotCleanupEvidence, BitrotCorruptionWindowProof,
         BitrotFailureEvidence, BitrotHealEvidence, BitrotHealProgressSample,
         BitrotHealProgressSource, BitrotMutationEvidence, BitrotSelectionEvidence,
-        OnDiskBitrotEvidenceSet, OnDiskBitrotWorkflowEvidence, RawBitrotEvidenceReceipt,
+        OnDiskBitrotEvidenceSet, OnDiskBitrotWorkflowEvidence, RawBitrotEvidenceReceipt, v5_job,
         validate_admin_deep_start_receipt, validate_heal_progress,
-        validate_on_disk_bitrot_evidence,
+        validate_on_disk_bitrot_evidence, verify_job_samples,
     },
     plan::{
         ExecutionKind, ExecutionPlan, FaultInjection, FaultInjectionParameters, FaultKind,
@@ -950,14 +950,16 @@ fn validate_failed_admin_cancellation(
         .requests
         .iter()
         .filter(|request| {
-            request.method == "POST" && request.path == "/rustfs/admin/v3/rebalance/start"
+            request.method == "POST"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/start"
         })
         .count();
     let stops = transcript
         .requests
         .iter()
         .filter(|request| {
-            request.method == "POST" && request.path == "/rustfs/admin/v3/rebalance/stop"
+            request.method == "POST"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/stop"
         })
         .count();
     let terminal = transcript
@@ -987,7 +989,7 @@ fn validate_failed_admin_cancellation(
             transcript
                 .requests
                 .iter()
-                .filter(|request| request.path == "/rustfs/admin/v3/rebalance/stop")
+                .filter(|request| request.operation_path() == "/rustfs/admin/v3/rebalance/stop")
                 .all(|request| {
                     cancel_phase.started_at_ms <= request.started_at_ms
                         && request.observed_at_ms <= cancel_phase.ended_at_ms
@@ -1021,11 +1023,11 @@ fn validate_failed_admin_rebalance_transcript(
     let proof = proof.context("failed admin transcript lacks its pre-start topology proof")?;
     let allowed_request = |request: &AdminRequestEvidence| {
         matches!(
-            (request.method.as_str(), request.path.as_str()),
+            (request.method.as_str(), request.operation_path()),
             ("POST", "/rustfs/admin/v3/rebalance/start")
                 | ("GET", "/rustfs/admin/v3/rebalance/status")
                 | ("POST", "/rustfs/admin/v3/rebalance/stop")
-        ) && request.query.is_empty()
+        ) && request.matches_query(None)
     };
     for request in &transcript.requests {
         ensure!(
@@ -1071,7 +1073,8 @@ fn validate_failed_admin_rebalance_transcript(
         .requests
         .iter()
         .filter(|request| {
-            request.method == "POST" && request.path == "/rustfs/admin/v3/rebalance/start"
+            request.method == "POST"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/start"
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -1079,12 +1082,7 @@ fn validate_failed_admin_rebalance_transcript(
         "failed admin transcript contains duplicate start requests"
     );
     if let Some(start) = start_requests.first() {
-        let captured = serde_json::from_str::<RebalanceStart>(
-            start
-                .response_body
-                .as_deref()
-                .expect("receipt checked above"),
-        )?;
+        let captured = start.decode_response::<RebalanceStart>()?;
         ensure!(
             !captured.id.trim().is_empty()
                 && transcript.operation_id.as_deref() == Some(captured.id.as_str()),
@@ -1101,7 +1099,8 @@ fn validate_failed_admin_rebalance_transcript(
         .requests
         .iter()
         .filter(|request| {
-            request.method == "GET" && request.path == "/rustfs/admin/v3/rebalance/status"
+            request.method == "GET"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/status"
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -1119,12 +1118,7 @@ fn validate_failed_admin_rebalance_transcript(
         })
         .context("failed admin status transcript lacks an operation identity")?;
     for (request, sample) in status_requests.iter().zip(&transcript.progress) {
-        let status = serde_json::from_str::<RebalanceStatus>(
-            request
-                .response_body
-                .as_deref()
-                .expect("receipt checked above"),
-        )?;
+        let status = request.decode_response::<RebalanceStatus>()?;
         ensure!(
             !derived_operation_id.trim().is_empty() && status.id == derived_operation_id,
             "failed admin status receipt belongs to a different operation"
@@ -3376,14 +3370,23 @@ fn validate_failed_on_disk_bitrot_artifacts(
             let start = read_json::<RawBitrotEvidenceReceipt>(&artifact(
                 BITROT_ADMIN_HEAL_START_ARTIFACT,
             )?)?;
-            Some(
-                validate_admin_deep_start_receipt(&start, &json_spec.metadata.bucket)?.client_token,
-            )
+            if start.api_revision == "v5/healJobs/start" {
+                let job = v5_job(&start, &json_spec.metadata.bucket)?;
+                verify_job_samples(&job, &progress)?;
+                Some(job.name)
+            } else {
+                Some(
+                    validate_admin_deep_start_receipt(&start, &json_spec.metadata.bucket)?
+                        .client_token,
+                )
+            }
         } else {
             None
         };
         validate_heal_progress(&progress, source, token.as_deref())?;
-        if source == BitrotHealProgressSource::AdminDeep {
+        if source == BitrotHealProgressSource::AdminDeep
+            && !token.as_deref().is_some_and(|t| t.starts_with("healJobs/"))
+        {
             let expected_path = format!("/rustfs/admin/v3/heal/{}", json_spec.metadata.bucket);
             ensure!(
                 progress.iter().all(|sample| {

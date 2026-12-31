@@ -906,7 +906,11 @@ pub async fn cleanup_protocol_artifact_root(artifact_root: impl AsRef<Path>) -> 
     let mut root_registry = load_cleanup_registry(&root_registry_path)?;
     let credentials = EnvCredentialProvider.resolve("root")?;
     let expected = root_registry.target_fingerprint.clone();
-    let admin = RustfsAdminClient::new(&expected.endpoint, &expected.region, credentials.clone())?;
+    let admin = RustfsAdminClient::for_data_endpoint(
+        &expected.endpoint,
+        &expected.region,
+        credentials.clone(),
+    )?;
     let s3 =
         ProtocolS3Client::for_admin(&expected.endpoint, &expected.region, &credentials).await?;
     verify_cleanup_target(&admin, &expected).await?;
@@ -1127,7 +1131,11 @@ async fn cleanup_protocol_registry(registry_path: PathBuf, report_path: PathBuf)
     let mut registry = load_cleanup_registry(&registry_path)?;
     let credentials = EnvCredentialProvider.resolve("root")?;
     let expected = registry.target_fingerprint.clone();
-    let admin = RustfsAdminClient::new(&expected.endpoint, &expected.region, credentials.clone())?;
+    let admin = RustfsAdminClient::for_data_endpoint(
+        &expected.endpoint,
+        &expected.region,
+        credentials.clone(),
+    )?;
     let s3 =
         ProtocolS3Client::for_admin(&expected.endpoint, &expected.region, &credentials).await?;
     verify_cleanup_target(&admin, &expected).await?;

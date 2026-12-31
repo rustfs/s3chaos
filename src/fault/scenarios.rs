@@ -1661,7 +1661,7 @@ pub const FAULT_SCENARIO_CATALOG: &[FaultScenarioSpec] = &[
         target_proof: &[
             "admin-topology-proof.json must bind each named pool and fresh Tenant UID endpoint set to exactly one RustFS runtime pool ID/cmdline without relying on spec array order",
             "preflight and a fresh pools/list observation immediately before start must prove the same healthy idle pool identities, no concurrent decommission/rebalance, and remaining capacity covering 130% of target used bytes plus the bounded workload budget",
-            "raw Tenant GETs, Kubernetes context/cluster/service UID port-forward identity, and pre/post /rustfs/admin/v3/info deploymentID observations must bind every exact start/status request and pool list to one RustFS deployment",
+            "raw Tenant GETs, Kubernetes context/cluster/service UID port-forward identity, and pre/post /rustfs/admin/v5/cluster?view=DETAIL deploymentID observations must bind every exact start/status request and pool list to one RustFS deployment",
             "the complete finite workload-plan.json must derive a conservative byte bound that charges every PUT, hot-key overwrite version, multipart completion, and aborted multipart body",
             "admin-decommission-overlap.json must bind the exact workload history sequence to a target status request interval and at least one S3 operation interval that overlap the operation window",
         ],
@@ -1693,7 +1693,7 @@ pub const FAULT_SCENARIO_CATALOG: &[FaultScenarioSpec] = &[
         target_proof: &[
             "admin-topology-proof.json must bind each named pool and fresh Tenant UID endpoint set to exactly one RustFS runtime pool ID/cmdline without relying on spec array order",
             "preflight and a fresh pools/list observation immediately before start must prove the same healthy idle pool identities, sufficient bounded-workload capacity, and no concurrent decommission/rebalance",
-            "raw Tenant GETs, Kubernetes context/cluster/service UID port-forward identity, and pre/post /rustfs/admin/v3/info deploymentID observations must bind every start/status request and pool list to one RustFS deployment",
+            "raw Tenant GETs, Kubernetes context/cluster/service UID port-forward identity, and pre/post /rustfs/admin/v5/cluster?view=DETAIL deploymentID observations must bind every start/status request and pool list to one RustFS deployment",
             "the complete finite workload-plan.json must derive a conservative byte bound that charges every PUT, hot-key overwrite version, multipart completion, and aborted multipart body",
             "admin-rebalance-overlap.json must bind the exact workload history sequence to a rebalance status request interval and at least one S3 operation interval that overlap the operation window",
         ],

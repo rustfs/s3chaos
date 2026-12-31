@@ -964,10 +964,16 @@ impl FaultRun<'_> {
     ) -> Result<crate::fault::recovery_health::RecoveryHealthBaseline> {
         let (access_key, secret_key) = resources::test_credentials();
         let observed_at_ms = super::now_ms();
-        let layout =
-            crate::rustfs::read_erasure_layout(endpoint, "us-east-1", access_key, secret_key)
-                .await
-                .context("reading the RustFS admin layout for the recovery health baseline")?;
+        let (admin_endpoint, _admin_forward) =
+            crate::fault::runner::access::management_access(&self.config.cluster, endpoint).await?;
+        let layout = crate::rustfs::read_erasure_layout(
+            &admin_endpoint,
+            "us-east-1",
+            access_key,
+            secret_key,
+        )
+        .await
+        .context("reading the RustFS admin layout for the recovery health baseline")?;
         crate::fault::recovery_health::RecoveryHealthBaseline::from_layout(&layout, observed_at_ms)
             .context("RustFS is not fully healthy before fault activation")
     }

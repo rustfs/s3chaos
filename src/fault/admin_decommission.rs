@@ -1077,12 +1077,12 @@ fn validate_workload_families(
 fn decommission_window(requests: &[AdminRequestEvidence]) -> Result<(u64, u64)> {
     let start = requests
         .iter()
-        .find(|request| request.method == "POST" && request.path == START_PATH)
+        .find(|request| request.method == "POST" && request.operation_path() == START_PATH)
         .context("admin-decommission operation lacks its start receipt")?;
     let terminal = requests
         .iter()
         .rev()
-        .find(|request| request.method == "GET" && request.path == STATUS_PATH)
+        .find(|request| request.method == "GET" && request.operation_path() == STATUS_PATH)
         .context("admin-decommission operation lacks its terminal status receipt")?;
     ensure!(
         start.observed_at_ms <= terminal.observed_at_ms,
@@ -1105,7 +1105,7 @@ fn overlapping_status_request_ids(
         .iter()
         .filter(|request| {
             request.method == "GET"
-                && request.path == STATUS_PATH
+                && request.operation_path() == STATUS_PATH
                 && intervals_overlap(
                     request.started_at_ms,
                     request.observed_at_ms,
@@ -1131,7 +1131,7 @@ fn validate_overlap_progress_receipts(
 ) -> Result<()> {
     let status_requests = requests
         .iter()
-        .filter(|request| request.method == "GET" && request.path == STATUS_PATH)
+        .filter(|request| request.method == "GET" && request.operation_path() == STATUS_PATH)
         .collect::<Vec<_>>();
     ensure!(
         status_requests.len() == progress.len()
@@ -1431,10 +1431,21 @@ impl LiveAdminDecommissionDriver {
         state.fixture.validate_complete()?;
         self.write_fixture(&state.fixture)?;
 
-        let layout =
-            crate::rustfs::read_erasure_layout(&endpoint, "us-east-1", access_key, secret_key)
-                .await
-                .context("capture healthy two-pool RustFS layout")?;
+        let (admin_endpoint, mut admin_forward) = tenant_port_forward(&self.config.cluster)?;
+        wait_for_tenant_s3(
+            &mut admin_forward,
+            &admin_endpoint,
+            self.config.cluster.timeout,
+        )
+        .await?;
+        let layout = crate::rustfs::read_erasure_layout(
+            &admin_endpoint,
+            "us-east-1",
+            access_key,
+            secret_key,
+        )
+        .await
+        .context("capture healthy two-pool RustFS layout")?;
         let health_baseline = RecoveryHealthBaseline::from_layout(&layout, now_ms())
             .context("two-pool RustFS layout is not healthy before decommission")?;
         let context = state.context.as_ref().expect("context initialized");
@@ -1445,13 +1456,6 @@ impl LiveAdminDecommissionDriver {
             Some(serde_json::to_value(&health_baseline)?),
         )?;
 
-        let (admin_endpoint, mut admin_forward) = tenant_port_forward(&self.config.cluster)?;
-        wait_for_tenant_s3(
-            &mut admin_forward,
-            &admin_endpoint,
-            self.config.cluster.timeout,
-        )
-        .await?;
         let adapter = Arc::new(
             RustfsAdminTopologyAdapter::connect(admin_forward, "us-east-1", access_key, secret_key)
                 .await
@@ -2190,7 +2194,9 @@ impl AdminCaseDriver for LiveAdminDecommissionDriver {
         let changed_operation = transcript_state(&self.transcript)
             .requests
             .iter()
-            .any(|request| request.path == CANCEL_PATH || request.path == CLEAR_PATH);
+            .any(|request| {
+                request.operation_path() == CANCEL_PATH || request.operation_path() == CLEAR_PATH
+            });
         Ok(if changed_operation {
             AdminCancelOutcome::CanceledOwnedOperation
         } else {

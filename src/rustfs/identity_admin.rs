@@ -20,7 +20,7 @@ use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub(crate) const ADMIN_PREFIX: &str = "/rustfs/admin/v3";
+pub(crate) const ADMIN_PREFIX: &str = "/rustfs/admin/v5";
 #[cfg(test)]
 pub(crate) const ACCOUNT_PERMISSIONS_PATH: &str = "/rustfs/admin/v4/account/permissions";
 type AdminResult<T> = std::result::Result<T, RustfsAdminError>;
@@ -89,7 +89,7 @@ pub(crate) struct RustfsAdminError {
 }
 
 impl RustfsAdminError {
-    fn protocol(code: &str) -> Self {
+    pub(crate) fn protocol(code: &str) -> Self {
         Self {
             code: code.to_string(),
             status: None,
@@ -98,10 +98,10 @@ impl RustfsAdminError {
         }
     }
 
-    fn is_not_found(&self) -> bool {
+    pub(crate) fn is_not_found(&self) -> bool {
         matches!(
             self.code.as_str(),
-            "NoSuchUser" | "NoSuchGroup" | "NoSuchPolicy" | "NoSuchEntity"
+            "NOT_FOUND" | "NoSuchUser" | "NoSuchGroup" | "NoSuchPolicy" | "NoSuchEntity"
         )
     }
 }
@@ -216,37 +216,103 @@ impl RustfsIdentityAdminClient {
     }
 
     pub(crate) async fn users_inventory(&self) -> AdminResult<RustfsIdentityInventory> {
-        self.inventory("/list-users", "InvalidListUsersResponse")
-            .await
+        self.inventory("users", "InvalidListUsersResponse").await
     }
 
-    async fn inventory(
+    pub(crate) async fn inventory(
         &self,
-        path: &str,
+        collection: &str,
         invalid_response: &str,
     ) -> AdminResult<RustfsIdentityInventory> {
-        let response =
-            checked_admin_request(&self.transport, Method::GET, path, &[], Vec::new(), None)
-                .await?;
-        let value: Value = serde_json::from_slice(&response.body)
-            .map_err(|_| RustfsAdminError::protocol(invalid_response))?;
-        let names = value
-            .as_object()
-            .ok_or_else(|| RustfsAdminError::protocol(invalid_response))?
-            .keys()
-            .cloned()
-            .collect();
-        Ok(RustfsIdentityInventory { names, response })
+        let mut names = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut token = None::<String>;
+        let invalid = || RustfsAdminError::protocol(invalid_response);
+        loop {
+            let mut query = vec![("pageSize", "100")];
+            if let Some(token) = &token {
+                query.push(("pageToken", token));
+            }
+            let response = checked_admin_request(
+                &self.transport,
+                Method::GET,
+                &format!("/{collection}"),
+                &query,
+                Vec::new(),
+                None,
+            )
+            .await?;
+            let value: Value = serde_json::from_slice(&response.body).map_err(|_| invalid())?;
+            for row in value[collection].as_array().ok_or_else(invalid)? {
+                let name = row["name"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix(&format!("{collection}/")))
+                    .filter(|s| !s.is_empty() && !s.contains('/'))
+                    .ok_or_else(invalid)?;
+                if !names.insert(name.to_owned()) {
+                    return Err(invalid());
+                }
+            }
+            let Some(next) = value.get("nextPageToken") else {
+                return Ok(RustfsIdentityInventory {
+                    names: names.into_iter().collect(),
+                    response,
+                });
+            };
+            let next = next
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?
+                .to_owned();
+            if !seen.insert(next.clone()) {
+                return Err(invalid());
+            }
+            token = Some(next);
+        }
+    }
+
+    pub(crate) async fn resource(&self, collection: &str, id: &str) -> AdminResult<Value> {
+        let path = resource_path(collection, id)?;
+        let bytes = self
+            .request(Method::GET, &path, &[], Vec::new(), None)
+            .await?;
+        let result: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| RustfsAdminError::protocol("InvalidResource"))?;
+        if result["name"] != format!("{collection}/{id}") {
+            return Err(RustfsAdminError::protocol("WrongResource"));
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn delete(&self, collection: &str, id: &str) -> AdminResult<()> {
+        let current = match self.resource(collection, id).await {
+            Ok(record) => record,
+            Err(error) if error.is_not_found() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let path = resource_path(collection, id)?;
+        match self
+            .request(
+                Method::DELETE,
+                &path,
+                &[("etag", revision(&current)?)],
+                Vec::new(),
+                None,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_not_found() => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) async fn create_user(&self, access_key: &str, secret_key: &str) -> AdminResult<()> {
-        let body = serde_json::to_vec(&json!({ "secretKey": secret_key, "status": "enabled" }))
-            .map_err(|_| RustfsAdminError::protocol("EncodeCreateUserRequest"))?;
         self.request(
-            Method::PUT,
-            "/add-user",
-            &[("accessKey", access_key)],
-            body,
+            Method::POST,
+            "/users",
+            &[("userId", access_key)],
+            json!({"secretKey":secret_key}).to_string().into_bytes(),
             Some("application/json"),
         )
         .await?;
@@ -258,13 +324,14 @@ impl RustfsIdentityAdminClient {
         access_key: &str,
         secret_key: &str,
     ) -> AdminResult<()> {
-        let body = serde_json::to_vec(&json!({ "secret_key": secret_key }))
-            .map_err(|_| RustfsAdminError::protocol("EncodeSecretRotationRequest"))?;
+        let user = self.resource("users", access_key).await?;
+        let body = json!({"newSecretKey":secret_key, "etag":revision(&user)?});
+        let path = format!("{}:resetSecret", resource_path("users", access_key)?);
         self.request(
-            Method::PUT,
-            "/set-user-secret-key",
-            &[("accessKey", access_key)],
-            body,
+            Method::POST,
+            &path,
+            &[],
+            body.to_string().into_bytes(),
             Some("application/json"),
         )
         .await?;
@@ -272,20 +339,7 @@ impl RustfsIdentityAdminClient {
     }
 
     pub(crate) async fn remove_user(&self, access_key: &str) -> AdminResult<()> {
-        match self
-            .request(
-                Method::DELETE,
-                "/remove-user",
-                &[("accessKey", access_key)],
-                Vec::new(),
-                None,
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(error) if error.is_not_found() => Ok(()),
-            Err(error) => Err(error),
-        }
+        self.delete("users", access_key).await
     }
 
     pub(crate) async fn policies_with_prefix(&self, prefix: &str) -> AdminResult<Vec<String>> {
@@ -299,16 +353,18 @@ impl RustfsIdentityAdminClient {
     }
 
     pub(crate) async fn policies_inventory(&self) -> AdminResult<RustfsIdentityInventory> {
-        self.inventory("/list-canned-policies", "InvalidListPoliciesResponse")
+        self.inventory("policies", "InvalidListPoliciesResponse")
             .await
     }
 
     pub(crate) async fn create_policy(&self, name: &str, document: &str) -> AdminResult<()> {
+        let document: Value = serde_json::from_str(document)
+            .map_err(|_| RustfsAdminError::protocol("InvalidPolicyDocument"))?;
         self.request(
-            Method::PUT,
-            "/add-canned-policy",
-            &[("name", name)],
-            document.as_bytes().to_vec(),
+            Method::POST,
+            "/policies",
+            &[("policyId", name)],
+            json!({"document":document}).to_string().into_bytes(),
             Some("application/json"),
         )
         .await?;
@@ -316,20 +372,7 @@ impl RustfsIdentityAdminClient {
     }
 
     pub(crate) async fn remove_policy(&self, name: &str) -> AdminResult<()> {
-        match self
-            .request(
-                Method::DELETE,
-                "/remove-canned-policy",
-                &[("name", name)],
-                Vec::new(),
-                None,
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(error) if error.is_not_found() => Ok(()),
-            Err(error) => Err(error),
-        }
+        self.delete("policies", name).await
     }
 
     pub(crate) async fn attach_policy(
@@ -338,7 +381,7 @@ impl RustfsIdentityAdminClient {
         principal: &str,
         is_group: bool,
     ) -> AdminResult<()> {
-        self.change_policy_attachment("/idp/builtin/policy/attach", policy, principal, is_group)
+        self.change_policy_attachment("/policyBindings:attach", policy, principal, is_group)
             .await
     }
 
@@ -348,8 +391,38 @@ impl RustfsIdentityAdminClient {
         principal: &str,
         is_group: bool,
     ) -> AdminResult<()> {
-        self.change_policy_attachment("/idp/builtin/policy/detach", policy, principal, is_group)
+        self.change_policy_attachment("/policyBindings:detach", policy, principal, is_group)
             .await
+    }
+
+    async fn user_access_only(&self) -> AdminResult<bool> {
+        let raw = self
+            .request(Method::GET, "/apiCapabilities", &[], Vec::new(), None)
+            .await?;
+        let invalid = || RustfsAdminError::protocol("InvalidCapabilities");
+        let doc: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+        if doc["apiVersion"] != "v5" || doc["name"] != "apiCapabilities" {
+            return Err(invalid());
+        }
+        let methods = doc["methods"].as_array().ok_or_else(invalid)?;
+        if doc["features"]
+            .as_array()
+            .is_some_and(|features| features.iter().any(|f| f == "USER_ACCESS_POLICIES_ONLY"))
+        {
+            if !methods.iter().any(|m| m == "SetUserAccess") {
+                return Err(invalid());
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn direct_access(&self, principal: &str) -> AdminResult<DirectAccess> {
+        let path = resource_path("users", principal)?;
+        let raw = self
+            .request(Method::GET, &path, &[("view", "DETAIL")], Vec::new(), None)
+            .await?;
+        DirectAccess::decode(principal, &raw)
     }
 
     async fn change_policy_attachment(
@@ -359,7 +432,39 @@ impl RustfsIdentityAdminClient {
         principal: &str,
         is_group: bool,
     ) -> AdminResult<()> {
-        let body = policy_attachment_body(policy, principal, is_group)?;
+        if !is_group && self.user_access_only().await? {
+            let mut access = self.direct_access(principal).await?;
+            let grant = format!("policies/{policy}");
+            match path {
+                "/policyBindings:attach" => access.policies.insert(grant),
+                "/policyBindings:detach" => access.policies.remove(&grant),
+                _ => return Err(RustfsAdminError::protocol("InvalidBindingAction")),
+            };
+            // A no-op must still pass the server write permission and revision checks.
+            let resource = format!("{}:setAccess", resource_path("users", principal)?);
+            let body = json!({"policies":access.policies, "etag":access.etag}).to_string();
+            let raw = self
+                .request(
+                    Method::POST,
+                    &resource,
+                    &[],
+                    body.into_bytes(),
+                    Some("application/json"),
+                )
+                .await?;
+            let invalid = || RustfsAdminError::protocol("InvalidAccessReceipt");
+            let receipt: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+            let after = self.direct_access(principal).await?;
+            if receipt["name"] != principal_name(principal, false)
+                || receipt["accessEtag"] != after.etag
+                || access.policies != after.policies
+            {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        let binding = self.binding(principal, is_group).await?;
+        let body = policy_attachment_body(policy, principal, is_group, revision(&binding)?)?;
         self.request(Method::POST, path, &[], body, Some("application/json"))
             .await?;
         Ok(())
@@ -371,31 +476,45 @@ impl RustfsIdentityAdminClient {
         principal: &str,
         is_group: bool,
     ) -> AdminResult<bool> {
-        let (path, query) = if is_group {
-            ("/group", vec![("group", principal)])
-        } else {
-            ("/list-users", Vec::new())
-        };
-        let response = match self
-            .request(Method::GET, path, &query, Vec::new(), None)
-            .await
-        {
-            Ok(response) => response,
+        if !is_group && self.user_access_only().await? {
+            return match self.direct_access(principal).await {
+                Ok(access) => Ok(access.policies.contains(&format!("policies/{policy}"))),
+                Err(error) if error.is_not_found() => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
+        let binding = match self.binding(principal, is_group).await {
+            Ok(value) => value,
             Err(error) if error.is_not_found() => return Ok(false),
             Err(error) => return Err(error),
         };
-        let value: Value = serde_json::from_slice(&response)
-            .map_err(|_| RustfsAdminError::protocol("InvalidPolicyAttachmentReadback"))?;
-        let policy_names = if is_group {
-            value.get("policy").and_then(Value::as_str)
-        } else {
-            value
-                .get(principal)
-                .and_then(|user| user.get("policyName"))
-                .and_then(Value::as_str)
-        };
-        Ok(policy_names
-            .is_some_and(|names| names.split(',').map(str::trim).any(|name| name == policy)))
+        let policies = binding["policies"]
+            .as_array()
+            .ok_or_else(|| RustfsAdminError::protocol("InvalidPolicyList"))?;
+        Ok(policies.iter().any(|p| p == &format!("policies/{policy}")))
+    }
+
+    async fn binding(&self, principal: &str, is_group: bool) -> AdminResult<Value> {
+        let name = principal_name(principal, is_group);
+        let query = json!({"principals":[name]});
+        let bytes = self
+            .request(
+                Method::POST,
+                "/policyBindings:search",
+                &[],
+                query.to_string().into_bytes(),
+                Some("application/json"),
+            )
+            .await?;
+        let invalid = || RustfsAdminError::protocol("InvalidPolicyAttachmentReadback");
+        let mut result: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if result.get("nextPageToken").is_some()
+            || result["policyBindings"].as_array().map(Vec::len) != Some(1)
+            || result["policyBindings"][0]["principal"] != name
+        {
+            return Err(invalid());
+        }
+        Ok(result["policyBindings"][0].take())
     }
 
     #[cfg(test)]
@@ -425,20 +544,87 @@ impl RustfsIdentityAdminClient {
     }
 }
 
+pub(crate) fn resource_path(collection: &str, id: &str) -> AdminResult<String> {
+    let invalid = || RustfsAdminError::protocol("InvalidResourceId");
+    if id.is_empty()
+        || matches!(id, "." | "..")
+        || id.contains(['/', '\\'])
+        || id.chars().any(char::is_control)
+    {
+        return Err(invalid());
+    }
+    let mut url = reqwest::Url::parse("http://localhost/").map_err(|_| invalid())?;
+    url.path_segments_mut()
+        .map_err(|_| invalid())?
+        .push(collection)
+        .push(id);
+    Ok(url.path().to_owned())
+}
+
+pub(crate) fn revision(record: &Value) -> AdminResult<&str> {
+    record["etag"]
+        .as_str()
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| RustfsAdminError::protocol("MissingRevision"))
+}
+
+struct DirectAccess {
+    etag: String,
+    policies: std::collections::BTreeSet<String>,
+}
+
+impl DirectAccess {
+    // Replacing a direct assignment is safe only with the complete list from
+    // this exact user's access revision. Never treat a partial view as empty.
+    fn decode(principal: &str, raw: &[u8]) -> AdminResult<Self> {
+        let invalid = || RustfsAdminError::protocol("IncompleteUserAccess");
+        let doc: Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
+        if doc["name"] != principal_name(principal, false)
+            || doc["accessKey"] != principal
+            || doc["policyStatus"]["state"] != "AVAILABLE"
+        {
+            return Err(invalid());
+        }
+        let etag = doc["accessEtag"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid)?
+            .to_owned();
+        let mut policies = std::collections::BTreeSet::new();
+        for item in doc["policies"].as_array().ok_or_else(invalid)? {
+            let name = item.as_str().ok_or_else(invalid)?;
+            if !name
+                .strip_prefix("policies/")
+                .is_some_and(|id| !id.is_empty() && !id.contains(['/', ',']))
+                || !policies.insert(name.to_owned())
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(Self { etag, policies })
+    }
+}
+
+fn principal_name(principal: &str, is_group: bool) -> String {
+    let collection = if is_group { "groups" } else { "users" };
+    format!("{collection}/{principal}")
+}
+
 pub(crate) fn policy_attachment_body(
     policy: &str,
     principal: &str,
     is_group: bool,
+    etag: &str,
 ) -> AdminResult<Vec<u8>> {
-    let target = if is_group { "group" } else { "user" };
-    serde_json::to_vec(&json!({ "policies": [policy], (target): principal }))
-        .map_err(|_| RustfsAdminError::protocol("EncodePolicyAttachmentRequest"))
+    serde_json::to_vec(&json!({"policies":[format!("policies/{policy}")],"principal":principal_name(principal,is_group),"etag":etag}))
+        .map_err(|_|RustfsAdminError::protocol("EncodePolicyAttachmentRequest"))
 }
 
 pub(crate) fn admin_error_code(body: &[u8]) -> Option<String> {
     if let Ok(value) = serde_json::from_slice::<Value>(body)
         && let Some(code) = value
-            .get("Code")
+            .pointer("/error/status")
+            .or_else(|| value.get("Code"))
             .or_else(|| value.get("code"))
             .and_then(Value::as_str)
     {
@@ -456,6 +642,29 @@ mod tests {
     use axum::{Router, body::to_bytes, http::StatusCode, routing::any};
     use std::sync::{Arc, Mutex};
 
+    #[test]
+    fn direct_access_requires_a_complete_user_bound_revision() {
+        let user = json!({"name":"users/a","accessKey":"a","policyStatus":{"state":"AVAILABLE"},
+            "accessEtag":"access","etag":"identity","policies":["policies/a","policies/b"]});
+        let decode = |doc: &Value| DirectAccess::decode("a", doc.to_string().as_bytes());
+        let record = decode(&user).unwrap();
+        assert_eq!(record.etag, "access");
+        assert_eq!(record.policies.len(), 2);
+        for (field, value) in [
+            ("policies", json!(null)),
+            ("accessEtag", json!(null)),
+            ("name", json!("users/b")),
+            ("accessKey", json!("b")),
+            ("policyStatus", json!({"state":"PARTIAL"})),
+            ("policies", json!(["groups/a"])),
+            ("policies", json!(["policies/a", "policies/a"])),
+        ] {
+            let mut bad = user.clone();
+            bad[field] = value;
+            assert!(decode(&bad).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn native_secret_rotation_uses_dedicated_signed_wire_api() {
         let captured = Arc::new(Mutex::new(Vec::new()));
@@ -469,9 +678,16 @@ mod tests {
                     parts.method,
                     parts.uri,
                     parts.headers,
-                    serde_json::from_slice::<Value>(&bytes).expect("json"),
+                    if bytes.is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice::<Value>(&bytes).expect("json")
+                    },
                 ));
-                (StatusCode::OK, "{}")
+                (
+                    StatusCode::OK,
+                    r#"{"name":"users/owned-user","etag":"revision-1"}"#,
+                )
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -498,17 +714,24 @@ mod tests {
             .await
             .expect("rotation");
         let requests = captured.lock().expect("requests");
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].1.path(), "/rustfs/admin/v3/add-user");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].0, Method::POST);
+        assert_eq!(requests[0].1.path(), "/rustfs/admin/v5/users");
+        assert_eq!(requests[0].1.query(), Some("userId=owned-user"));
+        assert_eq!(requests[0].3, json!({ "secretKey": "old-secret" }));
+        assert_eq!(requests[1].0, Method::GET);
+        assert_eq!(requests[1].1.path(), "/rustfs/admin/v5/users/owned-user");
+        let rotation = &requests[2];
+        assert_eq!(rotation.0, Method::POST);
         assert_eq!(
-            requests[0].3,
-            json!({ "secretKey": "old-secret", "status": "enabled" })
+            rotation.1.path(),
+            "/rustfs/admin/v5/users/owned-user:resetSecret"
         );
-        let rotation = &requests[1];
-        assert_eq!(rotation.0, Method::PUT);
-        assert_eq!(rotation.1.path(), "/rustfs/admin/v3/set-user-secret-key");
-        assert_eq!(rotation.1.query(), Some("accessKey=owned-user"));
-        assert_eq!(rotation.3, json!({ "secret_key": "new-secret" }));
+        assert_eq!(rotation.1.query(), None);
+        assert_eq!(
+            rotation.3,
+            json!({ "newSecretKey": "new-secret","etag":"revision-1" })
+        );
         assert!(
             rotation
                 .2
@@ -567,10 +790,14 @@ mod tests {
                 assert!(request.headers().contains_key("authorization"));
                 let path = request.uri().path().to_string();
                 observed.lock().expect("paths").push(path.clone());
-                let body = if path.ends_with("list-users") {
-                    r#"{"owned-user":{"status":"enabled"},"owned-user-other":{"status":"disabled"}}"#
+                let body = if path.ends_with("/users") {
+                    if request.uri().query().is_some_and(|q|q.contains("pageToken=second")){
+                        r#"{"users":[{"name":"users/owned-user-other","status":"DISABLED"}]}"#
+                    }else{
+                        r#"{"users":[{"name":"users/owned-user","status":"ENABLED"}],"nextPageToken":"second"}"#
+                    }
                 } else {
-                    r#"{"owned-policy":{"Version":"2012-10-17"}}"#
+                    r#"{"policies":[{"name":"policies/owned-policy","document":{"Version":"2012-10-17"}}]}"#
                 };
                 (StatusCode::OK, [("x-amz-request-id", "local-pod-request")], body)
             }
@@ -598,16 +825,17 @@ mod tests {
             Some("local-pod-request")
         );
         assert_eq!(
-            serde_json::from_slice::<Value>(&users.response.body).expect("body")["owned-user"]["status"],
-            "enabled"
+            serde_json::from_slice::<Value>(&users.response.body).expect("body")["users"][0]["status"],
+            "DISABLED"
         );
         let policies = client.policies_inventory().await.expect("policies");
         assert_eq!(policies.names, ["owned-policy"]);
         assert_eq!(
             *paths.lock().expect("paths"),
             [
-                "/rustfs/admin/v3/list-users",
-                "/rustfs/admin/v3/list-canned-policies"
+                "/rustfs/admin/v5/users",
+                "/rustfs/admin/v5/users",
+                "/rustfs/admin/v5/policies"
             ]
         );
         server.abort();

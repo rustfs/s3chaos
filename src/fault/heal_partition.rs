@@ -3,6 +3,7 @@
 
 //! Evidence for a partition applied while an owned replacement heal is moving.
 
+use super::heal_jobs;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
@@ -299,6 +300,12 @@ impl HealPartitionEvidence {
         let owned_starts = transcript
             .iter()
             .filter(|receipt| {
+                if receipt.path == heal_jobs::COLLECTION {
+                    return super::fresh_volume::start_job(receipt)
+                        .is_ok_and(|job| job.name == *operation_id)
+                        && serde_json::from_str::<Value>(&receipt.response_body)
+                            .is_ok_and(|v| v["bucket"] == self.identity.bucket);
+                }
                 receipt.method == "POST"
                     && receipt.path == format!("/rustfs/admin/v3/heal/{}", self.identity.bucket)
                     && receipt.query.is_empty()
@@ -318,6 +325,11 @@ impl HealPartitionEvidence {
                 .as_deref()
                 .context("owned heal start has no raw request body")?,
         )?;
+        let start_body = if start.path == heal_jobs::COLLECTION {
+            &start_body["options"]
+        } else {
+            &start_body
+        };
         ensure!(
             start.observed_at_ms <= apply_started
                 && start_body.get("recursive").and_then(Value::as_bool) == Some(true)
@@ -401,6 +413,36 @@ fn validate_raw_heal_response(
     let HealObserverIdentity::AdminOperation { operation_id } = &sample.observer else {
         anyhow::bail!("partition requires an owned AdminDeep heal operation")
     };
+    if transcript
+        .first()
+        .is_some_and(|v| v.path == heal_jobs::COLLECTION)
+    {
+        let job = super::fresh_volume::start_job(&transcript[0])?;
+        let mut matches = transcript.iter().filter(|r| {
+            r.observed_at_ms == sample.observed_at_ms && r.method == "GET" && r.path == job.path()
+        });
+        let receipt = matches.next().context("missing owned heal status")?;
+        let progress = job.status(&receipt.response_body)?;
+        let expected = match expected_state {
+            HealProgressState::Running => "running",
+            HealProgressState::Completed => "finished",
+            _ => anyhow::bail!("unexpected partition progress"),
+        };
+        ensure!(
+            matches.next().is_none()
+                && job.name == *operation_id
+                && serde_json::from_str::<Value>(&receipt.response_body)?["bucket"] == bucket
+                && receipt.query.is_empty()
+                && receipt.request_body.is_none()
+                && (200..300).contains(&receipt.status)
+                && heal_jobs::summary(&progress)? == expected
+                && heal_jobs::counts(&progress)? == (sample.scanned, sample.repaired, 0)
+                && sample.failed == 0
+                && sample.state == expected_state,
+            "partition sample differs from V5 receipt"
+        );
+        return Ok(());
+    }
     let matching = transcript
         .iter()
         .filter(|receipt| {

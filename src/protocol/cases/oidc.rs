@@ -1226,7 +1226,7 @@ mod tests {
         let issuer = format!("{origin}/realm");
         let redirect = serde_urlencoded::to_string([(
             "redirect_uri",
-            format!("{origin}/rustfs/admin/v3/oidc/callback/default"),
+            format!("{origin}/rustfs/admin/auth/v5/oidc/callback/default"),
         )])
         .unwrap();
         let authorize = format!(
@@ -1245,13 +1245,14 @@ mod tests {
         } else {
             "test-state"
         };
-        let target =
-            format!("{origin}/rustfs/admin/v3/oidc/callback/default?state={state}&code=test-code");
+        let target = format!(
+            "{origin}/rustfs/admin/auth/v5/oidc/callback/default?state={state}&code=test-code"
+        );
         let start = move || async move {
             let mut reply = (StatusCode::FOUND, [(LOCATION, authorize)]).into_response();
             if scenario != Scenario::MissingCookie {
                 reply.headers_mut().insert(SET_COOKIE, concat!(
-                    "rustfs_oidc_state=test-state; Path=/rustfs/admin/v3/oidc/callback/default;",
+                    "rustfs_oidc_state=test-state; Path=/rustfs/admin/auth/v5/oidc/callback/default;",
                     " Max-Age=300; HttpOnly; SameSite=Lax"
                 ).parse().unwrap());
             }
@@ -1311,7 +1312,7 @@ mod tests {
                 reply.headers_mut().insert(
                     SET_COOKIE,
                     concat!(
-                        "rustfs_oidc_state=; Path=/rustfs/admin/v3/oidc/callback/default;",
+                        "rustfs_oidc_state=; Path=/rustfs/admin/auth/v5/oidc/callback/default;",
                         " Max-Age=0; HttpOnly; SameSite=Lax"
                     )
                     .parse()
@@ -1321,13 +1322,13 @@ mod tests {
             reply
         };
         let app = Router::new()
-            .route("/rustfs/admin/v3/oidc/authorize/default", get(start))
+            .route("/rustfs/admin/auth/v5/oidc/authorize/default", get(start))
             .route(
                 "/realm/protocol/openid-connect/auth",
                 get(move || async move { ([(SET_COOKIE, "kc=fixture; Path=/realm")], form) }),
             )
             .route("/realm/login-actions/authenticate", post(submit))
-            .route("/rustfs/admin/v3/oidc/callback/default", get(callback));
+            .route("/rustfs/admin/auth/v5/oidc/callback/default", get(callback));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let state = Arc::new(Mutex::new(State::default()));
         let dir = tempfile::tempdir().unwrap();

@@ -137,7 +137,9 @@ async fn observe_single_erasure_set_topology(
     let tenant: serde_json::Value =
         serde_json::from_str(&output.stdout).context("decoding tenant topology JSON")?;
     let tenant = tenant_single_pool_geometry(&tenant, config.expected_rustfs_pod_count)?;
-    let runtime = read_erasure_layout(endpoint, "us-east-1", access_key, secret_key)
+    let (admin_endpoint, _admin_forward) =
+        crate::fault::runner::access::management_access(cluster, endpoint).await?;
+    let runtime = read_erasure_layout(&admin_endpoint, "us-east-1", access_key, secret_key)
         .await
         .context("reading RustFS admin erasure layout")?;
     let shape = ErasureSetShape::from_runtime_single_set(
@@ -197,7 +199,9 @@ pub(crate) async fn require_volume_quorum_topology(
         "volume quorum proof requires a FreshTenant with exactly one volume per server; observed {}",
         tenant.volumes_per_server
     );
-    let runtime = read_erasure_layout(endpoint, "us-east-1", access_key, secret_key)
+    let (admin_endpoint, _admin_forward) =
+        crate::fault::runner::access::management_access(cluster, endpoint).await?;
+    let runtime = read_erasure_layout(&admin_endpoint, "us-east-1", access_key, secret_key)
         .await
         .context("reading RustFS admin erasure layout for the volume quorum proof")?;
     let shape = ErasureSetShape::from_runtime_single_set(
@@ -318,6 +322,7 @@ pub(super) async fn require_same_pod_volume_topology(
 }
 
 pub(super) async fn observe_volume_quorum_health(
+    cluster: &crate::framework::config::ClusterTestConfig,
     endpoint: &str,
     access_key: &str,
     secret_key: &str,
@@ -351,7 +356,9 @@ pub(super) async fn observe_volume_quorum_health(
         .map(|candidate| candidate.pod_name.as_str())
         .collect::<BTreeSet<_>>();
     let started_at_ms = now_ms();
-    let runtime = read_erasure_layout(endpoint, "us-east-1", access_key, secret_key)
+    let (admin_endpoint, _admin_forward) =
+        crate::fault::runner::access::management_access(cluster, endpoint).await?;
+    let runtime = read_erasure_layout(&admin_endpoint, "us-east-1", access_key, secret_key)
         .await
         .context("reading bounded RustFS quorum health observation")?;
     let completed_at_ms = now_ms();
@@ -1452,6 +1459,7 @@ mod tests {
                 endpoint: format!("http://rustfs-{index}.rustfs.test.svc:9000"),
                 drives: (0..2)
                     .map(|drive| RustfsDriveLayout {
+                        slot_digest: None,
                         path: format!("/data/rustfs{drive}"),
                         uuid: format!("drive-{index}-{drive}"),
                         state: "ok".to_string(),

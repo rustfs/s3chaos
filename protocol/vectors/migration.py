@@ -1,10 +1,13 @@
 """Expand a loopback RustFS deployment, evacuate its first pool and verify both APIs."""
 
 from contextlib import ExitStack, closing
+from hashlib import sha256
 import json
+import re
 import sys
 import time
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from protocol.s3.cycles import Flow, enable_versions
 from protocol.s3.fixture import Node, version
@@ -30,7 +33,10 @@ def start(a, host, phase):
                 for i in range(1, 5):
                     (host.root / f"{side}{i}").mkdir()
         host.disks = [host.root / p for p in layout(phase)]
-        host.start(phase)
+        from protocol.s3.restart import management_settings
+
+        host.iam_settings = management_settings([host.endpoint.removeprefix("http://")])
+        host.start(phase, settings_override=host.iam_settings)
     else:
         record = a.data["processes"][PHASES.index(phase)]
         verify(record["phase"] == phase and record["request_start"] == len(a.data["requests"]) - len(a.trace.pending))
@@ -40,45 +46,124 @@ def layout(phase):
     return {"baseline": PATHS[:1], "expanded": PATHS, "evacuated": PATHS[1:]}[phase]
 
 
-def admin(a, host, label, action="list"):
+def archived_pool_call(a, label, action):
+    """Read an older receipt without making a request."""
     path = "/rustfs/admin/v3/pools/" + action
     method = "POST" if action == "decommission" else "GET"
-    query = None if action == "list" else TARGET
-    expected = a.endpoints[0] + path + ("?" + urlencode(query) if query else "")
+    expected = a.endpoints[0] + path + ("" if action == "list" else "?" + urlencode(TARGET))
+    result = a.data["checks"][label]["result"]
+    verify(result["http"] == 200 and result["url"] == expected and result["method"] == method)
+    return result
+
+
+def pool_rows(page, names, digests, job=None, paths=None):
+    verify(page["decommissionStatus"]["state"] == "AVAILABLE" and not page.get("nextPageToken")
+           and re.fullmatch(r'"[0-9a-f]{64}"', page["snapshotEtag"]) and len(page["pools"]) == len(names))
+    rows = []
+    for i, item in enumerate(sorted(page["pools"], key=lambda value: value["poolIndex"])):
+        key = names[i]
+        verify(type(item["poolIndex"]) is int and item["poolIndex"] == i
+               and re.fullmatch(r"pools/[0-9a-f]{64}", item["name"])
+               and item["endpointSetHash"] == digests[key])
+        row = dict(id=i, path=key, name=item["name"], status="active", state="none")
+        if paths:
+            row["cmdline"] = paths[key]
+        if i == 0 and job is not None:
+            receipt = item["decommission"]
+            progress = receipt["progress"]
+            pair = item["state"], progress["state"]
+            verify(pair in (("DECOMMISSIONING", "RUNNING"), ("DECOMMISSIONED", "COMPLETE"))
+                   and not progress.get("lastError") and receipt["name"] == job["name"]
+                   and receipt["pools"] == job["pools"] == [item["name"]])
+            for k in ("objectsDecommissioned", "objectsDecommissionedFailed"):
+                verify(re.fullmatch("[0-9]+", progress[k]))
+            row.update(status=item["state"].lower(), state=progress["state"].lower(),
+                       complete=progress["state"] == "COMPLETE", failed=False, canceled=False,
+                       moved=int(progress["objectsDecommissioned"]), errors=int(progress["objectsDecommissionedFailed"]))
+        else:
+            verify(item["state"] == "CONFIGURED" and "decommission" not in item)
+        rows.append(row)
+    verify(len({r["name"] for r in rows}) == len(rows))
+    return rows
+
+
+def pool_call(a, host, label, action):
+    previous = a.checks
+    expanded = previous.get("expanded-layout", {}).get("result")
     if host:
         from protocol.oidc.access import signed
 
-        # Never send pool administration to an external origin or an unverified process.
-        require(host.endpoint == a.endpoints[0] and host.endpoint.startswith("http://127.0.0.1:")
-                and host.process.poll() is None and host.process.pid == host.report["processes"][-1]["pid"],
-                "Private server identity changed")
-        result = dict(url=expected, method=method, start_ns=time.time_ns(), sent_ns=time.monotonic_ns())
-        with signed(host.endpoint, recovery.REGION, method, path, query=query) as response:
+        verify(host.endpoint == a.endpoints[0] and host.process.poll() is None
+               and host.process.pid == host.report["processes"][-1]["pid"])
+        endpoint = "http://" + host.iam_settings["RUSTFS_CONSOLE_ADDRESS"]
+        paths = getattr(host, "pool_paths", None) or {name: str(host.root / name) for name in PATHS}
+        result = dict(management=endpoint, hashes={k: "sha256:" + sha256(v.encode()).hexdigest() for k, v in paths.items()})
+    else:
+        result = a.data["checks"][label]["result"]
+        endpoint = result["management"]
+    verify(re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", endpoint) and endpoint not in a.data["endpoints"]
+           and re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", a.endpoints[0]))
+    digests = result["hashes"]
+    verify(set(digests) == set(PATHS) and len(set(digests.values())) == 2
+           and all(re.fullmatch("sha256:[0-9a-f]{64}", x) for x in digests.values()))
+    if previous.get("baseline-layout"):
+        verify(previous["baseline-layout"]["result"]["hashes"] == digests)
+    if expanded and action != "list":
+        verify(expanded["management"] == endpoint)
+    post = action == "decommission"
+    method = "POST" if post else "GET"
+    path, params, body = "/rustfs/admin/v5/pools", {"view": "OPERATIONS"}, None
+    if post:
+        path = "/rustfs/admin/v5/decommissions"
+        if host:
+            result["requestId"] = str(uuid4())
+        verify(re.fullmatch("[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", result["requestId"]))
+        params = {"requestId": result["requestId"]}
+        body = {"pools": [expanded["pools"][0]["name"]], "etag": expanded["receipt"]["snapshotEtag"]}
+    expected = endpoint + path + "?" + urlencode(params)
+    if host:
+        result.update(url=expected, method=method, start_ns=time.time_ns(), sent_ns=time.monotonic_ns(), body=body)
+        with signed(endpoint, recovery.REGION, method, path, payload=body, query=params) as response:
             result.update(end_ns=time.time_ns(), finished_ns=time.monotonic_ns(), http=response.status_code)
             require(response.request.method == method and response.request.url == expected
                     and response.request.headers["Authorization"].startswith("AWS4-HMAC-SHA256 ")
                     and response.status_code == 200, "Pool request rejected", phase=label, http=response.status_code)
-            if method == "GET":
-                payload = response.json()
-                rows = payload if action == "list" else [payload["pool"]]
-                result["pools"] = []
-                paths = host.pool_paths if hasattr(host, "pool_paths") else {name: str(host.root / name) for name in PATHS}
-                for row in rows:
-                    name = next((name for name, value in paths.items() if value == row["cmdline"]), None)
-                    require(name, "Unexpected storage location")
-                    info = row.get("decommissionInfo") or {}
-                    result["pools"].append(dict(id=row["id"], path=name, status=row["status"],
-                                                state=row["decommissionStatus"], complete=info.get("complete"),
-                                                failed=info.get("failed"), canceled=info.get("canceled"),
-                                                moved=info.get("objectsDecommissioned"),
-                                                errors=info.get("objectsDecommissionedFailed")))
-                    if hasattr(host, "pool_paths"):
-                        result["pools"][-1]["cmdline"] = row["cmdline"]
+            reply = response.json()
+            if not post:
+                reply = {k: reply[k] for k in ("pools", "snapshotEtag", "decommissionStatus", "nextPageToken") if k in reply}
+            result["receipt"] = reply
+    verify(result["method"] == method and result["http"] == 200 and result["body"] == body and result["url"] == expected)
+    receipt = result["receipt"]
+    if post:
+        verify(receipt["pools"] == body["pools"] and re.fullmatch("decommissions/[a-f0-9]{64}", receipt["name"]))
     else:
-        result = a.data["checks"][label]["result"]
+        check = action == "status"
+        job = previous["evacuate"]["result"]["receipt"] if check else None
+        names = PATHS if check else layout(label.removesuffix("-layout"))
+        paths = None
+        if len(a.endpoints) == 4:
+            from protocol.s3.migration import volumes
+            paths = volumes(int(a.endpoints[0].rsplit(":", 1)[1]))
+            verify(digests == {k: "sha256:" + sha256(v.encode()).hexdigest() for k, v in paths.items()})
+        rows = pool_rows(receipt, names, digests, job, paths)
+        if check or label == "evacuated-layout":
+            verify([r["name"] for r in rows] == [r["name"] for r in expanded["pools"] if r["path"] in names])
+        if label == "expanded-layout":
+            verify(rows[0]["name"] == previous["baseline-layout"]["result"]["pools"][0]["name"])
+        if host:
+            result["pools"] = rows[:1] if check else rows
+        verify(result["pools"] == (rows[:1] if check else rows))
+    return result
+
+
+def admin(a, host, label, action="list"):
+    if host is None and "management" not in a.data["checks"]["baseline-layout"]["result"]:
+        result = archived_pool_call(a, label, action)
+    else:
+        result = pool_call(a, host, label, action)
+    if host is None:
         verify(a.trace.end <= result["start_ns"] < result["end_ns"])
         a.trace.end = result["end_ns"]
-    verify(result["http"] == 200 and result["url"] == expected and result["method"] == method)
     save(a, label, result)
     return result.get("pools")
 

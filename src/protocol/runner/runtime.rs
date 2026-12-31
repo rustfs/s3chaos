@@ -66,7 +66,11 @@ impl ConnectedProtocolRuntime {
     async fn connect_resolved(suite: ResolvedProtocolSuite) -> Result<Self> {
         let endpoint = resolve_protocol_endpoint(&suite.target.endpoint)?;
         let credentials = EnvCredentialProvider.resolve(&suite.target.credentials.admin_profile)?;
-        let admin = RustfsAdminClient::new(&endpoint, &suite.target.region, credentials.clone())?;
+        let admin = RustfsAdminClient::for_data_endpoint(
+            &endpoint,
+            &suite.target.region,
+            credentials.clone(),
+        )?;
         let s3 = ProtocolS3Client::for_admin(&endpoint, &suite.target.region, &credentials).await?;
         let sts = RustfsStsClient::new(&endpoint, &suite.target.region)?;
         let (external_identity, external_identity_configuration_error, web_identity_sts) =

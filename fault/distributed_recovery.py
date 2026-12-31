@@ -49,13 +49,30 @@ def wait_state(endpoint, expected, timeout):
         time.sleep(0.5)
 
 
+def management_origin(endpoint):
+    """Use a direct node's standard port or the explicitly allocated management origin."""
+    node, = origins([endpoint], 1)
+    parsed = urlsplit(node)
+    configured = os.environ.get('S3CHAOS_RUSTFS_ADMIN_ENDPOINT')
+    if configured is None:
+        if parsed.port != 9000:
+            raise ValueError('set S3CHAOS_RUSTFS_ADMIN_ENDPOINT for a nonstandard S3 listener')
+        return node.rsplit(':', 1)[0] + ':9001'
+    admin, = origins([configured], 1)
+    target = urlsplit(admin)
+    if ((parsed.hostname, parsed.port) == (target.hostname, target.port)
+            or (parsed.scheme == 'https' and target.scheme != 'https')):
+        raise ValueError('expected a separate management listener without a TLS downgrade')
+    return admin
+
+
 def cluster_view(endpoint):
     import boto3
     from botocore.auth import S3SigV4Auth
     from botocore.awsrequest import AWSRequest
     import requests
 
-    request = AWSRequest(method='GET', url=endpoint + '/rustfs/admin/v3/info')
+    request = AWSRequest(method='GET', url=management_origin(endpoint) + '/rustfs/admin/v5/cluster?view=DETAIL')
     credentials = boto3.Session().get_credentials().get_frozen_credentials()
     S3SigV4Auth(credentials, 's3', os.environ.get('AWS_DEFAULT_REGION') or 'us-east-1').add_auth(request)
     with requests.Session() as session:

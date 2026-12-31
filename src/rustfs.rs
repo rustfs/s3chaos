@@ -47,7 +47,7 @@ impl std::fmt::Debug for SecretString {
     }
 }
 
-const ADMIN_INFO_PATH: &str = "/rustfs/admin/v3/info";
+const ADMIN_INFO_PATH: &str = "/rustfs/admin/v5/cluster";
 
 #[derive(Clone)]
 pub(crate) struct RustfsAdminTransport {
@@ -217,6 +217,8 @@ pub(crate) struct RustfsServerLayout {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RustfsDriveLayout {
+    #[serde(skip)]
+    pub slot_digest: Option<String>,
     pub uuid: String,
     pub path: String,
     pub state: String,
@@ -262,6 +264,8 @@ struct ServerInfoServer {
 
 #[derive(Debug, Deserialize)]
 struct ServerInfoDrive {
+    #[serde(default)]
+    endpoint: String,
     uuid: String,
     #[serde(default)]
     path: String,
@@ -284,7 +288,13 @@ pub(crate) async fn read_erasure_layout(
         None,
         "s3chaos-rustfs-runtime-info",
     )?
-    .request(Method::GET, ADMIN_INFO_PATH, &[], Vec::new(), None)
+    .request(
+        Method::GET,
+        ADMIN_INFO_PATH,
+        &[("view", "DETAIL")],
+        Vec::new(),
+        None,
+    )
     .await?;
     if !(200..300).contains(&response.status) {
         bail!(
@@ -377,6 +387,8 @@ fn parse_erasure_layout(response: &[u8]) -> Result<RustfsErasureLayout> {
                 .drives
                 .into_iter()
                 .map(|drive| RustfsDriveLayout {
+                    slot_digest: (!drive.endpoint.trim().is_empty())
+                        .then(|| hex::encode(Sha256::digest(drive.endpoint.as_bytes()))),
                     uuid: drive.uuid,
                     path: drive.path,
                     state: drive.state,
