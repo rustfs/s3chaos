@@ -72,13 +72,14 @@ class Activity:
         self.endpoints = dict(enumerate(data["endpoints"]))
         self.sessions = {}
         self.cursors = {}
+        self.on_mutation = None
         self.name = data["bucket"]
         self.checks = {}
         if nodes is None:
             self.resources = iter(data["resources"])
             self.trace = Trace(data["requests"], self.endpoints[0], self.name)
 
-    def group(self, label, *requests, issue=None, resume=None, expect_next=None):
+    def group(self, label, *requests, issue=None, resume=None, expect_next=None, optional_page=False):
         """Preserve caller order in results and actual HTTP start order in the trace."""
         require(label not in self.checks, "Repeated phase", phase=label)
         require(not expect_next or (resume and not issue and len(requests) == 1 and expect_next in self.cursors),
@@ -91,6 +92,8 @@ class Activity:
             start = len(history)
             replies = ([invoke(*calls[0])] if len(calls) == 1 else parallel(calls, self.interrupts))
             require(len(replies) == 1 or overlap(history[start:]), "HTTP requests did not overlap", phase=label)
+            if optional_page and "nextToken" not in replies[0]:
+                issue = None
             results = []
             for reply in replies:
                 evidence = response_evidence(reply)
@@ -110,6 +113,8 @@ class Activity:
         else:
             results = self.data["checks"][label]["result"]
             verify(isinstance(results, list) and len(requests) == len(results))
+            if optional_page and "next_request_sha256" not in results[0]:
+                issue = None
             by_id = {r["request_id"]: spec for r, spec in zip(results, requests, strict=True)}
             group = [self.trace.pending[i] for i in range(len(requests))]
             verify(len(group) == 1 or overlap(group))
@@ -144,6 +149,9 @@ class Activity:
                     and isinstance(result["response"], dict) and "nextToken" not in result["response"]
                     and (status == 200 or not result["response"]), "Unexpected vector response", phase=label,
                     operation=spec[1], http_status=status)
+            if self.on_mutation and spec[1] in ("PutVectors", "DeleteVectors"):
+                event = next(r for r in reversed(self.data["requests"]) if r["request_id"] == result["request_id"])
+                self.on_mutation(label, spec[2], event)
         self.checks[label] = dict(status="passed", result=results)
         if self.nodes is not None:
             self.data["checks"][label] = self.checks[label]
@@ -264,7 +272,8 @@ def run(nodes, report, prefix, exercise, complete, interrupts=None, *, count=4, 
             raise
         return
     finally:
-        report["cleanup"] = "passed" if all(r["cleanup"] == "passed" for r in report["resources"]) else "failed"
+        cleaned = "cleanup_failure" not in report and all(r["cleanup"] == "passed" for r in report["resources"])
+        report["cleanup"] = "passed" if cleaned else "failed"
     report["status"] = "passed"
     verify_history(report)
     if report["status"] == "passed" and not complete(report):

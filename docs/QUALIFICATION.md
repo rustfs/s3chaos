@@ -39,6 +39,7 @@ Choose a single `--case`, a `--domain`, a `--profile` or the intersection of dom
 | Data | Provision both `S3CHAOS_TABLE_WAREHOUSE` and `S3CHAOS_VECTOR_BUCKET` as dedicated buckets. The test principal needs temporary bucket, namespace, table, index, policy and tag administration. |
 | SQL engines | Install DuckDB CLI and extensions, Java, PySpark with matching Iceberg and AWS dependencies and the Trino Python client. Set `S3CHAOS_TRINO_URL`. Optional overrides include `DUCKDB_BIN` and `S3CHAOS_TRINO_CATALOG`. See [Tables](TABLES.md). |
 | Vectors | Enable server maintenance where required. See [Vectors](VECTORS.md) for restart coordination, quality thresholds, datasets and the limits of SDK observations. |
+| Kubernetes Vectors | Select an individual [vector fault case](VECTORS.md#kubernetes-fault-and-recovery-cases). The built-in controllers use `kubectl` and the selected test tenant. The KMS, rolling and restore cases also need `S3CHAOS_VECTOR_KMS_KEY_ARN`. |
 | Outage | Set `S3CHAOS_FAULT_CONTROL` to an absolute path to a trusted executable on the isolated runner. It must handle `stop-node-4` and `start-node-4`, return zero on completion and act only on this deployment. Confirm independent restoration access. |
 | Local process faults | Set `RUSTFS_BINARY` to an absolute executable path. The supervisor creates loopback processes and temporary data directories. |
 | Native suites | Set `TARGET` to an existing s3chaos target name. Native checks use its configured environment references. |
