@@ -1,5 +1,6 @@
 """Disposable Moto KMS endpoint for an isolated Vectors tenant. Control is Pod-local only."""
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -20,13 +21,19 @@ class Fault:
         self.until = 0
 
     def control(self, cmd):
+        if (cmd["action"] not in ("begin", "probe", "end") or not isinstance(cmd["owner"], str)
+                or not cmd["owner"]):
+            raise ValueError("Invalid KMS control request")
         with self.lock:
             if time.monotonic() >= self.until:
                 self.owner = None
             if cmd["action"] == "end" and self.owner is None:
                 return {"active": False}
             if cmd["action"] == "begin":
-                if self.owner or cmd["reason"] not in ("unavailable", "denied"):
+                if (self.owner or cmd["reason"] not in ("unavailable", "denied")
+                        or not isinstance(cmd["key"], str) or not cmd["key"]
+                        or not isinstance(cmd["sources"], dict) or not cmd["sources"]
+                        or not all(v in ("read", "write", "maintenance") for v in cmd["sources"].values())):
                     raise ValueError("KMS experiment already active or invalid")
                 self.key, self.reason = cmd["key"], cmd["reason"]
                 self.sources, self.calls = cmd["sources"], {}
@@ -93,26 +100,46 @@ def application(fault):
 SOCKET = "/tmp/s3chaos-kms/control"
 
 
+@contextmanager
+def control_server(fault):
+    class Control(socketserver.StreamRequestHandler):
+        timeout = 5
+
+        def handle(self):
+            try:
+                line = self.rfile.readline(4096)
+                if not line.endswith(b"\n"):
+                    raise ValueError("Incomplete KMS control request")
+                result = fault.control(json.loads(line))
+            except (ValueError, TypeError, KeyError, RecursionError, TimeoutError):
+                result = {"error": "Invalid KMS control request"}
+            try:
+                self.wfile.write(json.dumps(result).encode()+b"\n")
+            except (ConnectionError, TimeoutError):
+                return
+
+    link = os.path.dirname(SOCKET)
+    with tempfile.TemporaryDirectory(prefix="s3chaos-kms-") as folder:
+        with socketserver.UnixStreamServer(folder+"/control", Control) as server:
+            # A previous process can leave its link behind on a persistent /tmp.
+            if os.path.islink(link):
+                os.unlink(link)
+            os.symlink(folder, link)
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                yield
+            finally:
+                server.shutdown()
+                if os.path.islink(link) and os.readlink(link) == folder:
+                    os.unlink(link)
+
+
 def serve():
     from werkzeug.serving import run_simple
 
     fault = Fault()
-
-    class Control(socketserver.StreamRequestHandler):
-        def handle(self):
-            cmd = json.loads(self.rfile.readline(4096))
-            self.wfile.write(json.dumps(fault.control(cmd)).encode()+b"\n")
-
-    with tempfile.TemporaryDirectory(prefix="s3chaos-kms-") as folder:
-        # The Pod runs a single server on an ephemeral filesystem.
-        with socketserver.UnixStreamServer(folder+"/control", Control) as server:
-            os.symlink(folder, os.path.dirname(SOCKET))
-            try:
-                Thread(target=server.serve_forever, daemon=True).start()
-                run_simple("0.0.0.0", 5000, application(fault), threaded=True)
-            finally:
-                os.unlink(os.path.dirname(SOCKET))
-                server.shutdown()
+    with control_server(fault):
+        run_simple("0.0.0.0", 5000, application(fault), threaded=True)
 
 
 def control(cmd):
@@ -122,6 +149,8 @@ def control(cmd):
         client.sendall(json.dumps(cmd).encode()+b"\n")
         with client.makefile("rb") as stream:
             result = json.loads(stream.readline(8192))
+    if "error" in result:
+        raise ValueError("KMS control request failed")
     if cmd["action"] == "end":
         import boto3
         kms = boto3.client("kms", endpoint_url="http://127.0.0.1:5000", region_name=cmd["key"].split(":")[3])

@@ -4,6 +4,9 @@ from base64 import b64encode
 from copy import deepcopy
 import json
 import os
+import socket
+from subprocess import CalledProcessError
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -67,7 +70,7 @@ class PodControlTests(unittest.TestCase):
         if "statefulset" in args:
             if "patch" in args:
                 self.patches.append(json.loads(args[args.index("-p")+1]))
-                self.sts["spec"]["template"]["spec"]["containers"][0]["image"] = IMAGE
+                self.sts["spec"]["template"]["spec"]["containers"][0]["image"] = self.patches[-1][-1]["value"]
             return self.sts
         if "exec" in args and body["action"] == "catalog":
             self.assertEqual(body["request"]["op"], "maintenance_open")
@@ -174,6 +177,9 @@ class PodControlTests(unittest.TestCase):
         self.sts["spec"]["updateStrategy"]["type"] = "RollingUpdate"
         with self.assertRaises(ValueError):
             self.request("begin", case)
+        with patch.object(self.controller.source, "rejoin") as rejoin:
+            self.assertTrue(self.request("end", case)["ready"])
+            rejoin.assert_not_called()
         self.assertFalse(self.evictions or self.patches)
         self.sts["spec"]["updateStrategy"]["type"] = "OnDelete"
         for i in range(4):
@@ -183,6 +189,44 @@ class PodControlTests(unittest.TestCase):
         patch_ops, = self.patches
         self.assertEqual([o["value"] for o in patch_ops], ["sts", "54", IMAGE])
         self.assertEqual(len(self.evictions), 4)
+
+    def test_rejected_eviction_restores_only_the_owned_template(self):
+        case = "vectors-rolling"
+        self.request("describe", case)
+        target = self.controller.source
+        template = self.sts["spec"]["template"]
+
+        def reject(*args, body=None):
+            if body and body.get("kind") == "Eviction":
+                raise RuntimeError("PDB 429")
+            return self.kubectl(*args, body=body)
+
+        with patch.object(vector_pods, "kubectl", reject), patch.object(target, "rejoin") as rejoin:
+            with self.assertRaisesRegex(RuntimeError, "PDB 429"):
+                self.request("begin", case)
+            self.assertTrue(self.request("end", case)["ready"])
+            rejoin.assert_not_called()
+        self.assertEqual(vector_pods.container(template)["image"], IMAGE)
+        self.sts["metadata"]["uid"] = "replacement"
+        with self.assertRaises(ValueError):
+            self.controller.rollback()
+        self.sts["metadata"].update(uid="sts", resourceVersion="64")
+        vector_pods.container(template)["image"] = "other:release"
+        with self.assertRaises(ValueError):
+            self.controller.rollback()
+        vector_pods.container(template)["image"] = IMAGE
+        self.controller.rollback()
+        self.assertEqual(len(self.patches), 2)
+        self.assertEqual([op["value"] for op in self.patches[-1]], ["sts", "64", "rustfs:old"])
+        self.assertEqual(vector_pods.container(template)["image"], "rustfs:old")
+
+    def test_accepted_eviction_rejoins_after_failed_outage_probe(self):
+        self.request("describe")
+        with patch.object(self.controller.source, "wait_unavailable", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                self.request("begin")
+        self.restore()
+        self.assertEqual(self.request("end")["uid"], "uid-0-new")
 
     def test_restore_directs_inspection_to_the_second_tenant(self):
         case = "vectors-restore"
@@ -217,6 +261,31 @@ class PodControlTests(unittest.TestCase):
             self.io["metadata"]["uid"] = "fault"
             self.assertEqual(volume.end()["writable"], 4)
             self.assertIsNone(self.io)
+
+    def test_iochaos_expiry_during_delete_still_requires_recovery(self):
+        target = vector_pods.Target(NODES)
+        volume = Volume(target, dict.fromkeys(range(4), "/data0"), BUCKET)
+        target.agent = lambda member, *a, **kw: "EIO" if self.io and member == 0 else "ok"
+        volume.begin(dict(errno="EIO", body_sha256="b"*64))
+
+        def expire(*args, body=None):
+            if "delete" in args:
+                self.assertEqual(body["preconditions"], dict(uid="fault"))
+                if reason == "NotFound":
+                    self.io = None
+                raise CalledProcessError(1, "kubectl", stderr=f"Error from server ({reason}): IOChaos")
+            return self.kubectl(*args, body=body)
+
+        with patch.object(vector_pods, "kubectl", expire), patch.object(target, "ready") as ready:
+            reason = "Forbidden"
+            with self.assertRaises(CalledProcessError):
+                volume.end()
+            reason = "NotFound"
+            with patch.object(volume, "canaries", side_effect=[["EIO"]*4, ["ok"]*4]) as probes, \
+                    patch("fault.vector_volume.time.sleep"):
+                self.assertEqual(volume.end()["writable"], 4)
+            self.assertEqual(probes.call_count, 2)
+            ready.assert_called_once()
 
     def test_retirement_requires_pending_records_and_old_data_on_disk(self):
         from .vector_catalog import retirement
@@ -303,6 +372,28 @@ class NativeEvidenceTests(unittest.TestCase):
         with patch.dict(os.environ, RUSTFS_CATALOG_WORKER_NODE_ID="old"):
             with self.assertRaises(ValueError):
                 vector_probe.run(dict(action="catalog", uid="other"))
+
+    def test_kms_restart_replaces_stale_link_and_rejects_malformed_requests(self):
+        with TemporaryDirectory() as root, patch.object(vector_kms, "SOCKET", root+"/kms/control"):
+            link = os.path.dirname(vector_kms.SOCKET)
+            os.symlink(root+"/previous", link)
+            fault = vector_kms.Fault()
+            with vector_kms.control_server(fault):
+                for line in (b'{"action":\n', b"null\n", b"{}\n", b'{"action":"begin"}', b"x"*4096):
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(2)
+                        client.connect(vector_kms.SOCKET)
+                        client.sendall(line)
+                        client.shutdown(socket.SHUT_WR)
+                        with client.makefile("rb") as reply:
+                            self.assertEqual(json.loads(reply.readline()), {"error": "Invalid KMS control request"})
+                self.assertIsNone(fault.owner)
+                cmd = dict(action="begin", key=KEY, owner=BUCKET, reason="denied", sources={"pod": "read"})
+                self.assertTrue(vector_kms.control(cmd)["active"])
+                with self.assertRaises(ValueError):
+                    vector_kms.control(dict(cmd, action="unknown"))
+                self.assertTrue(vector_kms.control(dict(cmd, action="probe"))["active"])
+            self.assertFalse(os.path.lexists(link))
 
     def test_test_key_matching_expiry_and_recovery(self):
         for reason in ("denied", "unavailable"):

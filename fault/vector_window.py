@@ -2,12 +2,13 @@
 
 from contextlib import contextmanager
 import re
+import sys
 import time
 from uuid import uuid4
 
 from protocol.vectors.interruptions import save
 from protocol.vectors.qualification import defer_interrupt, require
-from protocol.vectors.smoke import VectorMismatch, same_value
+from protocol.vectors.smoke import VectorMismatch, failure, same_value
 
 
 class CoverageGap(VectorMismatch):
@@ -110,6 +111,20 @@ def describe(a):
 
 
 @contextmanager
+def restoration(a, label):
+    """Report failed cleanup without replacing the original fault or workload error."""
+    unwinding = sys.exc_info()[1] is not None
+    with defer_interrupt(a.interrupts):
+        try:
+            yield
+        except (KeyboardInterrupt, Exception) as exc:
+            if a.nodes is not None:
+                a.data.setdefault("cleanup_failure", {})[label] = failure(label, exc)
+            if not unwinding:
+                raise
+
+
+@contextmanager
 def window(a, index, *, member=0, label="fault", **options):
     """Always disarm, even after a timed out activation or failed workload."""
     args = dict(member=member, index=index["arn"], owner=index["ownership_tag"]["s3chaos-owner"], **options)
@@ -121,11 +136,16 @@ def window(a, index, *, member=0, label="fault", **options):
         result["before"] = before
         yield result
     finally:
-        with defer_interrupt(a.interrupts):
+        with restoration(a, label+"-end"):
             after = control(a, "end", label=label+"-end", **args)
             require(after["active"] is False and after["ready"] is True, "Fault restoration not confirmed")
             if a.data["case"].startswith(("vectors-kms-", "vectors-volume-")):
                 require(after["uid"] == a.current_uids[member], "Unexpected member replacement during recovery")
+            if a.data["case"].startswith("vectors-kms-"):
+                require(after["reason"] == "available", "Key access did not recover")
+            if a.data["case"].startswith("vectors-volume-"):
+                require(after["writable"] == 4 and ("before" not in result or
+                        after["volume"] == result["before"]["volume"]), "Volume did not recover")
             result["after"] = after
 
 

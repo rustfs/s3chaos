@@ -157,12 +157,12 @@ class Driver:
         self.events.append(request["action"])
         return dict(nonce=request["nonce"], observation=self.sample(request))
 
-    def disconnect(self, endpoint, region, op, params):
+    def disconnect(self, endpoint, region, op, params, *, delivered=1):
         start = time.time_ns()
         field = "vectors" if op == "PutVectors" else "keys"
-        # Only the first mutation arrived before the client disconnected.
-        partial = params | {field: params[field][:1]}
-        self.source.execute(op, deepcopy(partial), urlsplit(endpoint+"/"+op))
+        if delivered:
+            partial = params | {field: params[field][:delivered]}
+            self.source.execute(op, deepcopy(partial), urlsplit(endpoint+"/"+op))
         if self.torn:
             self.source.indexes[params["vectorBucketName"]]["rows"]["key-0000"]["metadata"]["version"] = 99
         return dict(operation=op, method="POST", path="/"+op, body_sha256=faults.digest(**params), node=endpoint,
@@ -177,7 +177,7 @@ class Driver:
         if action == "describe":
             destination = dict(destination="backup") if case == "vectors-restore" else {}
             return dict(deployment="source", namespace="lab", tenant="test", **destination, pods=[
-                dict(name=f"pod-{j}", uid=f"uid-{j}", endpoint=e, image="rustfs:old", ready=True, maintenance=True)
+                dict(name=f"pod-{j}", uid=f"uid-{j}", endpoint=e, image="rustfs:old", ready=True, maintenance=j == 0)
                 for j, e in enumerate(NODES)])
         if action == "begin":
             self.active = True
@@ -277,7 +277,12 @@ class VectorFaultTests(unittest.TestCase):
                 self.assertNotIn("-private-", json.dumps(report))
                 self.assertNotIn("session-token", json.dumps(report))
                 self.assertNotIn("private-credential", json.dumps(report))
-                report["checks"]["describe"]["result"]["response"]["observation"]["pods"][0]["uid"] = "uid-1"
+                pods = report["checks"]["describe"]["result"]["response"]["observation"]["pods"]
+                if name == "vectors-build-restart":
+                    pods[1]["maintenance"] = True
+                    self.assertFalse(faults.complete(report))
+                    pods[1]["maintenance"] = False
+                pods[0]["uid"] = "uid-1"
                 self.assertFalse(faults.complete(report))
 
     def test_fault_cases_require_explicit_selection_and_target(self):
@@ -385,6 +390,52 @@ class VectorFaultTests(unittest.TestCase):
         self.assertEqual(bad["cleanup"], "passed")
         self.assertNotIn("retry", bad["checks"])
 
+    def test_disconnected_batch_can_finish_between_reconciliation_reads(self):
+        for case in ("vectors-commit-loss", "vectors-delete-loss"):
+            for phase in ("resolved-get-0", "resolved-list-0", "resolved-query"):
+                with self.subTest(case=case, phase=phase):
+                    driver = Driver(case)
+                    group = activity.Activity.group
+                    disconnect = driver.disconnect
+
+                    def defer(endpoint, region, op, params):
+                        driver.pending = op, params, urlsplit(endpoint+"/"+op)
+                        return disconnect(endpoint, region, op, params, delivered=0)
+
+                    def finish_request(a, label, *requests, **kwargs):
+                        if label == phase and a.nodes is not None:
+                            driver.source.execute(*driver.pending)
+                        return group(a, label, *requests, **kwargs)
+
+                    with patch.object(driver, "disconnect", defer), patch.object(activity.Activity, "group", finish_request):
+                        data = archive(driver)
+                    self.assertTrue(faults.complete(data), data.get("failure"))
+                    self.assertEqual(data["checks"]["reconciled"]["result"]["key-0000"], 1)
+                    results = data["checks"][phase]["result"][0]["response"]["vectors"]
+                    revisions = {r["key"]: r["metadata"]["version"] for r in results}
+                    if case == "vectors-delete-loss":
+                        self.assertEqual(revisions, {"key-0002": 1})
+                    else:
+                        self.assertEqual((revisions["key-0000"], revisions["key-0003"]), (2, 2))
+                    results[0]["metadata"]["version"] = 99
+                    self.assertFalse(faults.complete(data))
+
+    def test_backfill_requires_a_single_maintenance_owner(self):
+        driver = Driver("vectors-build-restart")
+        sample = driver.sample
+
+        def multiple_owners(request):
+            reply = sample(request)
+            if request["action"] == "describe":
+                reply["pods"][1]["maintenance"] = True
+            return reply
+
+        with patch.object(driver, "sample", multiple_owners):
+            report = archive(driver)
+        self.assertEqual(report["failure"]["error"], "CoverageGap")
+        self.assertFalse(report["resources"])
+        self.assertEqual(driver.events, ["describe"])
+
     def test_cold_kms_calls_and_publication_receipts_are_mandatory(self):
         for case in ("vectors-kms-outage", "vectors-kms-revocation"):
             data = archive(Driver(case))
@@ -432,6 +483,61 @@ class VectorFaultTests(unittest.TestCase):
             self.assertEqual(data["cleanup"], "passed")
             self.assertFalse(driver.active)
             self.assertFalse(faults.complete(data))
+
+    def test_failed_fault_recovery_is_reported_even_after_sdk_cleanup(self):
+        for primary in (False, True):
+            driver = Driver("vectors-page-restart")
+            sample = driver.sample
+
+            def fail(request):
+                if request["action"] == "begin" and primary:
+                    raise RuntimeError("Eviction rejected")
+                if request["action"] == "end":
+                    raise TimeoutError("Recovery unconfirmed")
+                return sample(request)
+
+            with patch.object(driver, "sample", fail):
+                data = archive(driver)
+            self.assertEqual(data["status"], "failed")
+            self.assertTrue(all(r["cleanup"] == "passed" for r in data["resources"]))
+            self.assertEqual(data["cleanup"], "failed")
+            self.assertEqual(data["cleanup_failure"]["fault-end"]["error"], "TimeoutError")
+            self.assertEqual(data["failure"]["error"], "RuntimeError" if primary else "TimeoutError")
+
+    def test_rolling_restores_template_on_abort_including_after_last_eviction(self):
+        for action in ("begin", "verify"):
+            driver = Driver("vectors-rolling")
+            sample = driver.sample
+            driver.rollback = Mock(side_effect=TimeoutError if action == "verify" else None)
+
+            def fail(request):
+                if request["action"] == action:
+                    raise RuntimeError("Upgrade aborted")
+                return sample(request)
+
+            with patch.object(driver, "sample", fail):
+                data = archive(driver)
+            self.assertEqual(data["failure"]["error"], "RuntimeError")
+            driver.rollback.assert_called_once_with()
+            self.assertEqual(data["cleanup"], "failed" if action == "verify" else "passed")
+            if action == "verify":
+                self.assertEqual(data["cleanup_failure"]["rollback"]["error"], "TimeoutError")
+
+    def test_ready_pods_do_not_hide_unrestored_volume_or_key_access(self):
+        for case, change in (("vectors-volume-full", {"writable": 3}), ("vectors-kms-outage", {"reason": "denied"})):
+            driver = Driver(case)
+            sample = driver.sample
+
+            def incomplete(request):
+                reply = sample(request)
+                if request["action"] == "end":
+                    reply.update(change)
+                return reply
+
+            with patch.object(driver, "sample", incomplete):
+                data = archive(driver)
+            self.assertEqual((data["status"], data["cleanup"]), ("failed", "failed"))
+            self.assertIn("fault-end", data["cleanup_failure"])
 
     def test_volume_quorum_and_publication_checks(self):
         for status in (200, 503):

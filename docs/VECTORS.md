@@ -122,7 +122,7 @@ the default trust store or `AWS_CA_BUNDLE`.
 | --- | --- |
 | `vectors-pod-restart` | Evict the receiving Pod after acknowledged writes. Overwrite, insert and delete on peers, sample the outage again and check the winner of concurrent writes after replacement. |
 | `vectors-page-restart` | Save query and list cursors, evict their source, change unread rows and check revocation. Compare resumed snapshots and a fresh 137-neighbor search. |
-| `vectors-commit-loss`, `vectors-delete-loss` | Send a signed batch and close the client connection after sending the complete body. Resolve each unknown key on peers and repeat the identical request. |
+| `vectors-commit-loss`, `vectors-delete-loss` | Close the connection after sending a signed batch. Allow each key to advance to its proposed revision during peer reads. Retry the identical request and verify all final revisions. |
 | `vectors-build-restart` | Evict during a BUILDING field over 8,193 rows. Check the retained field, 409 on a second update, concurrent mutations, the build checkpoint and batch progress, ACTIVE, search terms and field removal. |
 | `vectors-publication` | Interrupt a text-enabled PutVectors at `SdkCandidatePrepared`. Match the actual failed SDK request ID to the candidate and commit, replace the Pod and check rows, text and hybrid scores before retrying. |
 | `vectors-retire-restart` | Observe pending retirement and old files, restart the owner, reuse the names and reject the old cursor. Verify physical reclamation and the new data and tags. |
@@ -137,7 +137,10 @@ The last nine cases need `pods/exec` and RustFS's Unix-only native Catalog test 
 [protocol used here](https://github.com/rustfs/rustfs/blob/d56eac3e4161f27d8b77a5b4325328048f126e94/rustfs/src/startup_entrypoint/catalog_worker.rs)
 is part of the RustFS library test binary. Use compatible Linux builds for the cluster architecture.
 The [image recipe](../fault/images/vector-test.Dockerfile) expects the worker in a separate build
-context. With `RUSTFS_SOURCE` pointing to the RustFS checkout, run these commands from s3chaos.
+context. Both stages use a pinned Python image and require wheel hashes for every dependency.
+To update dependencies, edit the matching `.in` file in `fault/images` and run the command at the top
+of its `.txt` file from that directory. With `RUSTFS_SOURCE` pointing to the RustFS checkout, run these
+commands from s3chaos.
 
 ```bash
 worker_dir=$(mktemp -d)
@@ -159,7 +162,8 @@ characters. The worker uses a private socket. The [Pod helper](../fault/vector_p
 inside the container. Use a fresh worker deployment for independent trials when its native request or
 session budget is exhausted.
 
-Enable maintenance on the first Pod for build, retirement and KMS tests. Allow up to 1,260 one-second
+Enable maintenance only on the first Pod for build and KMS tests so the selected Pod owns the work.
+Retirement also requires maintenance on the first Pod. Allow up to 1,260 one-second
 polls for a lease and subsequent scan. Retirement can take 45 minutes. Use a single four-drive
 erasure set with one dedicated mount per Pod, for example `/data0`, for retirement, volume and KMS
 trials. Match the direct DNS hosts in the server's volume list. The retirement controller checks
@@ -207,8 +211,10 @@ a 900-second scoped session.
 * Rolling upgrade requires permission to read and patch the four-replica StatefulSet. Set
   `S3CHAOS_VECTOR_UPGRADE_IMAGE` to a compatible native worker image pinned by SHA-256 digest.
   Use `OnDelete` and suspend any external reconciliation of the image. The controller changes
-  the template once, then evicts each member and waits for readiness. The target keeps the new
-  template. A failed run can leave members on different images.
+  the template once, then evicts each member and waits for readiness. A successful upgrade keeps
+  the new template. On abort, the controller restores the original template image if the tenant,
+  StatefulSet and upgrade image still match. With `OnDelete`, already replaced Pods keep their
+  running images. Check their versions before another run.
 * Restore uses two direct origins in the source followed by two in another namespace in the same
   context, region and account. Set `S3CHAOS_VECTOR_DEST_NAMESPACE` and `S3CHAOS_VECTOR_DEST_TENANT`.
   Both tenants must be managed by s3chaos and use independent storage. The export covers the
@@ -217,7 +223,8 @@ a 900-second scoped session.
 Inspect `configuration`, `resources`, `requests`, `mutations` and `checks` in `result.json`.
 [Offline replay](../protocol/vectors/faults.py) rebuilds the request bodies and expected values
 and checks controller timing against SDK receipts. A missed window is `inconclusive`, an absent
-capability is `not_covered` and incorrect data or unconfirmed cleanup fails the case.
+capability is `not_covered` and incorrect data or unconfirmed cleanup fails the case. Check
+`cleanup_failure` for failed fault recovery or template rollback, including when SDK cleanup passed.
 Run `python -m unittest fault.test_vector_controller protocol.vectors.test_faults` for offline tests.
 
 ## Isolated restart and KMS recovery

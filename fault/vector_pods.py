@@ -17,7 +17,7 @@ def check(condition, message="Unexpected Kubernetes test target or state"):
 def kubectl(*args, body=None):
     output = subprocess.run(["kubectl", "--context", os.environ["RUSTFS_FAULT_TEST_EXPECTED_CONTEXT"],
                              "--request-timeout=45s", *args], text=True, input=json.dumps(body) if body else None,
-                            check=True, timeout=50, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+                            check=True, timeout=50, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
     return json.loads(output) if output.strip() else None
 
 
@@ -50,6 +50,7 @@ class Target:
         check(os.environ["RUSTFS_FAULT_TEST_EXPECTED_CONTEXT"].strip()
               and all(re.fullmatch("[a-z0-9][a-z0-9-]{0,62}", s) for s in (self.ns, self.tenant)))
         self.endpoints = endpoints
+        self.rollout = None
         self.names = []
         for address in endpoints:
             host = urlsplit(address).hostname.split(".")
@@ -94,8 +95,7 @@ class Target:
         return self.cli("exec", "-i", self.names[member], "-c", "rustfs", "--", "python3", "-c", script,
                         body=dict(action=action, uid=self.uids[member], **params))
 
-    def upgrade(self, member, owner, image):
-        check(re.fullmatch(r"[a-z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}", image))
+    def template(self, owner):
         sts = self.cli("get", "statefulset", owner["name"], "-o", "json")
         spec, metadata = sts["spec"], sts["metadata"]
         check(metadata["uid"] == owner["uid"] and spec["updateStrategy"]["type"] == "OnDelete"
@@ -103,14 +103,35 @@ class Target:
               and spec["replicas"] == 4, "Expected a dedicated OnDelete StatefulSet")
         containers = spec["template"]["spec"]["containers"]
         idx, = [i for i, c in enumerate(containers) if c["name"] == "rustfs"]
-        if member:
-            check(containers[idx]["image"] == image and metadata["uid"] == self.controller_uid)
-            return
-        self.controller_uid = metadata["uid"]
-        check(containers[idx]["image"] != image, "Target image already installed")
+        return metadata, idx, containers[idx]["image"]
+
+    def patch_image(self, owner, metadata, idx, image):
         patch = [dict(op="test", path="/metadata/"+key, value=metadata[key]) for key in ("uid", "resourceVersion")]
         patch.append(dict(op="replace", path=f"/spec/template/spec/containers/{idx}/image", value=image))
-        self.cli("patch", "statefulset", owner["name"], "--type=json", "-p", json.dumps(patch), "-o", "json")
+        updated = self.cli("patch", "statefulset", owner["name"], "--type=json", "-p", json.dumps(patch), "-o", "json")
+        check(container(updated["spec"]["template"])["image"] == image)
+
+    def upgrade(self, member, owner, image):
+        check(re.fullmatch(r"[a-z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}", image))
+        metadata, idx, current = self.template(owner)
+        if member:
+            check(self.rollout and owner == self.rollout[0] and current == image)
+            return
+        check(current != image, "Target image already installed")
+        # The API can commit a patch even if kubectl times out waiting for its response.
+        self.rollout = (owner, current, image)
+        self.patch_image(owner, metadata, idx, image)
+
+    def rollback(self):
+        if not self.rollout:
+            return
+        check(self.identity() == self.uid)
+        owner, original, expected = self.rollout
+        metadata, idx, current = self.template(owner)
+        if current != original:
+            check(current == expected, "StatefulSet image changed outside this run")
+            self.patch_image(owner, metadata, idx, original)
+        self.rollout = None
 
     def evict(self, member, image=None):
         items = self.ready()
@@ -123,6 +144,9 @@ class Target:
         eviction = dict(apiVersion="policy/v1", kind="Eviction", metadata=dict(name=name, namespace=self.ns),
                         deleteOptions=dict(preconditions=dict(uid=uid)))
         self.cli("create", "--raw", f"/api/v1/namespaces/{self.ns}/pods/{name}/eviction", "-f", "-", body=eviction)
+
+    def wait_unavailable(self, member):
+        name, uid = self.names[member], self.uids[member]
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             current = self.inventory().get(name)

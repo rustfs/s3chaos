@@ -189,8 +189,13 @@ class Controller:
             check(all(original[k] == request[k] for k in ("instance", "physical")))
             retirement(target, self.roots, original["physical"], pending=True)
             details = dict(original, pending=True)
+        target.evict(member, self.image)
         self.evicted = True
-        return dict(details, unavailable=target.evict(member, self.image))
+        return dict(details, unavailable=target.wait_unavailable(member))
+
+    def rollback(self):
+        check(self.case == "vectors-rolling")
+        self.source.rollback()
 
     def finish_restart(self, target, member):
         if self.case == "vectors-publication" and getattr(self, "armed", False):

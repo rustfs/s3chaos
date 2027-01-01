@@ -272,7 +272,8 @@ def run(nodes, report, prefix, exercise, complete, interrupts=None, *, count=4, 
             raise
         return
     finally:
-        report["cleanup"] = "passed" if all(r["cleanup"] == "passed" for r in report["resources"]) else "failed"
+        cleaned = "cleanup_failure" not in report and all(r["cleanup"] == "passed" for r in report["resources"])
+        report["cleanup"] = "passed" if cleaned else "failed"
     report["status"] = "passed"
     verify_history(report)
     if report["status"] == "passed" and not complete(report):

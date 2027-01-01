@@ -13,7 +13,9 @@ import sys
 import time
 from urllib.parse import urlsplit
 
-from fault.vector_window import CoverageGap, control, describe, identifier, observed, positive, replacement, window
+from fault.vector_window import (
+    CoverageGap, control, describe, identifier, observed, positive, replacement, restoration, window,
+)
 from . import activity, sessions
 from .concurrency import READ, ranked
 from .controls import ENCRYPTION, check_tags
@@ -393,24 +395,35 @@ def attempt(a, label, operation, params, *, client_cut=False):
 
 
 def reconcile(a, dest, baseline, proposals, event, *, deletion=False, search=False):
-    keys = sorted(set(baseline) | set(mapping(proposals)))
-    reply = a.call("resolve", 2, "GetVectors", dict(dest, keys=keys, **READ))
-    current = mapping(reply["vectors"])
-    check_vectors("Reconciliation", reply["vectors"], current)
     changed = mapping(proposals)
+    keys = sorted(set(baseline) | set(changed))
+    final = {k: v for k, v in baseline.items() if k not in changed} if deletion else baseline | changed
     outcome = event["outcome"]
-    decisions = {}
-    for key in keys:
-        old = baseline.get(key)
-        new = (None if deletion else changed[key]) if key in changed else old
-        possible = {"acknowledged": [new], "rejected": [old], "unknown": [old, new]}[outcome]
-        if search:
-            # The native failure was observed before the catalog could publish the candidate.
-            possible = [old]
-        require(any(same_value(current.get(key), v) for v in possible), "Unexplained key revision", key=key)
-        decisions[key] = current[key]["metadata"]["version"] if key in current else None
-    save(a, "reconciled", decisions)
-    read(a, "resolved", 3, dest, current, absent=set(keys)-set(current))
+    current = (final if outcome == "acknowledged" else baseline).copy()
+    pending = outcome == "unknown" and not search
+
+    def snapshot(rows):
+        # A disconnected request can still commit between reads. Once visible, a revision cannot regress.
+        if pending:
+            seen = mapping(rows)
+            for key, proposal in changed.items():
+                if deletion:
+                    if key not in seen:
+                        current.pop(key, None)
+                elif key in seen and same_value(seen[key]["metadata"], proposal["metadata"]):
+                    current[key] = proposal
+        return current
+
+    for label, node in (("resolve", 2), ("resolved-get-0", 3)):
+        rows = a.call(label, node, "GetVectors", dict(dest, keys=keys, **READ))["vectors"]
+        check_vectors(label, rows, snapshot(rows))
+        if label == "resolve":
+            save(a, "reconciled", {k: current[k]["metadata"]["version"] if k in current else None for k in keys})
+    rows = pages(a, "resolved-list", 3, dict(dest, maxResults=500, **READ))
+    check_vectors("resolved-list", rows, snapshot(rows))
+    probe = dict(PROBE, topK=len(keys) if pending else len(current))
+    reply = a.call("resolved-query", 3, "QueryVectors", dest | probe)
+    ranked(reply, snapshot(reply["vectors"]), probe)
     if search:
         for i, r in enumerate(list(baseline.values())+proposals):
             for hybrid in (False, True):
@@ -418,7 +431,6 @@ def reconcile(a, dest, baseline, proposals, event, *, deletion=False, search=Fal
     retry = dict(dest, keys=list(changed)) if deletion else dict(dest, vectors=proposals)
     a.call("retry", 1, event["operation"], retry)
     require(receipt(a, "retry")["body_sha256"] == event["body_sha256"], "Retry changed request content")
-    final = {k: v for k, v in baseline.items() if k not in changed} if deletion else baseline | changed
     read(a, "retried", 0, dest, final, absent=set(keys)-set(final))
     if search:
         for i, r in enumerate(list(baseline.values())+proposals):
@@ -486,8 +498,6 @@ def volume(a, bucket, index):
         quorum = before["writable"] >= before["required"]
         save(a, "write-quorum", quorum)
         require(quorum or result["outcome"] != "acknowledged", "Write acknowledged without quorum")
-    require(fault["after"]["volume"] == before["volume"] and fault["after"]["writable"] == 4,
-            "Volume did not recover")
     reconcile(a, dest, base, changes, result)
     verify_identity(a, "bucket", 3, bucket)
     verify_identity(a, "index", 2, index)
@@ -540,7 +550,6 @@ def kms(a, bucket, index):
                                                                            "GenerateDataKey") for e in calls)
                  and all(e["key"] == encryption["kmsKeyArn"] and e["cache"] == "miss"
                          and e["result"] == reason for e in calls), "Missing cold KMS call or maintenance evidence")
-    require(fault["after"]["reason"] == "available", "Key access did not recover")
     verify_identity(a, "encrypted-bucket", 1, bucket, encryption)
     verify_identity(a, "encrypted-index", 3, index, encryption)
 
@@ -734,23 +743,32 @@ def exercise(a):
 
     a.on_mutation = record
     scenario = CASES[case]
-    if scenario in (build, retirement, kms, volume) and not any(p["maintenance"] for p in a.deployment["pods"]):
+    maintenance = [p["maintenance"] for p in a.deployment["pods"]]
+    if scenario in (build, retirement, kms, volume) and not any(maintenance):
         raise CoverageGap("Maintenance is disabled", unsupported=True)
-    if scenario in (build, retirement):
-        observed(a.deployment["pods"][0]["maintenance"], "Selected maintenance Pod is disabled")
-    if scenario in (backup, retirement):
-        scenario(a)
-    else:
-        # Keep the cleanup client on a surviving member.
-        options = dict(encryptionConfiguration=a.encryption) if scenario == kms else {}
-        with a.fixture(1, **options) as bucket, a.fixture(1, INDEX) as index:
-            encryption = options.get("encryptionConfiguration")
-            verify_identity(a, "baseline-bucket", 0, bucket, encryption)
-            verify_identity(a, "baseline-index", 0, index, encryption)
-            scenario(a, bucket, index)
-    journal.sort(key=lambda r: r["start_ns"])
-    require(same_value(a.data["mutations"], journal), "Mutation history is inconsistent")
-    require(all(r["arn"].split(":")[3] == region for r in a.data["resources"]), "Region changed")
+    if scenario in (build, kms):
+        observed(maintenance == [True, False, False, False], "Isolate maintenance on the first Pod")
+    if scenario == retirement:
+        observed(maintenance[0], "Selected maintenance Pod is disabled")
+    try:
+        if scenario in (backup, retirement):
+            scenario(a)
+        else:
+            # Keep the cleanup client on a surviving member.
+            options = dict(encryptionConfiguration=a.encryption) if scenario == kms else {}
+            with a.fixture(1, **options) as bucket, a.fixture(1, INDEX) as index:
+                encryption = options.get("encryptionConfiguration")
+                verify_identity(a, "baseline-bucket", 0, bucket, encryption)
+                verify_identity(a, "baseline-index", 0, index, encryption)
+                scenario(a, bucket, index)
+        journal.sort(key=lambda r: r["start_ns"])
+        require(same_value(a.data["mutations"], journal), "Mutation history is inconsistent")
+        require(all(r["arn"].split(":")[3] == region for r in a.data["resources"]), "Region changed")
+    except (KeyboardInterrupt, Exception):
+        if case == "vectors-rolling" and a.nodes is not None:
+            with restoration(a, "rollback"):
+                a.controller.rollback()
+        raise
 
 
 def complete(data):

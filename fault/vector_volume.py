@@ -1,6 +1,7 @@
 """A short-lived IOChaos on a dedicated four-drive RustFS erasure set."""
 
 import os
+from subprocess import CalledProcessError
 import time
 from uuid import uuid4
 
@@ -94,8 +95,13 @@ class Volume:
             if obj:
                 uid = obj["metadata"]["uid"]
                 endpoint = f"/apis/chaos-mesh.org/v1alpha1/namespaces/{self.target.ns}/iochaos/{self.name}"
-                self.target.cli("delete", "--raw", endpoint, "-f", "-",
-                                body=dict(kind="DeleteOptions", apiVersion="v1", preconditions=dict(uid=uid)))
+                try:
+                    self.target.cli("delete", "--raw", endpoint, "-f", "-",
+                                    body=dict(kind="DeleteOptions", apiVersion="v1", preconditions=dict(uid=uid)))
+                except CalledProcessError as exc:
+                    # The TTL may have expired between the ownership check and the UID-bound delete.
+                    if "Error from server (NotFound)" not in (exc.stderr or ""):
+                        raise
             deadline = time.monotonic()+95
             while self.resource() or self.canaries() != ["ok"]*4:
                 check(time.monotonic() < deadline, "IOChaos recovery unconfirmed")
