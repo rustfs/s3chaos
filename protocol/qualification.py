@@ -71,7 +71,7 @@ TABLE_WORKERS = {
 }
 VECTOR_WORKERS = ('lifecycle', 'concurrency', 'controls', 'sessions', 'retirement', 'recovery', 'storage', 'capacity',
                   'interruptions', 'expiration', 'session-retention', 'quota', 'rankings', 'migration', 'accounts', 'cluster', 'compaction',
-                  'compaction-control', 'rebuild', 'index-release')
+                  'compaction-control', 'rebuild', 'index-release', 'query-recovery')
 
 
 def catalog():

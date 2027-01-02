@@ -321,6 +321,16 @@ time.sleep(5)
                              [sys.executable, "-m", "protocol.s3.migration", "--binary", sys.executable])
         self.assertFalse(q.complete(case, dict(case=case["id"], status="passed"), [request()]))
 
+    def test_private_query_recovery_generates_its_own_credentials(self):
+        case = self.cases["vectors-query-recovery"]
+        self.assertEqual(case["env"], ["RUSTFS_BINARY"])
+        with patch.dict(os.environ, {"RUSTFS_BINARY": sys.executable}, clear=True):
+            self.assertEqual(q.prerequisites(case), [])
+            self.assertEqual(q.command(case, Path("run")),
+                             [sys.executable, "-m", "protocol.vectors.query_recovery", "--binary", sys.executable])
+            del os.environ["RUSTFS_BINARY"]
+            self.assertEqual(q.prerequisites(case), ["RUSTFS_BINARY"])
+
     def test_browser_and_external_clients_have_isolated_workers(self):
         for key, module, nodes in (("s3-browser-cors", "browser", 1), ("s3-interoperability", "interoperability", 4)):
             case = self.cases[key]

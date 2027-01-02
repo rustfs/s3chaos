@@ -149,6 +149,7 @@ def start(a, host, label, members, previous=None, *, maintenance=True):
     identity = record["identity"]
     disks = identity["disks_in_node_order"]
     verify(record["maintenance"] is maintenance and record["members"] == list(members)
+           and all(type(i) is int for i in record["members"])
            and len(ids) == len(set(ids)) == len(disks) == len(set(disks)) == 4
            and len(identity["erasure_set"]) == 4 and set(disks) == set(identity["erasure_set"])
            and all(type(pid) is int and pid > 0 for pid in ids)
@@ -160,23 +161,24 @@ def start(a, host, label, members, previous=None, *, maintenance=True):
     return ids
 
 
-def stop(a, host, pids, *, abrupt):
-    members = OFFLINE if abrupt else MEMBERS
-    label = "lost-quorum" if abrupt else "shutdown"
+def stop(a, host, pids, *, abrupt, interrupted=OFFLINE, phase="lost-quorum"):
+    members = interrupted if abrupt else MEMBERS
+    label = phase if abrupt else "shutdown"
     if host and not abrupt:
         for client in a.nodes.values():
             client.close()
     record = host.stop(members, abrupt) if host else a.data["checks"][label]["result"]
     if host:
         a.data["checks"][label] = dict(status="failed", result=record)
-    verify([(r["member"], r["pid"]) for r in record["members"]] == [(i, pids[i]) for i in members])
+    verify(all(type(r["member"]) is int and type(r["pid"]) is int for r in record["members"])
+           and [(r["member"], r["pid"]) for r in record["members"]] == [(i, pids[i]) for i in members])
     advance(a, label, record, "stopped_ns")
     code = -signal.SIGKILL if abrupt else 0
     failed = [r for r in record["members"] if type(r["returncode"]) is not int or
               r != dict(member=r["member"], pid=r["pid"], returncode=code)]
     if failed:
         a.checks[label]["status"] = "failed"
-        require(not abrupt, "Unexpected quorum loss results", members=failed)
+        require(not abrupt, "Unexpected interrupted member exits", members=failed)
     return failed
 
 

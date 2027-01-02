@@ -162,6 +162,18 @@
   },
   {
     "domain": "vectors",
+    "resources": "A RustFS binary, four loopback processes and private temporary disks.",
+    "cleanup": "Stop the isolated processes and remove their temporary test data.",
+    "packages": ["boto3"],
+    "env": ["RUSTFS_BINARY"],
+    "tools": [],
+    "runner": "stdout",
+    "cases": [
+      {"id": "vectors-query-recovery", "goal": "Continue scored text and hybrid queries across a process restart, policy changes and resource recreation.", "command": "python -m protocol.vectors.query_recovery --binary \"$RUSTFS_BINARY\"", "minutes": 12, "profile": "extended", "env": [], "explicit": true}
+    ]
+  },
+  {
+    "domain": "vectors",
     "resources": "Temporary vector buckets and same-name indexes on an isolated deployment.",
     "cleanup": "Remove owned indexes, policies and temporary buckets.",
     "packages": ["boto3"],
