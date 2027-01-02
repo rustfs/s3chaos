@@ -18,8 +18,9 @@ use crate::fault::{
     history::DurabilityCohort,
     pods::rustfs_pod_identities,
     recovery_health::{
-        PodReadinessProbe, RECOVERY_HEALTH_ARTIFACT, RecoveryHealthBaseline,
-        RecoveryHealthObservation, RecoveryHealthReport, readiness_proxy_path,
+        PodReadinessProbe, RECOVERY_HEALTH_ARTIFACT, RUSTFS_CONTAINER_PORT, RUSTFS_METRICS_PATH,
+        RecoveryHealthBaseline, RecoveryHealthObservation, RecoveryHealthReport,
+        SubsystemLivenessObservation, readiness_proxy_path,
     },
     reporting::FaultEvidence,
 };
@@ -536,6 +537,9 @@ pub(crate) async fn observe_recovery_health(
     let (access_key, secret_key) = resources::test_credentials();
     let started_at_ms = now_ms();
     let deadline = Instant::now() + cluster.timeout;
+    let poll_interval = RECOVERY_HEALTH_POLL_INTERVAL
+        .min(cluster.timeout / 4)
+        .max(Duration::from_millis(20));
     let mut report = RecoveryHealthReport {
         scenario: scenario.to_string(),
         run_id: run_id.to_string(),
@@ -581,8 +585,7 @@ pub(crate) async fn observe_recovery_health(
         for pod in pods {
             // Each probe is also capped by the remaining recovery budget so N
             // Pods cannot push one attempt past the loop's own deadline.
-            let bound =
-                READINESS_PROBE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+            let bound = probe_budget(deadline);
             readiness.push(probe_pod_readiness(cluster, &pod.name, bound).await);
         }
         report.readiness = readiness;
@@ -614,21 +617,115 @@ pub(crate) async fn observe_recovery_health(
         if pods.is_empty() {
             violations.push("no RustFS Pods to probe for readiness".to_string());
         }
+        let subsystem_liveness = collect_subsystem_liveness(
+            cluster,
+            &admin_endpoint,
+            (access_key, secret_key),
+            baseline,
+            pods,
+            deadline,
+        )
+        .await;
+        violations.extend(subsystem_liveness.violations());
+        report.subsystem_liveness = Some(subsystem_liveness);
         violations.sort();
         report.violations = violations;
         report.completed_at_ms = now_ms();
-        // Persist every attempt so a run cut off by the outer deadline still
-        // leaves the last observed drive states behind as evidence.
-        persist(&report)?;
         if report.violations.is_empty() {
             report.first_healthy_at_ms = Some(report.completed_at_ms);
             report.passed = true;
+        }
+        // Persist every attempt so a run cut off by the outer deadline still
+        // leaves the last observed drive and subsystem states as evidence.
+        persist(&report)?;
+        if report.passed {
             return Ok(report);
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Ok(report);
         }
-        async_sleep(RECOVERY_HEALTH_POLL_INTERVAL).await;
+        async_sleep(poll_interval.min(remaining)).await;
+    }
+}
+
+fn probe_budget(deadline: Instant) -> Duration {
+    READINESS_PROBE_TIMEOUT.min(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(250)),
+    )
+}
+
+async fn collect_subsystem_liveness(
+    cluster: &crate::framework::config::ClusterTestConfig,
+    admin_endpoint: &str,
+    credentials: (&str, &str),
+    baseline: &RecoveryHealthBaseline,
+    pods: &[PodIdentity],
+    deadline: Instant,
+) -> SubsystemLivenessObservation {
+    let (access_key, secret_key) = credentials;
+    let pod_names = pods.iter().map(|pod| pod.name.clone()).collect::<Vec<_>>();
+    match crate::rustfs::read_admin_subsystem_liveness(
+        admin_endpoint,
+        "us-east-1",
+        access_key,
+        secret_key,
+        &baseline.server_endpoints,
+        &pod_names,
+        probe_budget(deadline),
+    )
+    .await
+    {
+        crate::rustfs::AdminSubsystemLiveness::Observed(observation) => observation,
+        crate::rustfs::AdminSubsystemLiveness::MrfNotExposedOnAdmin {
+            scanner_recovery_state,
+            kms_degraded,
+            cutover_write_fence_active,
+        } => {
+            if pods.is_empty() {
+                return SubsystemLivenessObservation {
+                    mrf_checkpoint_readable: None,
+                    mrf_observation_error: Some(
+                        "no RustFS Pods or Admin V5 MRF endpoint available".to_string(),
+                    ),
+                    scanner_recovery_state,
+                    kms_degraded,
+                    cutover_write_fence_active,
+                    ..SubsystemLivenessObservation::default()
+                };
+            }
+            let mut scrapes = Vec::with_capacity(pods.len());
+            for pod in pods {
+                let proxy_path = format!(
+                    "/api/v1/namespaces/{}/pods/{}:{RUSTFS_CONTAINER_PORT}/proxy{RUSTFS_METRICS_PATH}",
+                    cluster.test_namespace, pod.name
+                );
+                let result = match Kubectl::new(cluster)
+                    .command(["get", "--raw", proxy_path.as_str()])
+                    .run_bounded(probe_budget(deadline))
+                    .await
+                {
+                    Ok(output) if output.code == Some(0) => Ok(output.stdout),
+                    Ok(output) => Err(truncate_detail(&format!(
+                        "exit={:?} {}",
+                        output.code,
+                        output.stderr.trim()
+                    ))),
+                    Err(error) => Err(truncate_detail(&error.to_string())),
+                };
+                scrapes.push((pod.name.clone(), result));
+            }
+            let mut observation =
+                SubsystemLivenessObservation::from_single_node_mrf_prometheus_scrapes(
+                    &scrapes, &pod_names,
+                );
+            observation.scanner_recovery_state = scanner_recovery_state;
+            observation.kms_degraded = kms_degraded;
+            observation.cutover_write_fence_active = cutover_write_fence_active;
+            observation
+        }
     }
 }
 
@@ -726,5 +823,477 @@ mod tests {
         assert!(detail.ends_with("..."));
         assert!(detail.chars().count() <= 303);
         assert_eq!(truncate_detail("  short  "), "short");
+    }
+
+    #[test]
+    fn four_pod_recovery_poll_enforces_mrf_liveness_transitions_and_deadlines() {
+        use crate::fault::recovery_health::RecoveryHealthBaseline;
+        use crate::fault::reporting::PodIdentity;
+        use crate::framework::{command::CommandSpec, config::E2eConfig};
+        use axum::{
+            Router,
+            extract::State,
+            http::StatusCode,
+            response::{IntoResponse, Response},
+            routing::get,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        const CHILD_ENV: &str = "S3CHAOS_RECOVERY_POLL_TEST_CHILD";
+
+        #[derive(Clone)]
+        enum MockMrfMode {
+            PrometheusTransitionZeroToOne,
+            PrometheusPersistentZero,
+            PrometheusMissingRequiredSample,
+            AdminV5TransitionFalseToTrue,
+        }
+
+        struct MockState {
+            mode: MockMrfMode,
+            mrf_calls: usize,
+        }
+
+        fn cluster_info_json() -> String {
+            serde_json::json!({
+                "info": {
+                    "deploymentID": "deployment-4pod",
+                    "backend": {
+                        "standardSCParity": 2,
+                        "totalSets": [1],
+                        "totalDrivesPerSet": [4],
+                        "onlineDisks": 4,
+                        "offlineDisks": 0,
+                        "unknownDisks": 0
+                    },
+                    "servers": (0..4).map(|i| serde_json::json!({
+                        "endpoint": format!("http://rustfs-{i}.rustfs:9000"),
+                        "drives": [{
+                            "uuid": format!("drive-{i}"),
+                            "path": "/data/rustfs0",
+                            "state": "ok",
+                            "pool_index": 0,
+                            "set_index": 0
+                        }]
+                    })).collect::<Vec<_>>()
+                }
+            })
+            .to_string()
+        }
+
+        async fn cluster_handler() -> Response {
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                cluster_info_json(),
+            )
+                .into_response()
+        }
+
+        async fn v5_mrf_handler(State(state): State<Arc<Mutex<MockState>>>) -> Response {
+            let mut guard = state.lock().expect("mock state lock");
+            match guard.mode {
+                MockMrfMode::AdminV5TransitionFalseToTrue => {
+                    guard.mrf_calls += 1;
+                    let recovered = guard.mrf_calls >= 2;
+                    let nodes = (0..4)
+                        .map(|i| {
+                            let readable = recovered || i != 1;
+                            serde_json::json!({
+                                "nodeId": format!("{:064x}", i + 1),
+                                "host": format!("rustfs-{i}.rustfs:9000"),
+                                "state": if readable { "ok" } else { "error" },
+                                "reply": {
+                                    "result": "summary",
+                                    "summary": {
+                                        "checkpointReadable": readable
+                                    }
+                                }
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        serde_json::json!({
+                            "expectedNodes": 4,
+                            "pageComplete": true,
+                            "nodes": nodes
+                        })
+                        .to_string(),
+                    )
+                        .into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        async fn v5_scanner_handler() -> Response {
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                r#"{"name":"scanner","state":"IDLE","etag":"\"1111\""}"#,
+            )
+                .into_response()
+        }
+
+        async fn v5_pool_maintenance_handler() -> Response {
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                r#"{"name":"poolMaintenance","active":false,"pools":[],"pendingCommit":false,"etag":"\"2222\""}"#,
+            )
+                .into_response()
+        }
+
+        async fn v5_kms_handler() -> Response {
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                r#"{"name":"kms","state":"NOT_CONFIGURED","provider":"unknown","etag":"\"3333\""}"#,
+            )
+                .into_response()
+        }
+
+        async fn metrics_handler(State(state): State<Arc<Mutex<MockState>>>) -> Response {
+            let mut guard = state.lock().expect("mock state lock");
+            guard.mrf_calls += 1;
+            let call = guard.mrf_calls;
+            let body = match guard.mode {
+                MockMrfMode::PrometheusTransitionZeroToOne => {
+                    let v2 = if call >= 2 { 1 } else { 0 };
+                    format!(
+                        "# TYPE rustfs_heal_mrf_checkpoint_readable gauge\n\
+                         rustfs_heal_mrf_checkpoint_readable{{node=\"rustfs-0\"}} 1\n\
+                         rustfs_heal_mrf_checkpoint_readable{{node=\"rustfs-1\"}} 1\n\
+                         rustfs_heal_mrf_checkpoint_readable{{node=\"rustfs-2\"}} {v2}\n\
+                         rustfs_heal_mrf_checkpoint_readable{{node=\"rustfs-3\"}} 1\n"
+                    )
+                }
+                MockMrfMode::PrometheusPersistentZero => {
+                    "# TYPE rustfs_heal_mrf_checkpoint_readable gauge\n\
+                     rustfs_heal_mrf_checkpoint_readable{node=\"rustfs-0\"} 1\n\
+                     rustfs_heal_mrf_checkpoint_readable{node=\"rustfs-1\"} 1\n\
+                     rustfs_heal_mrf_checkpoint_readable{node=\"rustfs-2\"} 1\n\
+                     rustfs_heal_mrf_checkpoint_readable{node=\"rustfs-3\"} 0\n"
+                        .to_string()
+                }
+                MockMrfMode::PrometheusMissingRequiredSample => {
+                    if call == 1 {
+                        "# TYPE rustfs_heal_mrf_checkpoint_readable gauge\n\
+                         rustfs_heal_mrf_checkpoint_readable{node=\"rustfs-0\"} 1\n\
+                         rustfs_heal_mrf_checkpoint_readable{node=\"rustfs-2\"} 1\n\
+                         rustfs_heal_mrf_checkpoint_readable{node=\"rustfs-3\"} 1\n"
+                            .to_string()
+                    } else {
+                        "# unrelated metrics only\nrustfs_up 1\n".to_string()
+                    }
+                }
+                MockMrfMode::AdminV5TransitionFalseToTrue => String::new(),
+            };
+            (StatusCode::OK, [("content-type", "text/plain")], body).into_response()
+        }
+
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let temporary = tempfile::tempdir().expect("tempdir");
+            let kubectl = temporary.path().join("kubectl");
+            std::fs::write(
+                &kubectl,
+                r#"#!/usr/bin/env python3
+import os, selectors, socket, sys
+
+args = sys.argv[1:]
+if "get" in args and "--raw" in args:
+    raw_idx = args.index("--raw") + 1
+    path = args[raw_idx] if raw_idx < len(args) else ""
+    if path.endswith("/proxy/health/ready"):
+        sys.stdout.write("ok\n")
+        sys.exit(0)
+    sys.stderr.write(f"unexpected raw path: {path}\n")
+    sys.exit(1)
+
+if "port-forward" in args:
+    mapping = args[-1]
+    local_port = int(mapping.split(":", 1)[0])
+    with open(os.environ["S3CHAOS_RECOVERY_POLL_TEST_CHILD"], "r", encoding="utf-8") as fh:
+        target_port = int(fh.read().strip())
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", local_port))
+    listener.listen(32)
+    listener.setblocking(False)
+    sys.stdout.write(f"Forwarding from 127.0.0.1:{local_port} -> 9001\n")
+    sys.stdout.flush()
+    sel = selectors.DefaultSelector()
+    sel.register(listener, selectors.EVENT_READ, None)
+    peers = {}
+
+    def close_pair(sock):
+        peer = peers.pop(sock, None)
+        try:
+            sel.unregister(sock)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+        if peer is not None:
+            peers.pop(peer, None)
+            try:
+                sel.unregister(peer)
+            except Exception:
+                pass
+            try:
+                peer.close()
+            except Exception:
+                pass
+
+    while True:
+        for key, _ in sel.select(timeout=1.0):
+            if key.fileobj is listener:
+                client, _ = listener.accept()
+                upstream = socket.create_connection(("127.0.0.1", target_port))
+                client.setblocking(False)
+                upstream.setblocking(False)
+                peers[client] = upstream
+                peers[upstream] = client
+                sel.register(client, selectors.EVENT_READ, upstream)
+                sel.register(upstream, selectors.EVENT_READ, client)
+            else:
+                src = key.fileobj
+                dst = peers.get(src)
+                try:
+                    data = src.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b""
+                if not data or dst is None:
+                    close_pair(src)
+                else:
+                    dst.setblocking(True)
+                    try:
+                        dst.sendall(data)
+                        dst.setblocking(False)
+                    except OSError:
+                        close_pair(src)
+
+sys.stderr.write(f"unexpected kubectl args: {args}\n")
+sys.exit(2)
+"#,
+            )
+            .expect("write fake kubectl");
+            std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake kubectl");
+            let port_file = temporary.path().join("mock_admin_port");
+            let inherited_path = std::env::var("PATH").unwrap_or_default();
+            CommandSpec::new("env")
+                .args([
+                    format!("PATH={}:{inherited_path}", temporary.path().display()),
+                    format!("{CHILD_ENV}={}", port_file.display()),
+                    std::env::current_exe()
+                        .expect("current test binary")
+                        .to_string_lossy()
+                        .into_owned(),
+                    "--exact".to_string(),
+                    "fault::runner::recovery::tests::four_pod_recovery_poll_enforces_mrf_liveness_transitions_and_deadlines".to_string(),
+                    "--nocapture".to_string(),
+                ])
+                .timeout(Duration::from_secs(20))
+                .run_checked()
+                .expect("isolated 4-pod recovery poll test");
+            return;
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        runtime.block_on(async {
+            let state = Arc::new(Mutex::new(MockState {
+                mode: MockMrfMode::PrometheusTransitionZeroToOne,
+                mrf_calls: 0,
+            }));
+            let app = Router::new()
+                .route("/rustfs/admin/v5/cluster", get(cluster_handler))
+                .route("/rustfs/admin/v5/healResponsibilities", get(v5_mrf_handler))
+                .route("/rustfs/admin/v5/scanner", get(v5_scanner_handler))
+                .route(
+                    "/rustfs/admin/v5/poolMaintenance",
+                    get(v5_pool_maintenance_handler),
+                )
+                .route("/rustfs/admin/v5/kms", get(v5_kms_handler))
+                .route("/metrics", get(metrics_handler))
+                .with_state(state.clone());
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock admin server");
+            let admin_port = listener.local_addr().expect("local addr").port();
+            let port_file = std::env::var_os(CHILD_ENV).expect("port file path");
+            std::fs::write(&port_file, admin_port.to_string()).expect("write mock admin port");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let baseline = RecoveryHealthBaseline {
+                observed_at_ms: 1,
+                deployment_id: "deployment-4pod".to_string(),
+                standard_parity: 2,
+                total_sets: vec![1],
+                drives_per_set: vec![4],
+                server_endpoints: (0..4)
+                    .map(|i| format!("http://rustfs-{i}.rustfs:9000"))
+                    .collect(),
+                drive_uuids: (0..4).map(|i| format!("drive-{i}")).collect(),
+            };
+            let pods = (0..4)
+                .map(|i| PodIdentity {
+                    name: format!("rustfs-{i}"),
+                    uid: format!("uid-{i}"),
+                })
+                .collect::<Vec<_>>();
+
+            // 1. Readiness and layout stay green while MRF Prometheus gauge transitions 0 -> 1:
+            //    attempt 1 fails on rustfs-2=0 and retries; attempt 2 succeeds.
+            let mut cluster = E2eConfig::defaults();
+            cluster.timeout = Duration::from_secs(3);
+            let persisted = Mutex::new(Vec::new());
+            let report = super::observe_recovery_health(
+                &cluster,
+                "http://127.0.0.1:19000",
+                &baseline,
+                &pods,
+                "pod-kill",
+                "run-transition",
+                &|snapshot| {
+                    persisted
+                        .lock()
+                        .expect("persisted lock")
+                        .push(snapshot.clone());
+                    Ok(())
+                },
+            )
+            .await
+            .expect("0->1 recovery poll completes");
+            let snapshots = persisted.into_inner().expect("snapshots");
+            assert_eq!(report.attempts, 2, "must succeed on second attempt");
+            assert!(report.passed);
+            report
+                .require_success()
+                .expect("second attempt with MRF=1 across all 4 Pods passes");
+            assert_eq!(snapshots.len(), 2);
+            assert!(!snapshots[0].passed);
+            assert_eq!(
+                snapshots[0]
+                    .subsystem_liveness
+                    .as_ref()
+                    .expect("attempt 1 liveness")
+                    .mrf_unreadable_nodes,
+                vec!["http://rustfs-2.rustfs:9000".to_string()]
+            );
+
+            // 2. Persistent MRF gauge 0 prevents success through the deadline even with 4 ready Pods.
+            {
+                let mut guard = state.lock().expect("mock state lock");
+                guard.mode = MockMrfMode::PrometheusPersistentZero;
+                guard.mrf_calls = 0;
+            }
+            cluster.timeout = Duration::from_millis(260);
+            let stuck_report = super::observe_recovery_health(
+                &cluster,
+                "http://127.0.0.1:19000",
+                &baseline,
+                &pods,
+                "pod-kill",
+                "run-persistent-zero",
+                &|_| Ok(()),
+            )
+            .await
+            .expect("persistent-zero poll returns degraded report at deadline");
+            assert!(
+                stuck_report.attempts >= 2,
+                "expected multiple attempts before deadline, got {}",
+                stuck_report.attempts
+            );
+            assert!(!stuck_report.passed);
+            assert!(stuck_report.first_healthy_at_ms.is_none());
+            assert_eq!(
+                stuck_report
+                    .subsystem_liveness
+                    .as_ref()
+                    .expect("stuck liveness")
+                    .mrf_unreadable_nodes,
+                vec!["http://rustfs-3.rustfs:9000".to_string()]
+            );
+            assert!(stuck_report.require_success().is_err());
+
+            // 3. Missing required MRF sample prevents success through the deadline.
+            {
+                let mut guard = state.lock().expect("mock state lock");
+                guard.mode = MockMrfMode::PrometheusMissingRequiredSample;
+                guard.mrf_calls = 0;
+            }
+            cluster.timeout = Duration::from_millis(260);
+            let missing_report = super::observe_recovery_health(
+                &cluster,
+                "http://127.0.0.1:19000",
+                &baseline,
+                &pods,
+                "pod-kill",
+                "run-missing-sample",
+                &|_| Ok(()),
+            )
+            .await
+            .expect("missing-sample poll returns degraded report at deadline");
+            assert!(
+                missing_report.attempts >= 2,
+                "expected multiple attempts before deadline, got {}",
+                missing_report.attempts
+            );
+            assert!(!missing_report.passed);
+            assert!(missing_report.first_healthy_at_ms.is_none());
+            assert_eq!(
+                missing_report
+                    .subsystem_liveness
+                    .as_ref()
+                    .expect("missing liveness")
+                    .mrf_missing_nodes
+                    .len(),
+                4
+            );
+            assert!(missing_report.require_success().is_err());
+
+            // 4. Admin V5 cluster MRF summary checkpointReadable false -> true succeeds on attempt 2.
+            {
+                let mut guard = state.lock().expect("mock state lock");
+                guard.mode = MockMrfMode::AdminV5TransitionFalseToTrue;
+                guard.mrf_calls = 0;
+            }
+            cluster.timeout = Duration::from_secs(3);
+            let v5_report = super::observe_recovery_health(
+                &cluster,
+                "http://127.0.0.1:19000",
+                &baseline,
+                &pods,
+                "pod-kill",
+                "run-v5-transition",
+                &|_| Ok(()),
+            )
+            .await
+            .expect("Admin V5 0->1 recovery poll completes");
+            assert_eq!(v5_report.attempts, 2);
+            assert!(v5_report.passed);
+            v5_report
+                .require_success()
+                .expect("Admin V5 MRF recovery passes on second attempt");
+
+            server.abort();
+        });
     }
 }
