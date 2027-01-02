@@ -20,7 +20,8 @@ use crate::fault::{
     recovery_health::{
         PodReadinessProbe, RECOVERY_HEALTH_ARTIFACT, RUSTFS_CONTAINER_PORT, RUSTFS_METRICS_PATH,
         RecoveryHealthBaseline, RecoveryHealthObservation, RecoveryHealthReport,
-        SubsystemLivenessObservation, readiness_proxy_path,
+        SIGNAL_REPLICATION_STARTUP_RESYNC_PENDING, SIGNAL_ROOT_RECOVERY_PENDING,
+        SubsystemLivenessObservation, looks_like_prometheus_text, readiness_proxy_path,
     },
     reporting::FaultEvidence,
 };
@@ -843,6 +844,7 @@ async fn collect_subsystem_liveness_inner(
     match cluster_obs.mrf {
         crate::rustfs::ClusterMrfOutcome::AdminV5(mut observation) => {
             let mut errors = BTreeSet::new();
+            let mut v5_failed_signals = BTreeSet::new();
             for existing in observation.observation_errors.drain(..) {
                 errors.insert(existing);
             }
@@ -850,26 +852,32 @@ async fn collect_subsystem_liveness_inner(
                 crate::rustfs::ProbeValue::Observed(pending) => {
                     observation.root_recovery_pending = Some(pending);
                 }
+                crate::rustfs::ProbeValue::Unsupported => {}
                 crate::rustfs::ProbeValue::Unmounted => {
                     errors.insert(
                         "required Admin V5 backgroundHeal endpoint unavailable".to_string(),
                     );
+                    v5_failed_signals.insert(SIGNAL_ROOT_RECOVERY_PENDING);
                 }
                 crate::rustfs::ProbeValue::Failed(err) => {
                     errors.insert(err);
+                    v5_failed_signals.insert(SIGNAL_ROOT_RECOVERY_PENDING);
                 }
             }
             match cluster_obs.replication_startup_resync_pending {
                 crate::rustfs::ProbeValue::Observed(pending) => {
                     observation.replication_startup_resync_pending = Some(pending);
                 }
+                crate::rustfs::ProbeValue::Unsupported => {}
                 crate::rustfs::ProbeValue::Unmounted => {
                     errors.insert(
                         "required Admin V5 replicationMetrics endpoint unavailable".to_string(),
                     );
+                    v5_failed_signals.insert(SIGNAL_REPLICATION_STARTUP_RESYNC_PENDING);
                 }
                 crate::rustfs::ProbeValue::Failed(err) => {
                     errors.insert(err);
+                    v5_failed_signals.insert(SIGNAL_REPLICATION_STARTUP_RESYNC_PENDING);
                 }
             }
 
@@ -884,9 +892,18 @@ async fn collect_subsystem_liveness_inner(
                     ctx.deadline,
                 )
             });
-            let pod_reports = futures::future::join_all(pod_futures).await;
+            let (pod_reports, supplementary_prom) = tokio::join!(
+                futures::future::join_all(pod_futures),
+                scrape_supplementary_pod_prometheus(ctx, &pod_names),
+            );
             observation.observation_errors = errors.into_iter().collect();
-            crate::rustfs::aggregate_v5_pod_liveness(&mut observation, pod_reports, ctx.pods.len());
+            crate::rustfs::aggregate_v5_pod_liveness(
+                &mut observation,
+                pod_reports,
+                ctx.pods.len(),
+                &mut v5_failed_signals,
+            );
+            observation.merge_supplementary_prometheus(&v5_failed_signals, supplementary_prom);
             observation
         }
         prometheus_outcome => {
@@ -902,31 +919,7 @@ async fn collect_subsystem_liveness_inner(
                             ..SubsystemLivenessObservation::default()
                         })
                     } else {
-                        let mut scrapes = Vec::with_capacity(ctx.pods.len());
-                        let mut any_pod_metrics_ok = false;
-                        for pod in ctx.pods {
-                            let proxy_path = format!(
-                                "/api/v1/namespaces/{}/pods/{}:{RUSTFS_CONTAINER_PORT}/proxy{RUSTFS_METRICS_PATH}",
-                                ctx.cluster.test_namespace, pod.name
-                            );
-                            let result = match Kubectl::new(ctx.cluster)
-                                .command(["get", "--raw", proxy_path.as_str()])
-                                .run_bounded(probe_budget(ctx.deadline))
-                                .await
-                            {
-                                Ok(output) if output.code == Some(0) => {
-                                    any_pod_metrics_ok = true;
-                                    Ok(output.stdout)
-                                }
-                                Ok(output) => Err(truncate_detail(&format!(
-                                    "exit={:?} {}",
-                                    output.code,
-                                    output.stderr.trim()
-                                ))),
-                                Err(error) => Err(truncate_detail(&error.to_string())),
-                            };
-                            scrapes.push((pod.name.clone(), result));
-                        }
+                        let (any_pod_metrics_ok, scrapes) = probe_all_pod_metrics_raw(ctx).await;
                         if any_pod_metrics_ok || partial.is_none() {
                             SubsystemLivenessObservation::from_single_node_mrf_prometheus_scrapes(
                                 &scrapes, &pod_names,
@@ -945,9 +938,15 @@ async fn collect_subsystem_liveness_inner(
                     if observation.root_recovery_pending.is_none() =>
                 {
                     observation.root_recovery_pending = Some(pending);
+                    observation
+                        .unsupported_signals
+                        .retain(|s| s != SIGNAL_ROOT_RECOVERY_PENDING);
                 }
                 crate::rustfs::ProbeValue::Failed(err) => {
                     errors.insert(err);
+                    observation
+                        .unsupported_signals
+                        .retain(|s| s != SIGNAL_ROOT_RECOVERY_PENDING);
                 }
                 _ => {}
             }
@@ -956,9 +955,15 @@ async fn collect_subsystem_liveness_inner(
                     if observation.replication_startup_resync_pending.is_none() =>
                 {
                     observation.replication_startup_resync_pending = Some(pending);
+                    observation
+                        .unsupported_signals
+                        .retain(|s| s != SIGNAL_REPLICATION_STARTUP_RESYNC_PENDING);
                 }
                 crate::rustfs::ProbeValue::Failed(err) => {
                     errors.insert(err);
+                    observation
+                        .unsupported_signals
+                        .retain(|s| s != SIGNAL_REPLICATION_STARTUP_RESYNC_PENDING);
                 }
                 _ => {}
             }
@@ -966,6 +971,118 @@ async fn collect_subsystem_liveness_inner(
             observation
         }
     }
+}
+
+enum PodMetricsScrape {
+    Mounted(String),
+    UnmountedOrNonPrometheus(String),
+    Failed(String),
+}
+
+fn is_transient_metrics_proxy_failure(detail: &str) -> bool {
+    let lowered = detail.to_ascii_lowercase();
+    lowered.contains("serviceunavailable")
+        || lowered.contains("internalerror")
+        || lowered.contains("internal server error")
+        || lowered.contains("badgateway")
+        || lowered.contains("bad gateway")
+        || lowered.contains("gatewaytimeout")
+        || lowered.contains("gateway timeout")
+        || lowered.contains("timed out")
+        || lowered.contains("timeout")
+        || lowered.contains("connection refused")
+        || lowered.contains("connection reset")
+        || lowered.contains("status=50")
+}
+
+async fn collect_raw_pod_metrics_scrapes(
+    ctx: &SubsystemProbeContext<'_>,
+) -> Vec<(String, PodMetricsScrape)> {
+    let futures = ctx.pods.iter().map(|pod| async move {
+        let proxy_path = format!(
+            "/api/v1/namespaces/{}/pods/{}:{RUSTFS_CONTAINER_PORT}/proxy{RUSTFS_METRICS_PATH}",
+            ctx.cluster.test_namespace, pod.name
+        );
+        let outcome = match Kubectl::new(ctx.cluster)
+            .command(["get", "--raw", proxy_path.as_str()])
+            .run_bounded(probe_budget(ctx.deadline))
+            .await
+        {
+            Ok(output) if output.code == Some(0) && looks_like_prometheus_text(&output.stdout) => {
+                PodMetricsScrape::Mounted(output.stdout)
+            }
+            Ok(output) if output.code == Some(0) => PodMetricsScrape::UnmountedOrNonPrometheus(
+                "non-Prometheus fallback body".to_string(),
+            ),
+            Ok(output) => {
+                let detail =
+                    truncate_detail(&format!("exit={:?} {}", output.code, output.stderr.trim()));
+                if is_transient_metrics_proxy_failure(&detail) {
+                    PodMetricsScrape::Failed(detail)
+                } else {
+                    PodMetricsScrape::UnmountedOrNonPrometheus(detail)
+                }
+            }
+            Err(error) => PodMetricsScrape::Failed(truncate_detail(&error.to_string())),
+        };
+        (pod.name.clone(), outcome)
+    });
+    futures::future::join_all(futures).await
+}
+
+async fn probe_all_pod_metrics_raw(
+    ctx: &SubsystemProbeContext<'_>,
+) -> (bool, Vec<(String, std::result::Result<String, String>)>) {
+    let raw = collect_raw_pod_metrics_scrapes(ctx).await;
+    let any_ok = raw
+        .iter()
+        .any(|(_, outcome)| matches!(outcome, PodMetricsScrape::Mounted(_)));
+    let scrapes = raw
+        .into_iter()
+        .map(|(pod, outcome)| match outcome {
+            PodMetricsScrape::Mounted(body) => (pod, Ok(body)),
+            PodMetricsScrape::UnmountedOrNonPrometheus(detail)
+            | PodMetricsScrape::Failed(detail) => (pod, Err(detail)),
+        })
+        .collect();
+    (any_ok, scrapes)
+}
+
+async fn scrape_supplementary_pod_prometheus(
+    ctx: &SubsystemProbeContext<'_>,
+    pod_names: &[String],
+) -> Option<SubsystemLivenessObservation> {
+    if ctx.pods.is_empty() {
+        return None;
+    }
+    let raw = collect_raw_pod_metrics_scrapes(ctx).await;
+    let any_mounted_or_failed = raw.iter().any(|(_, outcome)| {
+        matches!(
+            outcome,
+            PodMetricsScrape::Mounted(_) | PodMetricsScrape::Failed(_)
+        )
+    });
+    if !any_mounted_or_failed {
+        return None;
+    }
+    let scrapes = raw
+        .into_iter()
+        .map(|(pod, outcome)| match outcome {
+            PodMetricsScrape::Mounted(body) => (pod, Ok(body)),
+            PodMetricsScrape::Failed(err) => (pod, Err(err)),
+            PodMetricsScrape::UnmountedOrNonPrometheus(detail) => (
+                pod,
+                Err(format!(
+                    "metrics endpoint unavailable while active on peer Pod(s): {detail}"
+                )),
+            ),
+        })
+        .collect::<Vec<_>>();
+    Some(
+        SubsystemLivenessObservation::from_single_node_supplementary_prometheus_scrapes(
+            &scrapes, pod_names,
+        ),
+    )
 }
 
 /// `kubectl get --raw` through the API server Pod proxy returns success only
@@ -1089,6 +1206,17 @@ mod tests {
             PrometheusMissingRequiredSample,
             PrometheusNodeLocalFallbackToPodScrapes,
             AdminV5PerPodAndClusterTransition,
+            AdminV5HealthyMetricsWithIndependentStartupLatches,
+            AdminV5ReplicationMetrics503ThenHealthy,
+        }
+
+        fn is_admin_v5_mode(mode: MockMrfMode) -> bool {
+            matches!(
+                mode,
+                MockMrfMode::AdminV5PerPodAndClusterTransition
+                    | MockMrfMode::AdminV5HealthyMetricsWithIndependentStartupLatches
+                    | MockMrfMode::AdminV5ReplicationMetrics503ThenHealthy
+            )
         }
 
         struct MockState {
@@ -1141,44 +1269,43 @@ mod tests {
 
         async fn v5_mrf_handler(State(ctx): State<ServerCtx>) -> Response {
             let mut guard = ctx.state.lock().expect("mock state lock");
-            match guard.mode {
-                MockMrfMode::AdminV5PerPodAndClusterTransition => {
-                    guard.mrf_calls += 1;
-                    guard.pod_v5_attempt = guard.mrf_calls;
-                    let nodes = (0..4)
-                        .map(|i| {
-                            serde_json::json!({
-                                "nodeId": format!("{:064x}", i + 1),
-                                "host": format!("rustfs-{i}.rustfs:9000"),
-                                "state": "ok",
-                                "reply": {
-                                    "result": "summary",
-                                    "summary": {
-                                        "checkpointReadable": true
-                                    }
-                                }
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    (
-                        StatusCode::OK,
-                        [("content-type", "application/json")],
+            if is_admin_v5_mode(guard.mode) {
+                guard.mrf_calls += 1;
+                guard.pod_v5_attempt = guard.mrf_calls;
+                let nodes = (0..4)
+                    .map(|i| {
                         serde_json::json!({
-                            "expectedNodes": 4,
-                            "pageComplete": true,
-                            "nodes": nodes
+                            "nodeId": format!("{:064x}", i + 1),
+                            "host": format!("rustfs-{i}.rustfs:9000"),
+                            "state": "ok",
+                            "reply": {
+                                "result": "summary",
+                                "summary": {
+                                    "checkpointReadable": true
+                                }
+                            }
                         })
-                        .to_string(),
-                    )
-                        .into_response()
-                }
-                _ => StatusCode::NOT_FOUND.into_response(),
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    serde_json::json!({
+                        "expectedNodes": 4,
+                        "pageComplete": true,
+                        "nodes": nodes
+                    })
+                    .to_string(),
+                )
+                    .into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
             }
         }
 
         async fn v5_background_heal_handler(State(ctx): State<ServerCtx>) -> Response {
             let guard = ctx.state.lock().expect("mock state lock");
-            if !matches!(guard.mode, MockMrfMode::AdminV5PerPodAndClusterTransition) {
+            if !is_admin_v5_mode(guard.mode) {
                 return StatusCode::NOT_FOUND.into_response();
             }
             (
@@ -1191,8 +1318,20 @@ mod tests {
 
         async fn v5_replication_metrics_handler(State(ctx): State<ServerCtx>) -> Response {
             let guard = ctx.state.lock().expect("mock state lock");
-            if !matches!(guard.mode, MockMrfMode::AdminV5PerPodAndClusterTransition) {
+            if !is_admin_v5_mode(guard.mode) {
                 return StatusCode::NOT_FOUND.into_response();
+            }
+            if matches!(
+                guard.mode,
+                MockMrfMode::AdminV5ReplicationMetrics503ThenHealthy
+            ) && guard.pod_v5_attempt <= 1
+            {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("content-type", "application/json")],
+                    r#"{"code":"ServiceUnavailable","message":"replication topology reloading"}"#,
+                )
+                    .into_response();
             }
             (
                 StatusCode::OK,
@@ -1209,7 +1348,7 @@ mod tests {
             >,
         ) -> Response {
             let guard = ctx.state.lock().expect("mock state lock");
-            if !matches!(guard.mode, MockMrfMode::AdminV5PerPodAndClusterTransition) {
+            if !is_admin_v5_mode(guard.mode) {
                 return StatusCode::NOT_FOUND.into_response();
             }
             if params.get("view").map(String::as_str) != Some("DETAIL") {
@@ -1222,11 +1361,15 @@ mod tests {
                 )
                     .into_response();
             }
-            let cycle_state = if ctx.pod_index == Some(3) && guard.pod_v5_attempt <= 1 {
-                "cleanup-pending"
-            } else {
-                "healthy"
-            };
+            let cycle_state =
+                if matches!(guard.mode, MockMrfMode::AdminV5PerPodAndClusterTransition)
+                    && ctx.pod_index == Some(3)
+                    && guard.pod_v5_attempt <= 1
+                {
+                    "cleanup-pending"
+                } else {
+                    "healthy"
+                };
             (
                 StatusCode::OK,
                 [("content-type", "application/json")],
@@ -1242,7 +1385,7 @@ mod tests {
 
         async fn v5_pool_maintenance_handler(State(ctx): State<ServerCtx>) -> Response {
             let guard = ctx.state.lock().expect("mock state lock");
-            if !matches!(guard.mode, MockMrfMode::AdminV5PerPodAndClusterTransition) {
+            if !is_admin_v5_mode(guard.mode) {
                 return StatusCode::NOT_FOUND.into_response();
             }
             (
@@ -1255,10 +1398,13 @@ mod tests {
 
         async fn v5_kms_handler(State(ctx): State<ServerCtx>) -> Response {
             let guard = ctx.state.lock().expect("mock state lock");
-            if !matches!(guard.mode, MockMrfMode::AdminV5PerPodAndClusterTransition) {
+            if !is_admin_v5_mode(guard.mode) {
                 return StatusCode::NOT_FOUND.into_response();
             }
-            if ctx.pod_index == Some(3) && guard.pod_v5_attempt <= 1 {
+            if matches!(guard.mode, MockMrfMode::AdminV5PerPodAndClusterTransition)
+                && ctx.pod_index == Some(3)
+                && guard.pod_v5_attempt <= 1
+            {
                 return StatusCode::FORBIDDEN.into_response();
             }
             (
@@ -1271,7 +1417,7 @@ mod tests {
 
         async fn v5_audit_targets_handler(State(ctx): State<ServerCtx>) -> Response {
             let guard = ctx.state.lock().expect("mock state lock");
-            if !matches!(guard.mode, MockMrfMode::AdminV5PerPodAndClusterTransition) {
+            if !is_admin_v5_mode(guard.mode) {
                 return StatusCode::NOT_FOUND.into_response();
             }
             (
@@ -1285,13 +1431,28 @@ mod tests {
         async fn metrics_handler(State(ctx): State<ServerCtx>) -> Response {
             let mut guard = ctx.state.lock().expect("mock state lock");
             if let Some(pod_idx) = ctx.pod_index {
-                let recovered = guard.mrf_calls >= 2;
-                let readable = if recovered || pod_idx != 3 { 1 } else { 0 };
-                let audit = if !recovered && pod_idx == 2 { 1 } else { 0 };
-                let body = format!(
-                    "rustfs_heal_mrf_checkpoint_readable {readable}\n\
-                     rustfs_audit_degraded {audit}\n"
-                );
+                let body = match guard.mode {
+                    MockMrfMode::AdminV5HealthyMetricsWithIndependentStartupLatches => {
+                        let pending = guard.pod_v5_attempt <= 1;
+                        let repl_status = if pending && pod_idx == 2 { 2 } else { 1 };
+                        let root_pending = if pending && pod_idx == 1 { 1 } else { 0 };
+                        let dirty_inv = if pending && pod_idx == 0 { 1 } else { 0 };
+                        format!(
+                            "rustfs_replication_resync_startup_background_status{{mode=\"server\"}} {repl_status}\n\
+                             rustfs_heal_root_recovery_pending {root_pending}\n\
+                             rustfs_scanner_dirty_journal_invalidated {dirty_inv}\n"
+                        )
+                    }
+                    _ => {
+                        let recovered = guard.mrf_calls >= 2;
+                        let readable = if recovered || pod_idx != 3 { 1 } else { 0 };
+                        let audit = if !recovered && pod_idx == 2 { 1 } else { 0 };
+                        format!(
+                            "rustfs_heal_mrf_checkpoint_readable {readable}\n\
+                             rustfs_audit_degraded {audit}\n"
+                        )
+                    }
+                };
                 return (StatusCode::OK, [("content-type", "text/plain")], body).into_response();
             }
             guard.mrf_calls += 1;
@@ -1329,9 +1490,11 @@ mod tests {
                 MockMrfMode::PrometheusNodeLocalFallbackToPodScrapes => {
                     // Service-level /metrics only answers for rustfs-0; collector must
                     // fall back to per-Pod /proxy/metrics scrapes across all 4 Pods.
-                    "rustfs_heal_mrf_checkpoint_readable 1\n".to_string()
+                    "rustfs_heal_mrf_checkpoint_readable 1\n\
+                     rustfs_audit_degraded 0\n"
+                        .to_string()
                 }
-                MockMrfMode::AdminV5PerPodAndClusterTransition => String::new(),
+                _ => String::new(),
             };
             (StatusCode::OK, [("content-type", "text/plain")], body).into_response()
         }
@@ -1701,10 +1864,11 @@ sys.exit(2)
                 Some(true)
             );
 
-            // 5. Full Admin V5 cluster + per-Pod node-local liveness:
+            // 5. Stock Admin V5 cluster + per-Pod node-local liveness without per-Pod `/metrics`:
             //    attempt 1 catches rustfs-3 scanner?view=DETAIL `cleanup-pending` and KMS HTTP 403
-            //    (recording 403 in `observation_errors` without fabricating `kms_degraded=Some(true)`),
-            //    and attempt 2 succeeds with all 8 subsystem liveness fields populated.
+            //    (recording 403 in `observation_errors` without fabricating `kms_degraded=Some(true)`
+            //    or listing `kmsDegraded` in `unsupported_signals`); attempt 2 succeeds while leaving
+            //    the 3 unexposed latches `None` and explicitly labeling them in `unsupported_signals`.
             {
                 let mut guard = state.lock().expect("mock state lock");
                 guard.mode = MockMrfMode::AdminV5PerPodAndClusterTransition;
@@ -1748,6 +1912,14 @@ sys.exit(2)
                 "HTTP 403 must be recorded as an observation error rather than fabricated kms_degraded=true"
             );
             assert!(
+                !first_v5
+                    .unsupported_signals
+                    .iter()
+                    .any(|s| s == "kmsDegraded"),
+                "failed KMS probe must not be mislabeled as unsupported: {:?}",
+                first_v5.unsupported_signals
+            );
+            assert!(
                 first_v5
                     .observation_errors
                     .iter()
@@ -1761,20 +1933,877 @@ sys.exit(2)
                 .as_ref()
                 .expect("final v5 liveness");
             assert_eq!(final_v5.mrf_checkpoint_readable, Some(true));
-            assert_eq!(final_v5.root_recovery_pending, Some(false));
+            assert_eq!(
+                final_v5.root_recovery_pending, None,
+                "aggregate backgroundHeal IDLE must not report rootRecoveryPending=false"
+            );
             assert_eq!(
                 final_v5.scanner_recovery_state.as_deref(),
                 Some("healthy")
             );
-            assert_eq!(final_v5.dirty_journal_invalidated, Some(false));
-            assert_eq!(final_v5.replication_startup_resync_pending, Some(false));
+            assert_eq!(
+                final_v5.dirty_journal_invalidated, None,
+                "usage_publication.class must not fabricate dirtyJournalInvalidated=false"
+            );
+            assert_eq!(
+                final_v5.replication_startup_resync_pending, None,
+                "aggregate replicationMetrics resource name must not report replicationStartupResyncPending=false"
+            );
             assert_eq!(final_v5.audit_degraded, Some(false));
             assert_eq!(final_v5.kms_degraded, Some(false));
             assert_eq!(final_v5.cutover_write_fence_active, Some(false));
             assert!(final_v5.observation_errors.is_empty());
+            assert_eq!(
+                final_v5.unsupported_signals,
+                vec![
+                    "dirtyJournalInvalidated".to_string(),
+                    "replicationStartupResyncPending".to_string(),
+                    "rootRecoveryPending".to_string(),
+                ]
+            );
+
+            // 6. Healthy Admin V5 `replicationMetrics` + `backgroundHeal` + `scanner?view=DETAIL`
+            //    while independent per-Pod startup latches are pending (`rustfs-2` replication
+            //    startup resync running=2, `rustfs-1` root recovery pending=1, `rustfs-0` dirty
+            //    journal invalidated=1): attempt 1 must block on all 3 independent gates, and
+            //    attempt 2 must pass once all 4 Pods report those typed gauges clear.
+            {
+                let mut guard = state.lock().expect("mock state lock");
+                guard.mode = MockMrfMode::AdminV5HealthyMetricsWithIndependentStartupLatches;
+                guard.mrf_calls = 0;
+                guard.pod_v5_attempt = 0;
+            }
+            write_cfg(true);
+            cluster.timeout = Duration::from_secs(5);
+            let latch_snapshots = Mutex::new(Vec::new());
+            let latch_report = super::observe_recovery_health(
+                &cluster,
+                "http://127.0.0.1:19000",
+                &baseline,
+                &pods,
+                "pod-kill",
+                "run-v5-independent-startup-latches",
+                &|snapshot| {
+                    latch_snapshots
+                        .lock()
+                        .expect("lock")
+                        .push(snapshot.clone());
+                    Ok(())
+                },
+            )
+            .await
+            .expect("independent startup latch recovery poll completes");
+            let latch_snaps = latch_snapshots.into_inner().expect("latch snaps");
+            assert_eq!(latch_report.attempts, 2);
+            assert!(latch_report.passed);
+            latch_report
+                .require_success()
+                .expect("passes once independent per-Pod startup latches clear");
+            assert!(!latch_snaps[0].passed);
+            assert!(latch_snaps[0].require_success().is_err());
+
+            let first_latch = latch_snaps[0]
+                .subsystem_liveness
+                .as_ref()
+                .expect("attempt 1 independent latch liveness");
+            assert_eq!(first_latch.mrf_checkpoint_readable, Some(true));
+            assert_eq!(first_latch.replication_startup_resync_pending, Some(true));
+            assert_eq!(first_latch.root_recovery_pending, Some(true));
+            assert_eq!(first_latch.dirty_journal_invalidated, Some(true));
+            assert!(first_latch.unsupported_signals.is_empty());
+
+            let final_latch = latch_report
+                .subsystem_liveness
+                .as_ref()
+                .expect("attempt 2 independent latch liveness");
+            assert_eq!(final_latch.mrf_checkpoint_readable, Some(true));
+            assert_eq!(final_latch.root_recovery_pending, Some(false));
+            assert_eq!(
+                final_latch.scanner_recovery_state.as_deref(),
+                Some("healthy")
+            );
+            assert_eq!(final_latch.dirty_journal_invalidated, Some(false));
+            assert_eq!(final_latch.replication_startup_resync_pending, Some(false));
+            assert_eq!(final_latch.audit_degraded, Some(false));
+            assert_eq!(final_latch.kms_degraded, Some(false));
+            assert_eq!(final_latch.cutover_write_fence_active, Some(false));
+            assert!(final_latch.unsupported_signals.is_empty());
+            assert!(final_latch.observation_errors.is_empty());
+
+            // 7. Admin V5 `replicationMetrics` returning HTTP 503 is classified as an unavailable
+            //    probe failure (`observation_errors`, `replication_startup_resync_pending == None`),
+            //    never fabricated as `Some(true)` pending or listed in `unsupported_signals`.
+            {
+                let mut guard = state.lock().expect("mock state lock");
+                guard.mode = MockMrfMode::AdminV5ReplicationMetrics503ThenHealthy;
+                guard.mrf_calls = 0;
+                guard.pod_v5_attempt = 0;
+            }
+            write_cfg(false);
+            cluster.timeout = Duration::from_secs(5);
+            let unavail_snapshots = Mutex::new(Vec::new());
+            let unavail_report = super::observe_recovery_health(
+                &cluster,
+                "http://127.0.0.1:19000",
+                &baseline,
+                &pods,
+                "pod-kill",
+                "run-v5-replication-503",
+                &|snapshot| {
+                    unavail_snapshots
+                        .lock()
+                        .expect("lock")
+                        .push(snapshot.clone());
+                    Ok(())
+                },
+            )
+            .await
+            .expect("replicationMetrics 503->200 poll completes");
+            let unavail_snaps = unavail_snapshots.into_inner().expect("unavail snaps");
+            assert_eq!(unavail_report.attempts, 2);
+            assert!(unavail_report.passed);
+            assert!(!unavail_snaps[0].passed);
+            let first_unavail = unavail_snaps[0]
+                .subsystem_liveness
+                .as_ref()
+                .expect("attempt 1 503 liveness");
+            assert_eq!(
+                first_unavail.replication_startup_resync_pending, None,
+                "HTTP 503 on replicationMetrics must not be reported as startup latch pending"
+            );
+            assert!(
+                first_unavail
+                    .observation_errors
+                    .iter()
+                    .any(|err| err.contains("replicationMetrics") && err.contains("status=503")),
+                "{:?}",
+                first_unavail.observation_errors
+            );
+            assert!(
+                !first_unavail
+                    .unsupported_signals
+                    .iter()
+                    .any(|s| s == "replicationStartupResyncPending"),
+                "HTTP 503 must not be labeled an unsupported coverage gap"
+            );
 
             for handle in server_handles {
                 handle.abort();
+            }
+        });
+    }
+
+    #[test]
+    fn live_four_node_rustfs_cluster_latch_transition_receipt() {
+        use crate::fault::recovery_health::RecoveryHealthBaseline;
+        use crate::fault::reporting::PodIdentity;
+        use crate::framework::{command::CommandSpec, config::E2eConfig, resources};
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        const BINARY_ENV: &str = "S3CHAOS_LIVE_RUSTFS_BINARY";
+        const RECEIPT_DIR_ENV: &str = "S3CHAOS_LIVE_RECEIPT_DIR";
+        const CHILD_CFG_ENV: &str = "S3CHAOS_LIVE_CLUSTER_CHILD_CFG";
+
+        let Some(binary_raw) = std::env::var_os(BINARY_ENV) else {
+            return;
+        };
+        let binary = PathBuf::from(binary_raw)
+            .canonicalize()
+            .expect("canonicalize S3CHAOS_LIVE_RUSTFS_BINARY");
+
+        if std::env::var_os(CHILD_CFG_ENV).is_none() {
+            let temporary = tempfile::tempdir().expect("tempdir");
+            let kubectl = temporary.path().join("kubectl");
+            std::fs::write(
+                &kubectl,
+                r#"#!/usr/bin/env python3
+import json, os, pathlib, selectors, socket, sys, urllib.error, urllib.request
+
+args = sys.argv[1:]
+with open(os.environ["S3CHAOS_LIVE_CLUSTER_CHILD_CFG"], "r", encoding="utf-8") as fh:
+    cfg = json.load(fh)
+
+if "get" in args and "--raw" in args:
+    raw_idx = args.index("--raw") + 1
+    path = args[raw_idx] if raw_idx < len(args) else ""
+    for name, node in cfg["pods"].items():
+        if f"/pods/{name}:9000/proxy/health/ready" in path:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{node['io']}/health/ready", timeout=5) as resp:
+                    if 200 <= resp.status < 300:
+                        sys.stdout.write(resp.read().decode("utf-8", errors="replace"))
+                        sys.exit(0)
+                    sys.stderr.write(f"Error from server: status={resp.status}\n")
+                    sys.exit(1)
+            except urllib.error.HTTPError as err:
+                sys.stderr.write(f"Error from server: status={err.code} {err.reason}\n")
+                sys.exit(1)
+            except Exception as err:
+                sys.stderr.write(f"Error from server: {err}\n")
+                sys.exit(1)
+        if f"/pods/{name}:9000/proxy/metrics" in path:
+            metrics_dir = cfg.get("metrics_dir")
+            if metrics_dir:
+                prom_file = pathlib.Path(metrics_dir) / f"{name}.prom"
+                if prom_file.is_file():
+                    sys.stdout.write(prom_file.read_text(encoding="utf-8"))
+                    sys.exit(0)
+                sys.stderr.write(f"Error from server (NotFound): {prom_file.name}\n")
+                sys.exit(1)
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{node['io']}/metrics", timeout=5) as resp:
+                    sys.stdout.write(resp.read().decode("utf-8", errors="replace"))
+                    sys.exit(0)
+            except urllib.error.HTTPError as err:
+                label = "Forbidden" if err.code == 403 else ("NotFound" if err.code == 404 else "ServiceUnavailable")
+                sys.stderr.write(f"Error from server ({label}): status={err.code}\n")
+                sys.exit(1)
+            except Exception as err:
+                sys.stderr.write(f"Error from server (ServiceUnavailable): {err}\n")
+                sys.exit(1)
+    sys.stderr.write(f"Error from server (NotFound): {path}\n")
+    sys.exit(1)
+
+if "port-forward" in args:
+    target_resource = args[-2]
+    mapping = args[-1]
+    local_port = int(mapping.split(":", 1)[0])
+    if target_resource.startswith("pod/"):
+        pod_name = target_resource.split("/", 1)[1]
+        target_port = int(cfg["pods"][pod_name]["admin"])
+    else:
+        target_port = int(cfg["service_admin"])
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", local_port))
+    listener.listen(32)
+    listener.setblocking(False)
+    sys.stdout.write(f"Forwarding from 127.0.0.1:{local_port} -> 9001\n")
+    sys.stdout.flush()
+    sel = selectors.DefaultSelector()
+    sel.register(listener, selectors.EVENT_READ, None)
+    peers = {}
+
+    def close_pair(sock):
+        peer = peers.pop(sock, None)
+        for s in (sock, peer):
+            if s is not None:
+                peers.pop(s, None)
+                try:
+                    sel.unregister(s)
+                except Exception:
+                    pass
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+    while True:
+        for key, _ in sel.select(timeout=1.0):
+            if key.fileobj is listener:
+                client, _ = listener.accept()
+                upstream = socket.create_connection(("127.0.0.1", target_port))
+                client.setblocking(False)
+                upstream.setblocking(False)
+                peers[client] = upstream
+                peers[upstream] = client
+                sel.register(client, selectors.EVENT_READ, upstream)
+                sel.register(upstream, selectors.EVENT_READ, client)
+            else:
+                src = key.fileobj
+                dst = peers.get(src)
+                try:
+                    data = src.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b""
+                if not data or dst is None:
+                    close_pair(src)
+                else:
+                    dst.setblocking(True)
+                    try:
+                        dst.sendall(data)
+                        dst.setblocking(False)
+                    except OSError:
+                        close_pair(src)
+
+sys.stderr.write(f"unexpected kubectl args: {args}\n")
+sys.exit(2)
+"#,
+            )
+            .expect("write live kubectl shim");
+            std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod live kubectl shim");
+            let cfg_file = temporary.path().join("live_cluster_ports.json");
+            let inherited_path = std::env::var("PATH").unwrap_or_default();
+            let mut cmd_args = vec![
+                format!("PATH={}:{inherited_path}", temporary.path().display()),
+                format!("{BINARY_ENV}={}", binary.display()),
+                format!("{CHILD_CFG_ENV}={}", cfg_file.display()),
+            ];
+            if let Some(receipt_dir) = std::env::var_os(RECEIPT_DIR_ENV) {
+                cmd_args.push(format!(
+                    "{RECEIPT_DIR_ENV}={}",
+                    PathBuf::from(receipt_dir).display()
+                ));
+            }
+            cmd_args.extend([
+                std::env::current_exe()
+                    .expect("current test binary")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--exact".to_string(),
+                "fault::runner::recovery::tests::live_four_node_rustfs_cluster_latch_transition_receipt"
+                    .to_string(),
+                "--nocapture".to_string(),
+            ]);
+            CommandSpec::new("env")
+                .args(cmd_args)
+                .timeout(Duration::from_secs(120))
+                .run_checked()
+                .expect("live 4-node rustfs latch-transition harness");
+            return;
+        }
+
+        struct ClusterGuard {
+            children: Vec<Option<Child>>,
+            chmod_restore: Option<PathBuf>,
+        }
+
+        impl Drop for ClusterGuard {
+            fn drop(&mut self) {
+                if let Some(path) = &self.chmod_restore {
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+                }
+                for slot in &mut self.children {
+                    if let Some(child) = slot.as_mut() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+        }
+
+        fn allocate_loopback_ports(count: usize) -> Vec<u16> {
+            let listeners = (0..count)
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
+                .collect::<Vec<_>>();
+            listeners
+                .iter()
+                .map(|l| l.local_addr().expect("local addr").port())
+                .collect()
+        }
+
+        fn spawn_rustfs_node(
+            binary: &Path,
+            node_root: &Path,
+            io_port: u16,
+            admin_port: u16,
+            volumes: &[String],
+            credentials: (&str, &str),
+        ) -> Child {
+            std::fs::create_dir_all(node_root.join("logs")).expect("create node logs dir");
+            Command::new(binary)
+                .arg("server")
+                .args(volumes)
+                .current_dir(node_root)
+                .env_clear()
+                .env("HOME", node_root)
+                .env("PATH", "/usr/bin:/bin")
+                .env("RUSTFS_ADDRESS", format!("127.0.0.1:{io_port}"))
+                .env("RUSTFS_CONSOLE_ENABLE", "false")
+                .env("RUSTFS_CONSOLE_ADDRESS", format!("127.0.0.1:{admin_port}"))
+                .env("RUSTFS_ADMIN_LEGACY_ON_S3", "false")
+                .env("RUSTFS_ACCESS_KEY", credentials.0)
+                .env("RUSTFS_SECRET_KEY", credentials.1)
+                .env("RUSTFS_TABLE_CATALOG_BACKING", "object")
+                .env("RUSTFS_UNSAFE_BYPASS_DISK_CHECK", "true")
+                .env("RUSTFS_OBS_LOG_DIRECTORY", node_root.join("logs"))
+                .env("RUSTFS_RUNTIME_WORKER_THREADS", "2")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn rustfs server node")
+        }
+
+        let binary_bytes = std::fs::read(&binary).expect("read rustfs binary for sha256");
+        let binary_sha256 = hex::encode(Sha256::digest(&binary_bytes));
+        let version_out = Command::new(&binary)
+            .arg("--version")
+            .output()
+            .expect("rustfs --version");
+        let version_text = String::from_utf8_lossy(&version_out.stdout)
+            .trim()
+            .to_string();
+
+        let cluster_dir = tempfile::tempdir().expect("live cluster tempdir");
+        let ports = allocate_loopback_ports(8);
+        let io_ports = &ports[0..4];
+        let admin_ports = &ports[4..8];
+        let node_roots = (0..4)
+            .map(|i| {
+                let root = cluster_dir.path().join(format!("node-{i}"));
+                std::fs::create_dir_all(root.join("disk")).expect("create node disk");
+                root
+            })
+            .collect::<Vec<_>>();
+        let volumes = (0..4)
+            .map(|i| {
+                format!(
+                    "http://127.0.0.1:{}{}",
+                    io_ports[i],
+                    node_roots[i].join("disk").display()
+                )
+            })
+            .collect::<Vec<_>>();
+        let creds = resources::test_credentials();
+
+        let mut guard = ClusterGuard {
+            children: (0..4)
+                .map(|i| {
+                    Some(spawn_rustfs_node(
+                        &binary,
+                        &node_roots[i],
+                        io_ports[i],
+                        admin_ports[i],
+                        &volumes,
+                        creds,
+                    ))
+                })
+                .collect(),
+            chmod_restore: None,
+        };
+
+        let initial_pids = guard
+            .children
+            .iter()
+            .map(|c| c.as_ref().expect("child").id())
+            .collect::<Vec<_>>();
+
+        let cfg_path = PathBuf::from(std::env::var_os(CHILD_CFG_ENV).expect("child cfg path"));
+        let write_kubectl_cfg = |metrics_dir: Option<&Path>| {
+            let mut pods_map = serde_json::Map::new();
+            for i in 0..4 {
+                pods_map.insert(
+                    format!("rustfs-{i}"),
+                    serde_json::json!({
+                        "io": io_ports[i],
+                        "admin": admin_ports[i],
+                    }),
+                );
+            }
+            std::fs::write(
+                &cfg_path,
+                serde_json::json!({
+                    "service_admin": admin_ports[0],
+                    "pods": pods_map,
+                    "metrics_dir": metrics_dir.map(|p| p.display().to_string()),
+                })
+                .to_string(),
+            )
+            .expect("write live cluster cfg");
+        };
+        write_kubectl_cfg(None);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        runtime.block_on(async {
+            let http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .expect("http client");
+
+            let wait_nodes_ready = |children: &mut [Option<Child>]| {
+                let http = http.clone();
+                let mut alive_checks = Vec::with_capacity(4);
+                for (i, slot) in children.iter_mut().enumerate() {
+                    let child = slot.as_mut().expect("running node");
+                    assert!(
+                        child.try_wait().expect("try_wait").is_none(),
+                        "rustfs-{i} exited unexpectedly"
+                    );
+                    alive_checks.push(io_ports[i]);
+                }
+                async move {
+                    let deadline = Instant::now() + Duration::from_secs(45);
+                    for (i, port) in alive_checks.into_iter().enumerate() {
+                        loop {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for rustfs-{i} /health/ready"
+                            );
+                            if let Ok(resp) = http
+                                .get(format!("http://127.0.0.1:{port}/health/ready"))
+                                .send()
+                                .await
+                                && resp.status().is_success()
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    }
+                }
+            };
+
+            wait_nodes_ready(&mut guard.children).await;
+
+            let wait_baseline_online = || async {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let mut last_status;
+                loop {
+                    match crate::rustfs::read_erasure_layout(
+                        &format!("http://127.0.0.1:{}", admin_ports[0]),
+                        "us-east-1",
+                        creds.0,
+                        creds.1,
+                    )
+                    .await
+                    {
+                        Ok(layout)
+                            if layout.online_drives == 4
+                                && layout.offline_drives == 0
+                                && layout.unknown_drives == 0
+                                && layout
+                                    .servers
+                                    .iter()
+                                    .flat_map(|s| &s.drives)
+                                    .all(|d| d.state == "ok") =>
+                        {
+                            return layout;
+                        }
+                        Ok(layout) => {
+                            last_status = format!(
+                                "online={} offline={} unknown={} servers={:?}",
+                                layout.online_drives,
+                                layout.offline_drives,
+                                layout.unknown_drives,
+                                layout
+                                    .servers
+                                    .iter()
+                                    .map(|s| (
+                                        &s.endpoint,
+                                        s.drives.iter().map(|d| &d.state).collect::<Vec<_>>()
+                                    ))
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                        Err(err) => {
+                            last_status = format!("{err:#}");
+                        }
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for 4/4 online drives on live cluster; last: {last_status}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+
+            let healthy_layout = wait_baseline_online().await;
+            let baseline = RecoveryHealthBaseline::from_layout(&healthy_layout, super::now_ms())
+                .expect("valid live 4-node baseline");
+            let pods = (0..4)
+                .map(|i| PodIdentity {
+                    name: format!("rustfs-{i}"),
+                    uid: format!("live-pod-{i}"),
+                })
+                .collect::<Vec<_>>();
+
+            // Live Trial A: Kill rustfs-2, inject an unreadable (0000) MRF replay directory on
+            // rustfs-2's disk before restart, wait until all 4 real nodes answer /health/ready=200
+            // and 4/4 drives report "ok", prove attempt 1 blocks on mrfCheckpointReadable=false
+            // on rustfs-2 while labeling the 3 unexposed stock V5 latches in unsupportedSignals,
+            // then restore permissions (0755) without restarting rustfs-2 and verify live self-heal.
+            {
+                let mut killed = guard.children[2].take().expect("rustfs-2 running");
+                killed.kill().expect("SIGKILL rustfs-2");
+                let _ = killed.wait();
+            }
+            let mrf_dir = node_roots[2].join("disk/.rustfs.sys/buckets/.heal/mrf");
+            std::fs::create_dir_all(&mrf_dir).expect("create rustfs-2 mrf dir");
+            std::fs::set_permissions(&mrf_dir, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 0000 rustfs-2 mrf dir");
+            guard.chmod_restore = Some(mrf_dir.clone());
+
+            let restarted_child = spawn_rustfs_node(
+                &binary,
+                &node_roots[2],
+                io_ports[2],
+                admin_ports[2],
+                &volumes,
+                creds,
+            );
+            let restarted_pid_node2 = restarted_child.id();
+            guard.children[2] = Some(restarted_child);
+            wait_nodes_ready(&mut guard.children).await;
+            let _ = wait_baseline_online().await;
+
+            let mut cluster = E2eConfig::defaults();
+            cluster.timeout = Duration::from_secs(25);
+            let trial_a_snapshots = Mutex::new(Vec::new());
+            let mrf_dir_for_cb = mrf_dir.clone();
+            let restored_mrf_perms = std::sync::atomic::AtomicBool::new(false);
+            let trial_a_report = super::observe_recovery_health(
+                &cluster,
+                "http://127.0.0.1:19000",
+                &baseline,
+                &pods,
+                "live-mrf-startup-transient-latch",
+                "live-4node-trial-a",
+                &|snapshot| {
+                    let mut snaps = trial_a_snapshots.lock().expect("trial a lock");
+                    if !restored_mrf_perms.load(std::sync::atomic::Ordering::SeqCst)
+                        && snapshot
+                            .subsystem_liveness
+                            .as_ref()
+                            .is_some_and(|l| l.mrf_checkpoint_readable == Some(false))
+                    {
+                        // Restore directory permissions only after an attempt observed and
+                        // persisted the live unreadable MRF latch (checkpointReadable=false)
+                        // while /health/ready and all 4 drives were already green.
+                        std::fs::set_permissions(
+                            &mrf_dir_for_cb,
+                            std::fs::Permissions::from_mode(0o755),
+                        )
+                        .expect("restore 0755 on rustfs-2 mrf dir");
+                        restored_mrf_perms.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    snaps.push(snapshot.clone());
+                    Ok(())
+                },
+            )
+            .await
+            .expect("live trial A observe_recovery_health");
+            guard.chmod_restore = None;
+
+            let a_snaps = trial_a_snapshots.into_inner().expect("trial A snapshots");
+            assert!(
+                trial_a_report.passed && trial_a_report.attempts >= 2,
+                "expected live MRF self-heal after unreadable MRF latch blocked, got attempts={} passed={} violations={:?}",
+                trial_a_report.attempts,
+                trial_a_report.passed,
+                trial_a_report.violations
+            );
+            trial_a_report
+                .require_success()
+                .expect("live trial A final report passes require_success");
+
+            let a_latched = a_snaps
+                .iter()
+                .find(|snap| {
+                    snap.subsystem_liveness
+                        .as_ref()
+                        .is_some_and(|l| l.mrf_checkpoint_readable == Some(false))
+                })
+                .expect("must observe live mrfCheckpointReadable=false snapshot before self-heal");
+            assert!(!a_latched.passed);
+            assert!(
+                a_latched.readiness.len() == 4 && a_latched.readiness.iter().all(|r| r.ready),
+                "all 4 real rustfs nodes were already /health/ready=200 while MRF latch was active"
+            );
+            assert_eq!(
+                a_latched
+                    .observation
+                    .as_ref()
+                    .expect("latched attempt layout")
+                    .online_drives,
+                4
+            );
+            let a_first_liveness = a_latched
+                .subsystem_liveness
+                .as_ref()
+                .expect("latched attempt subsystem liveness");
+            assert_eq!(a_first_liveness.mrf_checkpoint_readable, Some(false));
+            let expected_node2 = baseline
+                .server_endpoints
+                .iter()
+                .find(|ep| ep.ends_with(&format!(":{}", io_ports[2])))
+                .cloned()
+                .expect("node 2 endpoint in baseline");
+            assert_eq!(a_first_liveness.mrf_unreadable_nodes, vec![expected_node2]);
+            assert_eq!(
+                a_first_liveness.unsupported_signals,
+                vec![
+                    "dirtyJournalInvalidated".to_string(),
+                    "replicationStartupResyncPending".to_string(),
+                    "rootRecoveryPending".to_string(),
+                ]
+            );
+
+            let a_final_liveness = trial_a_report
+                .subsystem_liveness
+                .as_ref()
+                .expect("trial A final liveness");
+            assert_eq!(a_final_liveness.mrf_checkpoint_readable, Some(true));
+            assert!(a_final_liveness.mrf_unreadable_nodes.is_empty());
+            assert_eq!(
+                a_final_liveness.scanner_recovery_state.as_deref(),
+                Some("healthy")
+            );
+            assert_eq!(a_final_liveness.kms_degraded, Some(false));
+            assert_eq!(a_final_liveness.audit_degraded, Some(false));
+            assert_eq!(a_final_liveness.cutover_write_fence_active, Some(false));
+            assert_eq!(a_final_liveness.root_recovery_pending, None);
+            assert_eq!(a_final_liveness.dirty_journal_invalidated, None);
+            assert_eq!(a_final_liveness.replication_startup_resync_pending, None);
+            assert_eq!(
+                a_final_liveness.unsupported_signals,
+                vec![
+                    "dirtyJournalInvalidated".to_string(),
+                    "replicationStartupResyncPending".to_string(),
+                    "rootRecoveryPending".to_string(),
+                ]
+            );
+
+            // Live Trial B: Against the same 4 live running rustfs processes (answering healthy
+            // V5 replicationMetrics + backgroundHeal + healResponsibilities + scanner?view=DETAIL),
+            // expose per-Pod /proxy/metrics startup gauges pending on attempt 1 -> clear on attempt 2.
+            let prom_dir = cluster_dir.path().join("pod-metrics");
+            std::fs::create_dir_all(&prom_dir).expect("create pod-metrics dir");
+            let write_pod_proms = |pending: bool| {
+                for i in 0..4 {
+                    let repl = if pending && i == 2 { 2 } else { 1 };
+                    let root = if pending && i == 1 { 1 } else { 0 };
+                    let dirty = if pending && i == 0 { 1 } else { 0 };
+                    std::fs::write(
+                        prom_dir.join(format!("rustfs-{i}.prom")),
+                        format!(
+                            "rustfs_replication_resync_startup_background_status{{mode=\"server\"}} {repl}\n\
+                             rustfs_heal_root_recovery_pending {root}\n\
+                             rustfs_scanner_dirty_journal_invalidated {dirty}\n"
+                        ),
+                    )
+                    .expect("write pod prom");
+                }
+            };
+            write_pod_proms(true);
+            write_kubectl_cfg(Some(&prom_dir));
+
+            cluster.timeout = Duration::from_secs(12);
+            let trial_b_snapshots = Mutex::new(Vec::new());
+            let trial_b_report = super::observe_recovery_health(
+                &cluster,
+                "http://127.0.0.1:19000",
+                &baseline,
+                &pods,
+                "live-independent-startup-latches-vs-healthy-v5",
+                "live-4node-trial-b",
+                &|snapshot| {
+                    let mut snaps = trial_b_snapshots.lock().expect("trial b lock");
+                    if snaps.is_empty() {
+                        write_pod_proms(false);
+                    }
+                    snaps.push(snapshot.clone());
+                    Ok(())
+                },
+            )
+            .await
+            .expect("live trial B observe_recovery_health");
+
+            let b_snaps = trial_b_snapshots.into_inner().expect("trial B snapshots");
+            assert_eq!(trial_b_report.attempts, 2);
+            assert!(trial_b_report.passed);
+            trial_b_report
+                .require_success()
+                .expect("live trial B passes once independent startup gauges clear");
+            assert!(!b_snaps[0].passed);
+            let b_first_liveness = b_snaps[0]
+                .subsystem_liveness
+                .as_ref()
+                .expect("trial B attempt 1 liveness");
+            assert_eq!(b_first_liveness.mrf_checkpoint_readable, Some(true));
+            assert_eq!(b_first_liveness.replication_startup_resync_pending, Some(true));
+            assert_eq!(b_first_liveness.root_recovery_pending, Some(true));
+            assert_eq!(b_first_liveness.dirty_journal_invalidated, Some(true));
+            assert!(b_first_liveness.unsupported_signals.is_empty());
+
+            let b_final_liveness = trial_b_report
+                .subsystem_liveness
+                .as_ref()
+                .expect("trial B final liveness");
+            assert_eq!(b_final_liveness.mrf_checkpoint_readable, Some(true));
+            assert_eq!(b_final_liveness.root_recovery_pending, Some(false));
+            assert_eq!(
+                b_final_liveness.scanner_recovery_state.as_deref(),
+                Some("healthy")
+            );
+            assert_eq!(b_final_liveness.dirty_journal_invalidated, Some(false));
+            assert_eq!(b_final_liveness.replication_startup_resync_pending, Some(false));
+            assert_eq!(b_final_liveness.audit_degraded, Some(false));
+            assert_eq!(b_final_liveness.kms_degraded, Some(false));
+            assert_eq!(b_final_liveness.cutover_write_fence_active, Some(false));
+            assert!(b_final_liveness.unsupported_signals.is_empty());
+            assert!(b_final_liveness.observation_errors.is_empty());
+
+            if let Some(dir_raw) = std::env::var_os(RECEIPT_DIR_ENV) {
+                let receipt_dir = PathBuf::from(dir_raw);
+                std::fs::create_dir_all(&receipt_dir).expect("create receipt dir");
+                std::fs::write(
+                    receipt_dir.join("trial-a-attempt-1-recovery-health.json"),
+                    serde_json::to_string_pretty(a_latched).expect("json"),
+                )
+                .expect("write trial A latched snapshot");
+                std::fs::write(
+                    receipt_dir.join("trial-a-final-recovery-health.json"),
+                    serde_json::to_string_pretty(&trial_a_report).expect("json"),
+                )
+                .expect("write trial A final");
+                std::fs::write(
+                    receipt_dir.join("trial-b-attempt-1-recovery-health.json"),
+                    serde_json::to_string_pretty(&b_snaps[0]).expect("json"),
+                )
+                .expect("write trial B attempt 1");
+                std::fs::write(
+                    receipt_dir.join("trial-b-final-recovery-health.json"),
+                    serde_json::to_string_pretty(&trial_b_report).expect("json"),
+                )
+                .expect("write trial B final");
+                let summary = serde_json::json!({
+                    "rustfsBinary": binary.display().to_string(),
+                    "rustfsBinarySha256": binary_sha256,
+                    "rustfsVersion": version_text,
+                    "deploymentId": baseline.deployment_id,
+                    "nodes": (0..4).map(|i| serde_json::json!({
+                        "pod": format!("rustfs-{i}"),
+                        "ioEndpoint": format!("http://127.0.0.1:{}", io_ports[i]),
+                        "adminEndpoint": format!("http://127.0.0.1:{}", admin_ports[i]),
+                        "initialPid": initial_pids[i],
+                        "restartedPid": (i == 2).then_some(restarted_pid_node2),
+                    })).collect::<Vec<_>>(),
+                    "trialA": {
+                        "scenario": trial_a_report.scenario,
+                        "attempts": trial_a_report.attempts,
+                        "latchedAttempt": a_latched.attempts,
+                        "latchedPassed": a_latched.passed,
+                        "latchedViolations": a_latched.violations,
+                        "finalPassed": trial_a_report.passed,
+                        "unsupportedSignals": a_final_liveness.unsupported_signals,
+                    },
+                    "trialB": {
+                        "scenario": trial_b_report.scenario,
+                        "attempts": trial_b_report.attempts,
+                        "attempt1Passed": b_snaps[0].passed,
+                        "attempt1Violations": b_snaps[0].violations,
+                        "finalPassed": trial_b_report.passed,
+                        "unsupportedSignals": b_final_liveness.unsupported_signals,
+                    }
+                });
+                std::fs::write(
+                    receipt_dir.join("receipt-summary.json"),
+                    serde_json::to_string_pretty(&summary).expect("json"),
+                )
+                .expect("write receipt summary");
             }
         });
     }

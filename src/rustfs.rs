@@ -16,7 +16,9 @@
 //! workflows own mutation policy; this module only provides HTTP mechanics.
 
 use crate::fault::recovery_health::{
-    SubsystemLivenessObservation, is_unhealthy_scanner_cycle_recovery_state,
+    SIGNAL_AUDIT_DEGRADED, SIGNAL_CUTOVER_WRITE_FENCE_ACTIVE, SIGNAL_DIRTY_JOURNAL_INVALIDATED,
+    SIGNAL_KMS_DEGRADED, SIGNAL_SCANNER_RECOVERY_STATE, SubsystemLivenessObservation,
+    is_unhealthy_scanner_cycle_recovery_state, looks_like_prometheus_text,
 };
 use anyhow::{Context, Result, bail, ensure};
 use aws_credential_types::Credentials;
@@ -353,6 +355,7 @@ pub(crate) async fn read_erasure_layout_bounded(
 #[derive(Debug)]
 pub(crate) enum ProbeValue<T> {
     Observed(T),
+    Unsupported,
     Unmounted,
     Failed(String),
 }
@@ -374,7 +377,7 @@ pub(crate) struct ClusterSubsystemLiveness {
 #[derive(Debug)]
 pub(crate) struct PodNodeLocalLiveness {
     pub pod_name: String,
-    pub scanner_detail: ProbeValue<(String, bool)>,
+    pub scanner_detail: ProbeValue<(String, Option<bool>)>,
     pub kms_degraded: ProbeValue<bool>,
     pub cutover_write_fence_active: ProbeValue<bool>,
     pub audit_degraded: ProbeValue<bool>,
@@ -388,49 +391,45 @@ struct MrfSummaryCursorProbe {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BackgroundHealV5Envelope {
     state: String,
     partial: bool,
-    coverage: BackgroundHealCoverageV5,
+    coverage: LatchCoverageV5,
+    #[serde(default, alias = "root_recovery_pending")]
+    root_recovery_pending: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
-struct BackgroundHealCoverageV5 {
+struct LatchCoverageV5 {
     expected: String,
     responded: String,
     unknown: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ReplicationMetricsV5Envelope {
     name: String,
+    #[serde(default)]
+    partial: bool,
+    #[serde(default, alias = "startup_resync_coverage")]
+    coverage: Option<LatchCoverageV5>,
+    #[serde(default, alias = "startup_resync_pending")]
+    startup_resync_pending: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ScannerDetailV5Envelope {
     enabled: bool,
     cycle_recovery: ScannerCycleRecoveryV5,
-    #[serde(default)]
+    #[serde(default, alias = "dirtyJournalInvalidated")]
     dirty_journal_invalidated: Option<bool>,
-    #[serde(default)]
-    metrics: Option<ScannerDetailMetricsV5>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ScannerCycleRecoveryV5 {
     state: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ScannerDetailMetricsV5 {
-    #[serde(default)]
-    usage_publication: Option<ScannerUsagePublicationV5>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ScannerUsagePublicationV5 {
-    #[serde(default)]
-    class: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -675,10 +674,11 @@ async fn probe_mrf_on_admin(
     {
         Ok(metrics) if (200..300).contains(&metrics.status) => {
             match std::str::from_utf8(&metrics.body) {
-                Ok(text) => classify_admin_prometheus_outcome(
+                Ok(text) if looks_like_prometheus_text(text) => classify_admin_prometheus_outcome(
                     evaluate_prometheus_mrf(text, required_servers, required_pods),
                     required_count,
                 ),
+                Ok(_) => ClusterMrfOutcome::PrometheusNeedsPodScrapes(None),
                 Err(error) => ClusterMrfOutcome::PrometheusComplete(error_obs(format!(
                     "RustFS Prometheus metrics body is not valid UTF-8: {error}"
                 ))),
@@ -692,6 +692,78 @@ async fn probe_mrf_on_admin(
         Err(error) => ClusterMrfOutcome::PrometheusComplete(error_obs(format!(
             "RustFS Prometheus metrics request failed: {error:#}"
         ))),
+    }
+}
+
+fn verify_v5_latch_coverage(
+    endpoint_label: &str,
+    partial: bool,
+    coverage: &LatchCoverageV5,
+    expected_node_count: usize,
+) -> std::result::Result<(), String> {
+    let expected = coverage.expected.parse::<usize>().map_err(|_| {
+        format!(
+            "invalid {endpoint_label} coverage.expected {:?}",
+            coverage.expected
+        )
+    })?;
+    let responded = coverage.responded.parse::<usize>().map_err(|_| {
+        format!(
+            "invalid {endpoint_label} coverage.responded {:?}",
+            coverage.responded
+        )
+    })?;
+    let unknown = coverage.unknown.parse::<usize>().map_err(|_| {
+        format!(
+            "invalid {endpoint_label} coverage.unknown {:?}",
+            coverage.unknown
+        )
+    })?;
+    if partial
+        || unknown != 0
+        || responded != expected
+        || (expected_node_count > 0 && expected != expected_node_count)
+    {
+        return Err(format!(
+            "{endpoint_label} cluster coverage incomplete (expected={expected} responded={responded} unknown={unknown} baseline_nodes={expected_node_count} partial={partial})"
+        ));
+    }
+    Ok(())
+}
+
+fn interpret_background_heal_v5(body: &[u8], expected_node_count: usize) -> ProbeValue<bool> {
+    let parsed: BackgroundHealV5Envelope = match serde_json::from_slice(body) {
+        Ok(body) => body,
+        Err(error) => {
+            return ProbeValue::Failed(format!("decode Admin V5 backgroundHeal: {error}"));
+        }
+    };
+    if let Err(error) = verify_v5_latch_coverage(
+        "backgroundHeal",
+        parsed.partial,
+        &parsed.coverage,
+        expected_node_count,
+    ) {
+        return ProbeValue::Failed(error);
+    }
+    match parsed.state.as_str() {
+        "DISABLED" | "IDLE" | "ACTIVE" => match parsed.root_recovery_pending {
+            Some(pending) => ProbeValue::Observed(pending),
+            None => ProbeValue::Unsupported,
+        },
+        "UNINITIALIZED" | "DEGRADED" => {
+            if parsed.root_recovery_pending == Some(true) {
+                ProbeValue::Observed(true)
+            } else {
+                ProbeValue::Failed(format!(
+                    "Admin V5 backgroundHeal reported unhealthy state {:?}",
+                    parsed.state
+                ))
+            }
+        }
+        other => ProbeValue::Failed(format!(
+            "unexpected Admin V5 backgroundHeal state {other:?}"
+        )),
     }
 }
 
@@ -710,47 +782,7 @@ async fn probe_background_heal_v5(
         .await
     {
         Ok(resp) if (200..300).contains(&resp.status) => {
-            let parsed: BackgroundHealV5Envelope = match serde_json::from_slice(&resp.body) {
-                Ok(body) => body,
-                Err(error) => {
-                    return ProbeValue::Failed(format!("decode Admin V5 backgroundHeal: {error}"));
-                }
-            };
-            let Ok(expected) = parsed.coverage.expected.parse::<usize>() else {
-                return ProbeValue::Failed(format!(
-                    "invalid backgroundHeal coverage.expected {:?}",
-                    parsed.coverage.expected
-                ));
-            };
-            let Ok(responded) = parsed.coverage.responded.parse::<usize>() else {
-                return ProbeValue::Failed(format!(
-                    "invalid backgroundHeal coverage.responded {:?}",
-                    parsed.coverage.responded
-                ));
-            };
-            let Ok(unknown) = parsed.coverage.unknown.parse::<usize>() else {
-                return ProbeValue::Failed(format!(
-                    "invalid backgroundHeal coverage.unknown {:?}",
-                    parsed.coverage.unknown
-                ));
-            };
-            if parsed.partial
-                || unknown != 0
-                || responded != expected
-                || (expected_node_count > 0 && expected != expected_node_count)
-            {
-                return ProbeValue::Failed(format!(
-                    "backgroundHeal cluster coverage incomplete (expected={expected} responded={responded} unknown={unknown} baseline_nodes={expected_node_count} partial={})",
-                    parsed.partial
-                ));
-            }
-            match parsed.state.as_str() {
-                "DISABLED" | "IDLE" | "ACTIVE" => ProbeValue::Observed(false),
-                "UNINITIALIZED" | "DEGRADED" => ProbeValue::Observed(true),
-                other => ProbeValue::Failed(format!(
-                    "unexpected Admin V5 backgroundHeal state {other:?}"
-                )),
-            }
+            interpret_background_heal_v5(&resp.body, expected_node_count)
         }
         Ok(resp) if matches!(resp.status, 404 | 501) => ProbeValue::Unmounted,
         Ok(resp) if matches!(resp.status, 401 | 403) => ProbeValue::Failed(format!(
@@ -758,7 +790,7 @@ async fn probe_background_heal_v5(
             resp.status
         )),
         Ok(resp) => ProbeValue::Failed(format!(
-            "Admin V5 backgroundHeal probe failed (status={})",
+            "Admin V5 backgroundHeal probe unavailable (status={})",
             resp.status
         )),
         Err(error) => {
@@ -767,7 +799,48 @@ async fn probe_background_heal_v5(
     }
 }
 
-async fn probe_replication_metrics_v5(transport: &RustfsAdminTransport) -> ProbeValue<bool> {
+fn interpret_replication_metrics_v5(body: &[u8], expected_node_count: usize) -> ProbeValue<bool> {
+    let parsed: ReplicationMetricsV5Envelope = match serde_json::from_slice(body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return ProbeValue::Failed(format!("decode Admin V5 replicationMetrics: {error}"));
+        }
+    };
+    if parsed.name != "replicationMetrics" {
+        return ProbeValue::Failed(format!(
+            "unexpected Admin V5 replicationMetrics resource name {:?}",
+            parsed.name
+        ));
+    }
+    match parsed.startup_resync_pending {
+        None => ProbeValue::Unsupported,
+        Some(true) => ProbeValue::Observed(true),
+        Some(false) => {
+            if let Some(coverage) = &parsed.coverage {
+                match verify_v5_latch_coverage(
+                    "replicationMetrics",
+                    parsed.partial,
+                    coverage,
+                    expected_node_count,
+                ) {
+                    Ok(()) => ProbeValue::Observed(false),
+                    Err(error) => ProbeValue::Failed(error),
+                }
+            } else if expected_node_count <= 1 && !parsed.partial {
+                ProbeValue::Observed(false)
+            } else {
+                ProbeValue::Failed(format!(
+                    "Admin V5 replicationMetrics startupResyncPending=false lacks verified coverage across {expected_node_count} required nodes"
+                ))
+            }
+        }
+    }
+}
+
+async fn probe_replication_metrics_v5(
+    transport: &RustfsAdminTransport,
+    expected_node_count: usize,
+) -> ProbeValue<bool> {
     match transport
         .request(
             Method::GET,
@@ -779,25 +852,15 @@ async fn probe_replication_metrics_v5(transport: &RustfsAdminTransport) -> Probe
         .await
     {
         Ok(resp) if (200..300).contains(&resp.status) => {
-            match serde_json::from_slice::<ReplicationMetricsV5Envelope>(&resp.body) {
-                Ok(parsed) if parsed.name == "replicationMetrics" => ProbeValue::Observed(false),
-                Ok(parsed) => ProbeValue::Failed(format!(
-                    "unexpected Admin V5 replicationMetrics resource name {:?}",
-                    parsed.name
-                )),
-                Err(error) => {
-                    ProbeValue::Failed(format!("decode Admin V5 replicationMetrics: {error}"))
-                }
-            }
+            interpret_replication_metrics_v5(&resp.body, expected_node_count)
         }
-        Ok(resp) if resp.status == 503 => ProbeValue::Observed(true),
         Ok(resp) if matches!(resp.status, 404 | 501) => ProbeValue::Unmounted,
         Ok(resp) if matches!(resp.status, 401 | 403) => ProbeValue::Failed(format!(
             "Admin V5 replicationMetrics probe unauthorized (status={})",
             resp.status
         )),
         Ok(resp) => ProbeValue::Failed(format!(
-            "Admin V5 replicationMetrics probe failed (status={})",
+            "Admin V5 replicationMetrics probe unavailable (status={})",
             resp.status
         )),
         Err(error) => ProbeValue::Failed(format!(
@@ -809,7 +872,7 @@ async fn probe_replication_metrics_v5(transport: &RustfsAdminTransport) -> Probe
 async fn probe_scanner_detail_v5(
     transport: &RustfsAdminTransport,
     pod_name: &str,
-) -> ProbeValue<(String, bool)> {
+) -> ProbeValue<(String, Option<bool>)> {
     match transport
         .request(
             Method::GET,
@@ -833,21 +896,7 @@ async fn probe_scanner_detail_v5(
                             "Pod {pod_name} scanner detail returned empty cycle_recovery.state"
                         ));
                     }
-                    let dirty_invalidated =
-                        scanner.dirty_journal_invalidated.unwrap_or_else(|| {
-                            scanner
-                                .metrics
-                                .as_ref()
-                                .and_then(|m| m.usage_publication.as_ref())
-                                .and_then(|u| u.class.as_deref())
-                                .is_some_and(|class| {
-                                    matches!(
-                                        class.trim().to_ascii_lowercase().as_str(),
-                                        "invalidated" | "corrupted" | "error"
-                                    )
-                                })
-                        });
-                    ProbeValue::Observed((cycle_state, dirty_invalidated))
+                    ProbeValue::Observed((cycle_state, scanner.dirty_journal_invalidated))
                 }
                 Err(error) => ProbeValue::Failed(format!(
                     "Pod {pod_name} decode Admin V5 scanner detail: {error}"
@@ -1049,7 +1098,7 @@ pub(crate) async fn read_cluster_subsystem_liveness(
                 deadline
             ),
             probe_background_heal_v5(&transport, expected_nodes),
-            probe_replication_metrics_v5(&transport),
+            probe_replication_metrics_v5(&transport, expected_nodes),
         )
     })
     .await
@@ -1155,6 +1204,7 @@ pub(crate) fn aggregate_v5_pod_liveness(
     observation: &mut SubsystemLivenessObservation,
     pod_reports: Vec<PodNodeLocalLiveness>,
     expected_pod_count: usize,
+    failed_signals: &mut BTreeSet<&'static str>,
 ) {
     let mut errors = BTreeSet::new();
     for existing in observation.observation_errors.drain(..) {
@@ -1167,6 +1217,13 @@ pub(crate) fn aggregate_v5_pod_liveness(
             pod_reports.len(),
             expected_pod_count
         ));
+        failed_signals.extend([
+            SIGNAL_SCANNER_RECOVERY_STATE,
+            SIGNAL_DIRTY_JOURNAL_INVALIDATED,
+            SIGNAL_KMS_DEGRADED,
+            SIGNAL_CUTOVER_WRITE_FENCE_ACTIVE,
+            SIGNAL_AUDIT_DEGRADED,
+        ]);
     }
 
     let mut scanner_states = Vec::new();
@@ -1180,48 +1237,66 @@ pub(crate) fn aggregate_v5_pod_liveness(
         match report.scanner_detail {
             ProbeValue::Observed((state, dirty)) => {
                 scanner_states.push((pod.clone(), state));
-                dirty_flags.push(dirty);
+                if let Some(flag) = dirty {
+                    dirty_flags.push(flag);
+                }
+            }
+            ProbeValue::Unsupported => {
+                errors.insert(format!(
+                    "Pod {pod} required Admin V5 scanner?view=DETAIL cycle_recovery state unsupported"
+                ));
+                failed_signals.insert(SIGNAL_SCANNER_RECOVERY_STATE);
             }
             ProbeValue::Unmounted => {
                 errors.insert(format!(
                     "Pod {pod} required Admin V5 scanner?view=DETAIL endpoint unavailable"
                 ));
+                failed_signals.insert(SIGNAL_SCANNER_RECOVERY_STATE);
+                failed_signals.insert(SIGNAL_DIRTY_JOURNAL_INVALIDATED);
             }
             ProbeValue::Failed(err) => {
                 errors.insert(err);
+                failed_signals.insert(SIGNAL_SCANNER_RECOVERY_STATE);
+                failed_signals.insert(SIGNAL_DIRTY_JOURNAL_INVALIDATED);
             }
         }
         match report.kms_degraded {
             ProbeValue::Observed(flag) => kms_flags.push(flag),
-            ProbeValue::Unmounted => {
+            ProbeValue::Unsupported | ProbeValue::Unmounted => {
                 errors.insert(format!(
                     "Pod {pod} required Admin V5 kms endpoint unavailable"
                 ));
+                failed_signals.insert(SIGNAL_KMS_DEGRADED);
             }
             ProbeValue::Failed(err) => {
                 errors.insert(err);
+                failed_signals.insert(SIGNAL_KMS_DEGRADED);
             }
         }
         match report.cutover_write_fence_active {
             ProbeValue::Observed(flag) => fence_flags.push(flag),
-            ProbeValue::Unmounted => {
+            ProbeValue::Unsupported | ProbeValue::Unmounted => {
                 errors.insert(format!(
                     "Pod {pod} required Admin V5 poolMaintenance endpoint unavailable"
                 ));
+                failed_signals.insert(SIGNAL_CUTOVER_WRITE_FENCE_ACTIVE);
             }
             ProbeValue::Failed(err) => {
                 errors.insert(err);
+                failed_signals.insert(SIGNAL_CUTOVER_WRITE_FENCE_ACTIVE);
             }
         }
         match report.audit_degraded {
             ProbeValue::Observed(flag) => audit_flags.push(flag),
-            ProbeValue::Unmounted => {
+            ProbeValue::Unsupported | ProbeValue::Unmounted => {
                 errors.insert(format!(
                     "Pod {pod} required Admin V5 auditTargets endpoint unavailable"
                 ));
+                failed_signals.insert(SIGNAL_AUDIT_DEGRADED);
             }
             ProbeValue::Failed(err) => {
                 errors.insert(err);
+                failed_signals.insert(SIGNAL_AUDIT_DEGRADED);
             }
         }
     }
@@ -1244,6 +1319,13 @@ pub(crate) fn aggregate_v5_pod_liveness(
         observation.dirty_journal_invalidated = Some(true);
     } else if complete && dirty_flags.len() == expected_pod_count {
         observation.dirty_journal_invalidated = Some(false);
+    } else if !dirty_flags.is_empty() {
+        errors.insert(format!(
+            "incomplete per-Pod Admin V5 dirty_journal_invalidated coverage ({}/{} Pods reported)",
+            dirty_flags.len(),
+            expected_pod_count
+        ));
+        failed_signals.insert(SIGNAL_DIRTY_JOURNAL_INVALIDATED);
     }
 
     if kms_flags.iter().any(|flag| *flag) {
@@ -1441,5 +1523,68 @@ mod tests {
         assert_eq!(layout.servers.len(), 2);
         assert_eq!(layout.servers[0].drives[0].uuid, "drive-0");
         assert!(parse_erasure_layout(br#"{"info":{"deploymentID":"deployment-1"}}"#).is_err());
+    }
+
+    #[test]
+    fn v5_replication_metrics_and_background_heal_do_not_fabricate_latch_clearance() {
+        use super::{ProbeValue, interpret_background_heal_v5, interpret_replication_metrics_v5};
+
+        // Aggregate replicationMetrics without an explicit startupResyncPending latch
+        // is unsupported, never Observed(false).
+        assert!(matches!(
+            interpret_replication_metrics_v5(
+                br#"{"name":"replicationMetrics","sampleTime":"2026-01-03T00:00:00Z","failedCount":"0","pendingBytes":"0"}"#,
+                4
+            ),
+            ProbeValue::Unsupported
+        ));
+
+        // Explicit startupResyncPending=true blocks immediately; startupResyncPending=false
+        // requires full multi-node coverage across expected_node_count.
+        assert!(matches!(
+            interpret_replication_metrics_v5(
+                br#"{"name":"replicationMetrics","startupResyncPending":true}"#,
+                4
+            ),
+            ProbeValue::Observed(true)
+        ));
+        assert!(matches!(
+            interpret_replication_metrics_v5(
+                br#"{"name":"replicationMetrics","startupResyncPending":false}"#,
+                4
+            ),
+            ProbeValue::Failed(_)
+        ));
+        assert!(matches!(
+            interpret_replication_metrics_v5(
+                br#"{"name":"replicationMetrics","startupResyncPending":false,"partial":false,"coverage":{"expected":"4","responded":"4","unknown":"0"}}"#,
+                4
+            ),
+            ProbeValue::Observed(false)
+        ));
+
+        // Aggregate backgroundHeal IDLE/ACTIVE without rootRecoveryPending is unsupported,
+        // while DEGRADED/UNINITIALIZED or incomplete coverage fails closed.
+        assert!(matches!(
+            interpret_background_heal_v5(
+                br#"{"name":"backgroundHeal","state":"IDLE","partial":false,"coverage":{"expected":"4","responded":"4","unknown":"0"}}"#,
+                4
+            ),
+            ProbeValue::Unsupported
+        ));
+        assert!(matches!(
+            interpret_background_heal_v5(
+                br#"{"name":"backgroundHeal","state":"DEGRADED","partial":false,"coverage":{"expected":"4","responded":"4","unknown":"0"}}"#,
+                4
+            ),
+            ProbeValue::Failed(_)
+        ));
+        assert!(matches!(
+            interpret_background_heal_v5(
+                br#"{"name":"backgroundHeal","state":"IDLE","partial":false,"coverage":{"expected":"4","responded":"4","unknown":"0"},"rootRecoveryPending":false}"#,
+                4
+            ),
+            ProbeValue::Observed(false)
+        ));
     }
 }
