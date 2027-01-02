@@ -14,7 +14,8 @@
 
 use crate::rustfs::RustfsAdminTransport;
 use crate::rustfs::identity_admin::{
-    RustfsAdminError, RustfsIdentityAdminClient, checked_admin_request, resource_path, revision,
+    RustfsAdminError, RustfsIdentityAdminClient, checked_admin_request, checked_raw_admin_request,
+    resource_path, revision,
 };
 use anyhow::{Context, Result};
 use http::Method;
@@ -30,6 +31,7 @@ use crate::protocol::ports::{
 };
 
 type AdminResult<T> = std::result::Result<T, ProtocolAdminError>;
+const OIDC_CONFIG_PATH: &str = "/rustfs/admin/v3/oidc/config";
 
 #[derive(Debug, Clone)]
 pub struct RustfsAdminClient {
@@ -359,25 +361,27 @@ impl RustfsAdminClient {
             .map_err(Into::into)
     }
 
-    fn oidc_provider_path(&self, provider_id: &str) -> AdminResult<String> {
-        let mut url = reqwest::Url::parse(&format!(
-            "{}{}{}",
-            self.endpoint, ADMIN_PREFIX, "/oidc/config/"
-        ))
-        .map_err(|_| ProtocolAdminError::protocol("InvalidOidcProviderUrl"))?;
+    fn oidc_provider_path(provider_id: &str) -> AdminResult<String> {
+        let invalid = || ProtocolAdminError::protocol("InvalidOidcProviderUrl");
+        if provider_id.trim().is_empty()
+            || matches!(provider_id, "." | "..")
+            || provider_id.contains(['/', '\\'])
+            || provider_id.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let mut url = reqwest::Url::parse(&format!("http://localhost{OIDC_CONFIG_PATH}/"))
+            .map_err(|_| invalid())?;
         url.path_segments_mut()
-            .map_err(|_| ProtocolAdminError::protocol("InvalidOidcProviderUrl"))?
+            .map_err(|_| invalid())?
             .pop_if_empty()
             .push(provider_id);
-        url.path()
-            .strip_prefix(ADMIN_PREFIX)
-            .map(str::to_string)
-            .ok_or_else(|| ProtocolAdminError::protocol("InvalidOidcProviderUrl"))
+        Ok(url.path().to_string())
     }
 
     pub async fn get_oidc_config(&self) -> AdminResult<Vec<ProtocolOidcProviderConfig>> {
         let response = self
-            .request(Method::GET, "/oidc/config", &[], Vec::new(), None)
+            .raw_request(Method::GET, OIDC_CONFIG_PATH, &[], Vec::new(), None)
             .await?;
         let envelope: OidcConfigEnvelope = serde_json::from_slice(&response)
             .map_err(|_| ProtocolAdminError::protocol("InvalidOidcConfigResponse"))?;
@@ -396,18 +400,18 @@ impl RustfsAdminClient {
         provider_id: &str,
         update: &ProtocolOidcProviderConfigUpdate,
     ) -> AdminResult<()> {
-        let path = self.oidc_provider_path(provider_id)?;
+        let path = Self::oidc_provider_path(provider_id)?;
         let body = serde_json::to_vec(update)
             .map_err(|_| ProtocolAdminError::protocol("EncodeOidcProviderConfigUpdate"))?;
-        self.request(Method::PUT, &path, &[], body, Some("application/json"))
+        self.raw_request(Method::PUT, &path, &[], body, Some("application/json"))
             .await?;
         Ok(())
     }
 
     pub async fn delete_oidc_provider_config(&self, provider_id: &str) -> AdminResult<()> {
-        let path = self.oidc_provider_path(provider_id)?;
+        let path = Self::oidc_provider_path(provider_id)?;
         match self
-            .request(Method::DELETE, &path, &[], Vec::new(), None)
+            .raw_request(Method::DELETE, &path, &[], Vec::new(), None)
             .await
         {
             Ok(_) => Ok(()),
@@ -442,6 +446,27 @@ impl RustfsAdminClient {
                 .map_err(ProtocolAdminError::from)?
                 .body,
         )
+    }
+
+    async fn raw_request(
+        &self,
+        method: Method,
+        absolute_path: &str,
+        query: &[(&str, &str)],
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> AdminResult<Vec<u8>> {
+        Ok(checked_raw_admin_request(
+            &self.transport,
+            method,
+            absolute_path,
+            query,
+            body,
+            content_type,
+        )
+        .await
+        .map_err(ProtocolAdminError::from)?
+        .body)
     }
 }
 
@@ -717,6 +742,25 @@ mod tests {
     }
 
     #[test]
+    fn oidc_provider_path_encodes_single_segment_and_rejects_traversal_or_blank_ids() {
+        assert_eq!(
+            super::RustfsAdminClient::oidc_provider_path("temp-provider")
+                .expect("valid provider id"),
+            "/rustfs/admin/v3/oidc/config/temp-provider"
+        );
+        assert_eq!(
+            super::RustfsAdminClient::oidc_provider_path("provider one?two#three")
+                .expect("encoded single segment"),
+            "/rustfs/admin/v3/oidc/config/provider%20one%3Ftwo%23three"
+        );
+        for invalid_id in ["", "   ", ".", "..", "a/b", r"a\b", "bad\0id", "bad\nid"] {
+            let err = super::RustfsAdminClient::oidc_provider_path(invalid_id)
+                .expect_err("traversal or blank provider id must fail");
+            assert_eq!(err.code, "InvalidOidcProviderUrl", "id={invalid_id:?}");
+        }
+    }
+
+    #[test]
     fn oidc_partial_update_omits_optional_preserved_fields_from_json() {
         let update = crate::protocol::ports::ProtocolOidcProviderConfigUpdate {
             enabled: true,
@@ -749,38 +793,148 @@ mod tests {
     async fn delete_oidc_provider_config_treats_400_invalid_request_as_absent_only_when_confirmed()
     {
         use super::RustfsAdminClient;
-        use crate::protocol::credentials::{AdminCredentials, SecretString};
+        use crate::protocol::{
+            credentials::{AdminCredentials, SecretString},
+            ports::ProtocolOidcProviderConfigUpdate,
+        };
         use axum::{
             Router,
-            http::StatusCode,
+            body::to_bytes,
+            extract::{Path as AxumPath, Request},
+            http::{HeaderMap, Method, StatusCode},
             response::IntoResponse,
-            routing::{delete, get},
+            routing::{get, put},
         };
-        use std::sync::{
-            Arc,
-            atomic::{AtomicU8, Ordering},
+        use sha2::{Digest, Sha256};
+        use std::{
+            collections::BTreeMap,
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicU8, Ordering},
+            },
         };
 
-        // 0 = absent in GET, 1 = still present in GET, 2 = GET returns 500,
-        // 3 = GET returns {}, 4 = GET returns empty body, 5 = GET returns empty provider_id
-        let mode = Arc::new(AtomicU8::new(0));
+        type CapturedRequest = (Method, String, Option<String>, HeaderMap, Vec<u8>);
+
+        // 0 = absent in GET (400 on DELETE), 1 = still present in GET (400 on DELETE),
+        // 2 = GET returns 500, 3 = GET returns {}, 4 = GET returns empty body,
+        // 5 = GET returns blank provider_id, 10 = stateful PUT/GET/DELETE fixture
+        let mode = Arc::new(AtomicU8::new(10));
+        let stored: Arc<Mutex<BTreeMap<String, serde_json::Value>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let captured: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let put_stored = stored.clone();
+        let put_captured = captured.clone();
+        let delete_mode = mode.clone();
+        let delete_stored = stored.clone();
+        let delete_captured = captured.clone();
         let get_mode = mode.clone();
+        let get_stored = stored.clone();
+        let get_captured = captured.clone();
+
         let app = Router::new()
             .route(
                 "/rustfs/admin/v3/oidc/config/{id}",
-                delete(|| async {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        r#"{"code":"InvalidRequest","message":"OIDC provider not found"}"#,
-                    )
+                put(move |AxumPath(id): AxumPath<String>, request: Request| {
+                    let put_stored = put_stored.clone();
+                    let put_captured = put_captured.clone();
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let bytes = to_bytes(body, 64 * 1024).await.expect("read PUT body");
+                        put_captured.lock().expect("captured").push((
+                            parts.method,
+                            parts.uri.path().to_string(),
+                            parts.uri.query().map(str::to_string),
+                            parts.headers,
+                            bytes.to_vec(),
+                        ));
+                        let payload: serde_json::Value =
+                            serde_json::from_slice(&bytes).expect("valid PUT JSON");
+                        let mut guard = put_stored.lock().expect("stored");
+                        let prev = guard.get(&id).cloned().unwrap_or_else(|| serde_json::json!({}));
+                        let mut merged = serde_json::json!({
+                            "provider_id": id,
+                            "enabled": payload["enabled"],
+                            "display_name": payload["display_name"],
+                            "config_url": payload["config_url"],
+                            "client_id": payload["client_id"],
+                            "scopes": payload["scopes"],
+                            "allowed_groups": payload
+                                .get("allowed_groups")
+                                .cloned()
+                                .or_else(|| prev.get("allowed_groups").cloned())
+                                .unwrap_or_else(|| serde_json::json!([])),
+                        });
+                        for field in ["allowed_groups_claim", "issuer", "hide_from_ui"] {
+                            if let Some(value) =
+                                payload.get(field).cloned().or_else(|| prev.get(field).cloned())
+                            {
+                                merged[field] = value;
+                            }
+                        }
+                        guard.insert(id, merged);
+                        (StatusCode::OK, r#"{"restart_required":false}"#).into_response()
+                    }
+                })
+                .delete(move |AxumPath(id): AxumPath<String>, request: Request| {
+                    let current = delete_mode.load(Ordering::SeqCst);
+                    let delete_stored = delete_stored.clone();
+                    let delete_captured = delete_captured.clone();
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let bytes = to_bytes(body, 4096).await.expect("read DELETE body");
+                        delete_captured.lock().expect("captured").push((
+                            parts.method,
+                            parts.uri.path().to_string(),
+                            parts.uri.query().map(str::to_string),
+                            parts.headers,
+                            bytes.to_vec(),
+                        ));
+                        if current == 10 {
+                            let removed = delete_stored.lock().expect("stored").remove(&id);
+                            if removed.is_some() {
+                                return StatusCode::NO_CONTENT.into_response();
+                            }
+                        }
+                        (
+                            StatusCode::BAD_REQUEST,
+                            r#"{"code":"InvalidRequest","message":"OIDC provider not found"}"#,
+                        )
+                            .into_response()
+                    }
                 }),
             )
             .route(
                 "/rustfs/admin/v3/oidc/config",
-                get(move || {
+                get(move |request: Request| {
                     let current = get_mode.load(Ordering::SeqCst);
+                    let get_stored = get_stored.clone();
+                    let get_captured = get_captured.clone();
                     async move {
+                        let (parts, body) = request.into_parts();
+                        let bytes = to_bytes(body, 4096).await.expect("read GET body");
+                        get_captured.lock().expect("captured").push((
+                            parts.method,
+                            parts.uri.path().to_string(),
+                            parts.uri.query().map(str::to_string),
+                            parts.headers,
+                            bytes.to_vec(),
+                        ));
                         match current {
+                            10 => {
+                                let providers: Vec<_> = get_stored
+                                    .lock()
+                                    .expect("stored")
+                                    .values()
+                                    .cloned()
+                                    .collect();
+                                (
+                                    StatusCode::OK,
+                                    serde_json::json!({ "providers": providers }).to_string(),
+                                )
+                                    .into_response()
+                            }
                             0 => (StatusCode::OK, r#"{"providers":[]}"#).into_response(),
                             1 => (
                                 StatusCode::OK,
@@ -822,6 +976,193 @@ mod tests {
             },
         )
         .expect("admin client");
+
+        let assert_signed_wire = |entry: &CapturedRequest,
+                                  expected_method: Method,
+                                  expected_path: &str,
+                                  expect_json_content_type: bool| {
+            assert_eq!(entry.0, expected_method);
+            assert_eq!(entry.1, expected_path);
+            assert_eq!(entry.2, None);
+            let expected_sha = hex::encode(Sha256::digest(&entry.4));
+            assert_eq!(
+                entry
+                    .3
+                    .get("x-amz-content-sha256")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_sha.as_str())
+            );
+            let auth = entry
+                .3
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .expect("SigV4 authorization header");
+            assert!(
+                auth.starts_with("AWS4-HMAC-SHA256 Credential=test-access/"),
+                "unexpected authorization header: {auth}"
+            );
+            assert!(
+                auth.contains("x-amz-content-sha256"),
+                "authorization header must sign x-amz-content-sha256: {auth}"
+            );
+            if expect_json_content_type {
+                assert_eq!(
+                    entry
+                        .3
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("application/json")
+                );
+            }
+        };
+
+        // Stateful transport + signed request verification across PUT (initial & partial),
+        // GET readback, DELETE, and deletion readback for both a legal RustFS mutable provider ID
+        // and a percent-encoded single-segment provider ID.
+        for (provider_id, expected_path) in [
+            (
+                "temp-provider_01",
+                "/rustfs/admin/v3/oidc/config/temp-provider_01",
+            ),
+            (
+                "provider one?two#three",
+                "/rustfs/admin/v3/oidc/config/provider%20one%3Ftwo%23three",
+            ),
+        ] {
+            captured.lock().expect("captured").clear();
+            let initial = ProtocolOidcProviderConfigUpdate {
+                enabled: true,
+                display_name: "Initial OIDC".to_string(),
+                config_url: "https://idp.example/.well-known/openid-configuration".to_string(),
+                client_id: "rustfs-console".to_string(),
+                scopes: vec!["openid".to_string(), "profile".to_string()],
+                allowed_groups: Some(vec!["platform-admins".to_string()]),
+                allowed_groups_claim: Some("groups".to_string()),
+                issuer: Some("https://idp.example/issuer".to_string()),
+                hide_from_ui: Some(true),
+            };
+            client
+                .put_oidc_provider_config(provider_id, &initial)
+                .await
+                .expect("initial signed PUT must succeed");
+
+            let created = client
+                .get_oidc_config()
+                .await
+                .expect("GET readback after initial PUT");
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].provider_id, provider_id);
+            assert_eq!(created[0].display_name, "Initial OIDC");
+            assert_eq!(
+                created[0].allowed_groups,
+                vec!["platform-admins".to_string()]
+            );
+            assert_eq!(created[0].allowed_groups_claim.as_deref(), Some("groups"));
+            assert_eq!(
+                created[0].issuer.as_deref(),
+                Some("https://idp.example/issuer")
+            );
+            assert_eq!(created[0].hide_from_ui, Some(true));
+
+            let partial = ProtocolOidcProviderConfigUpdate {
+                enabled: true,
+                display_name: "Updated OIDC".to_string(),
+                config_url: "https://idp.example/.well-known/openid-configuration".to_string(),
+                client_id: "rustfs-console".to_string(),
+                scopes: vec!["openid".to_string(), "profile".to_string()],
+                allowed_groups: None,
+                allowed_groups_claim: None,
+                issuer: None,
+                hide_from_ui: None,
+            };
+            client
+                .put_oidc_provider_config(provider_id, &partial)
+                .await
+                .expect("partial signed PUT must succeed");
+
+            let updated = client
+                .get_oidc_config()
+                .await
+                .expect("GET readback after partial PUT");
+            assert_eq!(updated.len(), 1);
+            assert_eq!(updated[0].provider_id, provider_id);
+            assert_eq!(updated[0].display_name, "Updated OIDC");
+            assert_eq!(
+                updated[0].allowed_groups,
+                vec!["platform-admins".to_string()]
+            );
+            assert_eq!(updated[0].allowed_groups_claim.as_deref(), Some("groups"));
+            assert_eq!(
+                updated[0].issuer.as_deref(),
+                Some("https://idp.example/issuer")
+            );
+            assert_eq!(updated[0].hide_from_ui, Some(true));
+
+            client
+                .delete_oidc_provider_config(provider_id)
+                .await
+                .expect("signed DELETE must succeed");
+
+            let after_delete = client
+                .get_oidc_config()
+                .await
+                .expect("deletion readback via GET");
+            assert!(
+                after_delete.is_empty(),
+                "provider {provider_id:?} must be absent after DELETE"
+            );
+
+            let requests = captured.lock().expect("captured");
+            assert_eq!(requests.len(), 6);
+            assert_signed_wire(&requests[0], Method::PUT, expected_path, true);
+            assert_signed_wire(
+                &requests[1],
+                Method::GET,
+                "/rustfs/admin/v3/oidc/config",
+                false,
+            );
+            assert_signed_wire(&requests[2], Method::PUT, expected_path, true);
+            assert_signed_wire(
+                &requests[3],
+                Method::GET,
+                "/rustfs/admin/v3/oidc/config",
+                false,
+            );
+            assert_signed_wire(&requests[4], Method::DELETE, expected_path, false);
+            assert_signed_wire(
+                &requests[5],
+                Method::GET,
+                "/rustfs/admin/v3/oidc/config",
+                false,
+            );
+
+            let initial_wire: serde_json::Value =
+                serde_json::from_slice(&requests[0].4).expect("initial PUT wire JSON");
+            assert_eq!(initial_wire["display_name"], "Initial OIDC");
+            assert_eq!(
+                initial_wire["allowed_groups"],
+                serde_json::json!(["platform-admins"])
+            );
+            assert_eq!(initial_wire["allowed_groups_claim"], "groups");
+            assert_eq!(initial_wire["issuer"], "https://idp.example/issuer");
+            assert_eq!(initial_wire["hide_from_ui"], true);
+
+            let partial_wire: serde_json::Value =
+                serde_json::from_slice(&requests[2].4).expect("partial PUT wire JSON");
+            assert_eq!(partial_wire["display_name"], "Updated OIDC");
+            for omitted in [
+                "allowed_groups",
+                "allowed_groups_claim",
+                "issuer",
+                "hide_from_ui",
+            ] {
+                assert!(
+                    partial_wire.get(omitted).is_none(),
+                    "partial PUT wire body must omit {omitted}"
+                );
+            }
+            assert!(requests[4].4.is_empty());
+        }
 
         // Case 1: 400 InvalidRequest + GET confirms absent with explicit {"providers":[]} -> Ok(())
         mode.store(0, Ordering::SeqCst);
