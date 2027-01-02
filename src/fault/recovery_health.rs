@@ -375,6 +375,8 @@ pub struct SubsystemLivenessObservation {
     pub mrf_missing_nodes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mrf_observation_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observation_errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_recovery_pending: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -392,11 +394,34 @@ pub struct SubsystemLivenessObservation {
 }
 
 const MRF_CHECKPOINT_METRIC_NAME: &str = "rustfs_heal_mrf_checkpoint_readable";
+const ROOT_RECOVERY_PENDING_METRIC_NAME: &str = "rustfs_heal_root_recovery_pending";
+const SCANNER_CYCLE_RECOVERY_METRIC_NAME: &str = "rustfs_scanner_cycle_recovery_required";
+const DIRTY_JOURNAL_INVALIDATED_METRIC_NAME: &str = "rustfs_scanner_dirty_journal_invalidated";
+const REPLICATION_RESYNC_STATUS_METRIC_NAME: &str =
+    "rustfs_replication_resync_startup_background_status";
+const REPLICATION_RESYNC_PENDING_METRIC_NAME: &str = "rustfs_replication_startup_resync_pending";
+const AUDIT_DEGRADED_METRIC_NAME: &str = "rustfs_audit_degraded";
+const KMS_DEGRADED_METRIC_NAME: &str = "rustfs_kms_degraded";
+const CUTOVER_FENCE_ACTIVE_METRIC_NAME: &str = "rustfs_pool_cutover_write_fence_active";
 const MRF_NODE_LABEL_KEYS: [&str; 6] = ["node", "pod", "instance", "server", "host", "endpoint"];
 
+const SUBSYSTEM_PROMETHEUS_METRICS: [&str; 9] = [
+    MRF_CHECKPOINT_METRIC_NAME,
+    ROOT_RECOVERY_PENDING_METRIC_NAME,
+    SCANNER_CYCLE_RECOVERY_METRIC_NAME,
+    DIRTY_JOURNAL_INVALIDATED_METRIC_NAME,
+    REPLICATION_RESYNC_STATUS_METRIC_NAME,
+    REPLICATION_RESYNC_PENDING_METRIC_NAME,
+    AUDIT_DEGRADED_METRIC_NAME,
+    KMS_DEGRADED_METRIC_NAME,
+    CUTOVER_FENCE_ACTIVE_METRIC_NAME,
+];
+
 #[derive(Debug, Clone)]
-struct ParsedMrfSample {
+struct ParsedPrometheusSample {
+    metric: &'static str,
     display_node: Option<String>,
+    series_discriminator: Option<String>,
     node_candidates: Vec<String>,
     value: f64,
 }
@@ -435,66 +460,150 @@ struct V5MrfLifecycleSummary {
     checkpoint_readable: bool,
 }
 
-fn normalize_node_aliases(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let mut aliases = Vec::new();
-    let mut push_unique = |candidate: &str| {
-        let candidate = candidate.trim();
-        if !candidate.is_empty() && !aliases.iter().any(|existing| existing == candidate) {
-            aliases.push(candidate.to_string());
-        }
-    };
-    push_unique(trimmed);
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed)
-        .trim_end_matches('/');
-    push_unique(without_scheme);
-
-    let host_only = if let Some(bracketed) = without_scheme.strip_prefix('[') {
-        bracketed
-            .split_once(']')
-            .map(|(host, _)| format!("[{host}]"))
-            .unwrap_or_else(|| without_scheme.to_string())
-    } else if let Some((host, port)) = without_scheme.rsplit_once(':') {
-        if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) {
-            host.to_string()
-        } else {
-            without_scheme.to_string()
-        }
-    } else {
-        without_scheme.to_string()
-    };
-    push_unique(&host_only);
-
-    let looks_like_ip = host_only.starts_with('[')
-        || host_only.contains(':')
-        || host_only
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.');
-    if !looks_like_ip && let Some((short_host, _)) = host_only.split_once('.') {
-        push_unique(short_host);
-    }
-    aliases
+#[derive(Debug, Clone)]
+struct ParsedNodeIdentity {
+    host: String,
+    is_ip: bool,
+    has_domain: bool,
+    short_host: Option<String>,
+    port: Option<u16>,
 }
 
-fn unique_required_node_alias_map(required_nodes: &[String]) -> BTreeMap<String, String> {
+impl ParsedNodeIdentity {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let without_scheme = trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+            .unwrap_or(trimmed);
+        let without_trailing_slash = without_scheme.strip_suffix('/').unwrap_or(without_scheme);
+        if without_trailing_slash.is_empty() || without_trailing_slash.contains('/') {
+            return Some(Self {
+                host: without_trailing_slash.to_ascii_lowercase(),
+                is_ip: false,
+                has_domain: true,
+                short_host: None,
+                port: None,
+            });
+        }
+
+        let (host, port) = if let Some(bracketed) = without_trailing_slash.strip_prefix('[') {
+            if let Some((addr, rest)) = bracketed.split_once(']') {
+                let parsed_port = rest
+                    .strip_prefix(':')
+                    .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|p| p.parse::<u16>().ok());
+                if !rest.is_empty() && parsed_port.is_none() {
+                    (without_trailing_slash.to_ascii_lowercase(), None)
+                } else {
+                    (format!("[{}]", addr.to_ascii_lowercase()), parsed_port)
+                }
+            } else {
+                (without_trailing_slash.to_ascii_lowercase(), None)
+            }
+        } else if without_trailing_slash.matches(':').count() == 1 {
+            let (h, p) = without_trailing_slash.split_once(':').unwrap_or_default();
+            if !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(port_num) = p.parse::<u16>() {
+                    (h.to_ascii_lowercase(), Some(port_num))
+                } else {
+                    (without_trailing_slash.to_ascii_lowercase(), None)
+                }
+            } else {
+                (without_trailing_slash.to_ascii_lowercase(), None)
+            }
+        } else {
+            (without_trailing_slash.to_ascii_lowercase(), None)
+        };
+
+        let is_ip = host.starts_with('[')
+            || host.contains(':')
+            || (!host.is_empty() && host.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+        let has_domain = !is_ip && host.contains('.');
+        let short_host = if is_ip {
+            None
+        } else if let Some((first, _)) = host.split_once('.') {
+            (!first.is_empty()).then(|| first.to_string())
+        } else {
+            Some(host.clone())
+        };
+
+        Some(Self {
+            host,
+            is_ip,
+            has_domain,
+            short_host,
+            port,
+        })
+    }
+
+    fn is_qualified_or_ip(&self) -> bool {
+        self.is_ip || self.has_domain
+    }
+}
+
+fn unique_required_short_hosts(required: &[(String, ParsedNodeIdentity)]) -> BTreeSet<String> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut owner: BTreeMap<String, String> = BTreeMap::new();
-    for required in required_nodes {
-        for alias in normalize_node_aliases(required) {
-            *counts.entry(alias.clone()).or_insert(0) += 1;
-            owner.entry(alias).or_insert_with(|| required.clone());
+    for (_, parsed) in required {
+        if let Some(short) = &parsed.short_host {
+            *counts.entry(short.clone()).or_insert(0) += 1;
         }
     }
-    owner
+    counts
         .into_iter()
-        .filter(|(alias, _)| counts.get(alias).copied() == Some(1))
+        .filter_map(|(short, count)| (count == 1).then_some(short))
         .collect()
+}
+
+fn node_identities_match(
+    observed: &ParsedNodeIdentity,
+    required: &ParsedNodeIdentity,
+    unique_short_hosts: &BTreeSet<String>,
+) -> bool {
+    if let (Some(obs_port), Some(req_port)) = (observed.port, required.port)
+        && obs_port != req_port
+    {
+        return false;
+    }
+    if observed.is_qualified_or_ip() && required.is_qualified_or_ip() {
+        return observed.host == required.host;
+    }
+    if !observed.is_qualified_or_ip() && !required.is_qualified_or_ip() {
+        return observed.host == required.host;
+    }
+    if observed.is_ip || required.is_ip {
+        return false;
+    }
+    let unqualified = if !observed.is_qualified_or_ip() {
+        observed.host.as_str()
+    } else {
+        required.host.as_str()
+    };
+    unique_short_hosts.contains(unqualified)
+        && observed.short_host.as_deref() == Some(unqualified)
+        && required.short_host.as_deref() == Some(unqualified)
+}
+
+fn match_candidates_to_required(
+    candidates: &[String],
+    required_parsed: &[(String, ParsedNodeIdentity)],
+    unique_short_hosts: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut matched = BTreeSet::new();
+    for candidate in candidates {
+        let Some(obs) = ParsedNodeIdentity::parse(candidate) else {
+            continue;
+        };
+        for (req_raw, req_parsed) in required_parsed {
+            if node_identities_match(&obs, req_parsed, unique_short_hosts) {
+                matched.insert(req_raw.clone());
+            }
+        }
+    }
+    matched
 }
 
 fn is_valid_prometheus_label_key(key: &str) -> bool {
@@ -565,10 +674,22 @@ fn parse_prometheus_labels(raw: &str) -> std::result::Result<BTreeMap<String, St
     Ok(labels)
 }
 
-fn parse_mrf_metric_line(line: &str) -> std::result::Result<Option<ParsedMrfSample>, String> {
-    let Some(rest) = line.strip_prefix(MRF_CHECKPOINT_METRIC_NAME) else {
+fn parse_subsystem_metric_line(
+    line: &str,
+) -> std::result::Result<Option<ParsedPrometheusSample>, String> {
+    let mut matched_metric = None;
+    for candidate in SUBSYSTEM_PROMETHEUS_METRICS {
+        if let Some(rest) = line.strip_prefix(candidate)
+            && (rest.starts_with('{') || rest.starts_with(char::is_whitespace))
+        {
+            matched_metric = Some((candidate, rest));
+            break;
+        }
+    }
+    let Some((metric, rest)) = matched_metric else {
         return Ok(None);
     };
+
     let (labels, after_labels) = if let Some(after_brace) = rest.strip_prefix('{') {
         let mut in_quotes = false;
         let mut escaped = false;
@@ -589,74 +710,80 @@ fn parse_mrf_metric_line(line: &str) -> std::result::Result<Option<ParsedMrfSamp
             }
         }
         let Some(close_idx) = close_idx else {
-            return Err(format!(
-                "unterminated label block on {MRF_CHECKPOINT_METRIC_NAME}"
-            ));
+            return Err(format!("unterminated label block on {metric}"));
         };
         let labels = parse_prometheus_labels(&after_brace[..close_idx])?;
         let remainder = &after_brace[close_idx + 1..];
         if !remainder.starts_with(char::is_whitespace) {
-            return Err(format!(
-                "missing whitespace before value on {MRF_CHECKPOINT_METRIC_NAME}"
-            ));
+            return Err(format!("missing whitespace before value on {metric}"));
         }
         (labels, remainder)
-    } else if rest.starts_with(char::is_whitespace) {
-        (BTreeMap::new(), rest)
     } else {
-        return Ok(None);
+        (BTreeMap::new(), rest)
     };
 
     let mut tokens = after_labels.split_whitespace();
     let Some(value_token) = tokens.next() else {
-        return Err(format!(
-            "missing numeric value on {MRF_CHECKPOINT_METRIC_NAME}"
-        ));
+        return Err(format!("missing numeric value on {metric}"));
     };
     if let Some(timestamp_token) = tokens.next()
         && (timestamp_token.parse::<i64>().is_err() || tokens.next().is_some())
     {
-        return Err(format!(
-            "unexpected trailing tokens on {MRF_CHECKPOINT_METRIC_NAME}"
-        ));
+        return Err(format!("unexpected trailing tokens on {metric}"));
     }
     let value = value_token
         .parse::<f64>()
         .ok()
         .filter(|parsed| parsed.is_finite())
-        .ok_or_else(|| {
-            format!(
-                "non-finite or invalid sample value {value_token:?} on {MRF_CHECKPOINT_METRIC_NAME}"
-            )
-        })?;
+        .ok_or_else(|| format!("non-finite or invalid sample value {value_token:?} on {metric}"))?;
 
     if labels.is_empty() {
-        return Ok(Some(ParsedMrfSample {
+        return Ok(Some(ParsedPrometheusSample {
+            metric,
             display_node: None,
+            series_discriminator: None,
             node_candidates: Vec::new(),
             value,
         }));
     }
+
+    let series_discriminator = if metric == REPLICATION_RESYNC_STATUS_METRIC_NAME {
+        labels.get("mode").map(|m| m.trim().to_string())
+    } else {
+        None
+    };
 
     let mut node_candidates = Vec::new();
     for key in MRF_NODE_LABEL_KEYS {
         if let Some(val) = labels.get(key) {
             let trimmed = val.trim();
             if trimmed.is_empty() {
-                return Err(format!(
-                    "empty {key:?} label value on {MRF_CHECKPOINT_METRIC_NAME}"
-                ));
+                return Err(format!("empty {key:?} label value on {metric}"));
             }
             if !node_candidates.iter().any(|existing| existing == trimmed) {
                 node_candidates.push(trimmed.to_string());
             }
         }
     }
+
+    if node_candidates.is_empty() && series_discriminator.is_some() && labels.len() == 1 {
+        return Ok(Some(ParsedPrometheusSample {
+            metric,
+            display_node: None,
+            series_discriminator,
+            node_candidates: Vec::new(),
+            value,
+        }));
+    }
+
     let display_node = if let Some(primary) = node_candidates.first() {
         primary.clone()
     } else {
         let canonical = labels
             .iter()
+            .filter(|(k, _)| {
+                !(metric == REPLICATION_RESYNC_STATUS_METRIC_NAME && k.as_str() == "mode")
+            })
             .map(|(k, v)| format!("{k}={v:?}"))
             .collect::<Vec<_>>()
             .join(",");
@@ -664,11 +791,156 @@ fn parse_mrf_metric_line(line: &str) -> std::result::Result<Option<ParsedMrfSamp
         canonical
     };
 
-    Ok(Some(ParsedMrfSample {
+    Ok(Some(ParsedPrometheusSample {
+        metric,
         display_node: Some(display_node),
+        series_discriminator,
         node_candidates,
         value,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_auxiliary_metric_samples(
+    metric: &'static str,
+    samples: &[ParsedPrometheusSample],
+    canonical_required: &[String],
+    required_parsed: &[(String, ParsedNodeIdentity)],
+    unique_short_hosts: &BTreeSet<String>,
+    single_series_only: bool,
+    errors: &mut BTreeSet<String>,
+) -> Option<Vec<f64>> {
+    if samples.is_empty() {
+        return None;
+    }
+    let allow_mode_discriminator = metric == REPLICATION_RESYNC_STATUS_METRIC_NAME;
+    if single_series_only && !allow_mode_discriminator && samples.len() > 1 {
+        errors.insert(format!(
+            "ambiguous single-node {metric} scrape contains {} series",
+            samples.len()
+        ));
+        return None;
+    }
+
+    let unlabeled = samples
+        .iter()
+        .filter(|s| s.display_node.is_none())
+        .collect::<Vec<_>>();
+    let has_labeled = samples.iter().any(|s| s.display_node.is_some());
+    if has_labeled && !unlabeled.is_empty() {
+        errors.insert(format!(
+            "ambiguous {metric} scrape mixes labeled and unlabeled samples"
+        ));
+        return None;
+    }
+    if !unlabeled.is_empty() {
+        let mut seen_disc = BTreeSet::new();
+        for sample in &unlabeled {
+            let disc = sample.series_discriminator.clone().unwrap_or_default();
+            if !seen_disc.insert(disc) {
+                errors.insert(format!(
+                    "ambiguous {metric} scrape contains duplicate unlabeled samples"
+                ));
+                return None;
+            }
+        }
+        if canonical_required.len() > 1 {
+            errors.insert(format!(
+                "unlabeled {metric} sample cannot cover {} required nodes",
+                canonical_required.len()
+            ));
+            return None;
+        }
+        return Some(unlabeled.into_iter().map(|s| s.value).collect());
+    }
+
+    let mut by_series: BTreeMap<(String, String), (Vec<String>, Vec<f64>)> = BTreeMap::new();
+    for sample in samples {
+        let Some(node) = &sample.display_node else {
+            continue;
+        };
+        let disc = sample.series_discriminator.clone().unwrap_or_default();
+        let entry = by_series
+            .entry((node.clone(), disc))
+            .or_insert_with(|| (Vec::new(), Vec::new()));
+        for candidate in &sample.node_candidates {
+            if !entry.0.iter().any(|existing| existing == candidate) {
+                entry.0.push(candidate.clone());
+            }
+        }
+        entry.1.push(sample.value);
+    }
+
+    let duplicate_nodes = by_series
+        .iter()
+        .filter_map(|((node, _), (_, vals))| (vals.len() > 1).then_some(node.clone()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if !duplicate_nodes.is_empty() {
+        errors.insert(format!(
+            "ambiguous {metric} scrape contains duplicate samples for node(s) {duplicate_nodes:?}"
+        ));
+        return None;
+    }
+
+    if canonical_required.is_empty() {
+        return Some(by_series.into_values().map(|(_, vals)| vals[0]).collect());
+    }
+
+    let mut matched_by_required: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+    let mut covered_required = BTreeSet::new();
+    for ((display_node, disc), (candidates, vals)) in &by_series {
+        let targets = match_candidates_to_required(candidates, required_parsed, unique_short_hosts);
+        match targets.len() {
+            0 => {
+                errors.insert(format!(
+                    "unexpected {metric} sample for unknown node {display_node:?}"
+                ));
+                return None;
+            }
+            1 => {
+                let req = targets.into_iter().next().unwrap_or_default();
+                covered_required.insert(req.clone());
+                matched_by_required
+                    .entry((req, disc.clone()))
+                    .or_default()
+                    .push(vals[0]);
+            }
+            _ => {
+                errors.insert(format!(
+                    "ambiguous {metric} sample {display_node:?} matched multiple required nodes"
+                ));
+                return None;
+            }
+        }
+    }
+
+    if matched_by_required.values().any(|vals| vals.len() > 1) {
+        errors.insert(format!(
+            "ambiguous {metric} scrape mapped multiple samples to one required node"
+        ));
+        return None;
+    }
+
+    let missing = canonical_required
+        .iter()
+        .filter(|req| !covered_required.contains(*req))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        errors.insert(format!(
+            "{metric} missing required node sample(s): {missing:?}"
+        ));
+        return None;
+    }
+
+    Some(
+        matched_by_required
+            .into_values()
+            .map(|vals| vals[0])
+            .collect(),
+    )
 }
 
 impl SubsystemLivenessObservation {
@@ -677,6 +949,20 @@ impl SubsystemLivenessObservation {
             mrf_checkpoint_readable: Some(true),
             ..Self::default()
         }
+    }
+
+    /// True when MRF Prometheus evaluation failed solely because a node-local
+    /// `/metrics` scrape lacked samples for the remaining required Pods (as
+    /// opposed to reporting `0` or malformed/ambiguous exposition text).
+    pub(crate) fn lacks_multi_node_mrf_coverage(&self, required_count: usize) -> bool {
+        required_count > 1
+            && self.mrf_unreadable_nodes.is_empty()
+            && self.observation_errors.is_empty()
+            && ((!self.mrf_missing_nodes.is_empty() && self.mrf_observation_error.is_none())
+                || self
+                    .mrf_observation_error
+                    .as_deref()
+                    .is_some_and(|err| err.starts_with("unlabeled ")))
     }
 
     /// Parse `rustfs_heal_mrf_checkpoint_readable` across all series in a
@@ -699,7 +985,7 @@ impl SubsystemLivenessObservation {
     }
 
     /// Evaluate per-node Prometheus scrapes where each scrape must describe at
-    /// most one series for that specific node.
+    /// most one series per node for every reported runtime latch gauge.
     pub fn from_single_node_mrf_prometheus_scrapes(
         scrapes: &[(String, std::result::Result<String, String>)],
         required_nodes: &[String],
@@ -712,29 +998,34 @@ impl SubsystemLivenessObservation {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let mut errors = BTreeSet::new();
+        let mut mrf_errors = BTreeSet::new();
+        let mut aux_errors = BTreeSet::new();
         let mut unreadable = BTreeSet::new();
         let mut observed_nodes = BTreeSet::new();
+        let mut per_node_obs = Vec::new();
 
         for (target_node, scrape_result) in scrapes {
             let target = target_node.trim();
             if target.is_empty() {
-                errors.insert("empty target node name in per-node MRF scrape".to_string());
+                mrf_errors.insert("empty target node name in per-node MRF scrape".to_string());
                 continue;
             }
             if !observed_nodes.insert(target.to_string()) {
-                errors.insert(format!("duplicate per-node MRF scrape for {target:?}"));
+                mrf_errors.insert(format!("duplicate per-node MRF scrape for {target:?}"));
                 continue;
             }
             match scrape_result {
                 Err(error) => {
-                    errors.insert(format!("MRF scrape for {target:?} failed: {error}"));
+                    mrf_errors.insert(format!("MRF scrape for {target:?} failed: {error}"));
                 }
                 Ok(body) => {
                     let single_req = vec![target.to_string()];
                     let single = Self::evaluate_mrf_prometheus_metrics(body, &single_req, true);
-                    if let Some(error) = single.mrf_observation_error {
-                        errors.insert(format!("{target}: {error}"));
+                    for err in &single.observation_errors {
+                        aux_errors.insert(format!("{target}: {err}"));
+                    }
+                    if let Some(error) = &single.mrf_observation_error {
+                        mrf_errors.insert(format!("{target}: {error}"));
                     } else if single.mrf_checkpoint_readable == Some(true) {
                         // Node verified readable.
                     } else if single.mrf_checkpoint_readable == Some(false)
@@ -742,10 +1033,11 @@ impl SubsystemLivenessObservation {
                     {
                         unreadable.insert(target.to_string());
                     } else {
-                        errors.insert(format!(
+                        mrf_errors.insert(format!(
                             "{target}: missing {MRF_CHECKPOINT_METRIC_NAME} sample"
                         ));
                     }
+                    per_node_obs.push((target.to_string(), single));
                 }
             }
         }
@@ -755,9 +1047,85 @@ impl SubsystemLivenessObservation {
             .filter(|required| !observed_nodes.contains(*required))
             .cloned()
             .collect::<Vec<_>>();
+
+        let expected_complete =
+            !per_node_obs.is_empty() && missing.is_empty() && mrf_errors.is_empty();
+        let aggregate_bool = |label: &str,
+                              extract: fn(&Self) -> Option<bool>,
+                              aux_errors: &mut BTreeSet<String>|
+         -> Option<bool> {
+            let present = per_node_obs
+                .iter()
+                .filter_map(|(_, obs)| extract(obs))
+                .collect::<Vec<_>>();
+            if present.is_empty() {
+                return None;
+            }
+            if !expected_complete || present.len() != per_node_obs.len() {
+                aux_errors.insert(format!(
+                    "incomplete per-Pod Prometheus coverage for {label} ({}/{} Pods reported)",
+                    present.len(),
+                    canonical_required.len().max(per_node_obs.len())
+                ));
+                return None;
+            }
+            Some(present.into_iter().any(|flag| flag))
+        };
+
+        let root_recovery_pending = aggregate_bool(
+            ROOT_RECOVERY_PENDING_METRIC_NAME,
+            |o| o.root_recovery_pending,
+            &mut aux_errors,
+        );
+        let dirty_journal_invalidated = aggregate_bool(
+            DIRTY_JOURNAL_INVALIDATED_METRIC_NAME,
+            |o| o.dirty_journal_invalidated,
+            &mut aux_errors,
+        );
+        let replication_startup_resync_pending = aggregate_bool(
+            REPLICATION_RESYNC_STATUS_METRIC_NAME,
+            |o| o.replication_startup_resync_pending,
+            &mut aux_errors,
+        );
+        let audit_degraded = aggregate_bool(
+            AUDIT_DEGRADED_METRIC_NAME,
+            |o| o.audit_degraded,
+            &mut aux_errors,
+        );
+        let kms_degraded = aggregate_bool(
+            KMS_DEGRADED_METRIC_NAME,
+            |o| o.kms_degraded,
+            &mut aux_errors,
+        );
+        let cutover_write_fence_active = aggregate_bool(
+            CUTOVER_FENCE_ACTIVE_METRIC_NAME,
+            |o| o.cutover_write_fence_active,
+            &mut aux_errors,
+        );
+
+        let scanner_states = per_node_obs
+            .iter()
+            .filter_map(|(_, obs)| obs.scanner_recovery_state.clone())
+            .collect::<Vec<_>>();
+        let scanner_recovery_state = if scanner_states.is_empty() {
+            None
+        } else if !expected_complete || scanner_states.len() != per_node_obs.len() {
+            aux_errors.insert(format!(
+                "incomplete per-Pod Prometheus coverage for {SCANNER_CYCLE_RECOVERY_METRIC_NAME}"
+            ));
+            None
+        } else if let Some(unhealthy) = scanner_states
+            .iter()
+            .find(|state| is_unhealthy_scanner_cycle_recovery_state(state))
+        {
+            Some(unhealthy.clone())
+        } else {
+            Some("healthy".to_string())
+        };
+
         let mrf_unreadable_nodes = unreadable.into_iter().collect::<Vec<_>>();
         let mrf_observation_error =
-            (!errors.is_empty()).then(|| errors.into_iter().collect::<Vec<_>>().join("; "));
+            (!mrf_errors.is_empty()).then(|| mrf_errors.into_iter().collect::<Vec<_>>().join("; "));
         let mrf_checkpoint_readable = if mrf_observation_error.is_some()
             || (observed_nodes.is_empty() && canonical_required.is_empty())
         {
@@ -771,7 +1139,14 @@ impl SubsystemLivenessObservation {
             mrf_unreadable_nodes,
             mrf_missing_nodes: missing,
             mrf_observation_error,
-            ..Self::default()
+            observation_errors: aux_errors.into_iter().collect(),
+            root_recovery_pending,
+            scanner_recovery_state,
+            dirty_journal_invalidated,
+            replication_startup_resync_pending,
+            audit_degraded,
+            kms_degraded,
+            cutover_write_fence_active,
         }
     }
 
@@ -788,50 +1163,129 @@ impl SubsystemLivenessObservation {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
+        let required_parsed = canonical_required
+            .iter()
+            .filter_map(|req| ParsedNodeIdentity::parse(req).map(|p| (req.clone(), p)))
+            .collect::<Vec<_>>();
+        let unique_short_hosts = unique_required_short_hosts(&required_parsed);
 
-        let mut parse_errors = BTreeSet::new();
-        let mut samples = Vec::new();
+        let mut mrf_parse_errors = BTreeSet::new();
+        let mut aux_errors = BTreeSet::new();
+        let mut by_metric: BTreeMap<&'static str, Vec<ParsedPrometheusSample>> = BTreeMap::new();
         for raw_line in metrics_text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            match parse_mrf_metric_line(line) {
-                Ok(Some(sample)) => samples.push(sample),
+            match parse_subsystem_metric_line(line) {
+                Ok(Some(sample)) => {
+                    by_metric.entry(sample.metric).or_default().push(sample);
+                }
                 Ok(None) => {}
                 Err(error) => {
-                    parse_errors.insert(error);
+                    if error.contains(MRF_CHECKPOINT_METRIC_NAME) {
+                        mrf_parse_errors.insert(error);
+                    } else {
+                        aux_errors.insert(error);
+                    }
                 }
             }
         }
 
-        if !parse_errors.is_empty() {
-            return Self {
-                mrf_checkpoint_readable: None,
-                mrf_observation_error: Some(
-                    parse_errors.into_iter().collect::<Vec<_>>().join("; "),
-                ),
-                ..Self::default()
-            };
+        let eval_aux = |metric: &'static str, errors: &mut BTreeSet<String>| -> Option<Vec<f64>> {
+            let samples = by_metric.get(metric).map_or(&[][..], Vec::as_slice);
+            evaluate_auxiliary_metric_samples(
+                metric,
+                samples,
+                &canonical_required,
+                &required_parsed,
+                &unique_short_hosts,
+                single_series_only,
+                errors,
+            )
+        };
+
+        let root_recovery_pending = eval_aux(ROOT_RECOVERY_PENDING_METRIC_NAME, &mut aux_errors)
+            .map(|vals| vals.into_iter().any(|v| v >= 1.0));
+        let scanner_recovery_state = eval_aux(SCANNER_CYCLE_RECOVERY_METRIC_NAME, &mut aux_errors)
+            .map(|vals| {
+                if vals.into_iter().any(|v| v >= 1.0) {
+                    "recovery-required".to_string()
+                } else {
+                    "healthy".to_string()
+                }
+            });
+        let dirty_journal_invalidated =
+            eval_aux(DIRTY_JOURNAL_INVALIDATED_METRIC_NAME, &mut aux_errors)
+                .map(|vals| vals.into_iter().any(|v| v >= 1.0));
+        let repl_status_pending = eval_aux(REPLICATION_RESYNC_STATUS_METRIC_NAME, &mut aux_errors)
+            .map(|vals| {
+                vals.into_iter()
+                    .any(|v| (v - 1.0).abs() > f64::EPSILON && (v - 3.0).abs() > f64::EPSILON)
+            });
+        let repl_flag_pending = eval_aux(REPLICATION_RESYNC_PENDING_METRIC_NAME, &mut aux_errors)
+            .map(|vals| vals.into_iter().any(|v| v >= 1.0));
+        let replication_startup_resync_pending = match (repl_status_pending, repl_flag_pending) {
+            (Some(a), Some(b)) => Some(a || b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let audit_degraded = eval_aux(AUDIT_DEGRADED_METRIC_NAME, &mut aux_errors)
+            .map(|vals| vals.into_iter().any(|v| v >= 1.0));
+        let kms_degraded = eval_aux(KMS_DEGRADED_METRIC_NAME, &mut aux_errors)
+            .map(|vals| vals.into_iter().any(|v| v >= 1.0));
+        let cutover_write_fence_active =
+            eval_aux(CUTOVER_FENCE_ACTIVE_METRIC_NAME, &mut aux_errors)
+                .map(|vals| vals.into_iter().any(|v| v >= 1.0));
+
+        let finish = |mrf_checkpoint_readable: Option<bool>,
+                      mrf_unreadable_nodes: Vec<String>,
+                      mrf_missing_nodes: Vec<String>,
+                      mrf_observation_error: Option<String>,
+                      aux_errors: BTreeSet<String>| Self {
+            mrf_checkpoint_readable,
+            mrf_unreadable_nodes,
+            mrf_missing_nodes,
+            mrf_observation_error,
+            observation_errors: aux_errors.into_iter().collect(),
+            root_recovery_pending,
+            scanner_recovery_state: scanner_recovery_state.clone(),
+            dirty_journal_invalidated,
+            replication_startup_resync_pending,
+            audit_degraded,
+            kms_degraded,
+            cutover_write_fence_active,
+        };
+
+        if !mrf_parse_errors.is_empty() {
+            return finish(
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(mrf_parse_errors.into_iter().collect::<Vec<_>>().join("; ")),
+                aux_errors,
+            );
         }
 
+        let samples = by_metric
+            .remove(MRF_CHECKPOINT_METRIC_NAME)
+            .unwrap_or_default();
         if samples.is_empty() {
-            return Self {
-                mrf_checkpoint_readable: None,
-                mrf_missing_nodes: canonical_required,
-                ..Self::default()
-            };
+            return finish(None, Vec::new(), canonical_required, None, aux_errors);
         }
 
         if single_series_only && samples.len() > 1 {
-            return Self {
-                mrf_checkpoint_readable: None,
-                mrf_observation_error: Some(format!(
+            return finish(
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(format!(
                     "ambiguous single-node {MRF_CHECKPOINT_METRIC_NAME} scrape contains {} series",
                     samples.len()
                 )),
-                ..Self::default()
-            };
+                aux_errors,
+            );
         }
 
         let unlabeled_values = samples
@@ -842,36 +1296,41 @@ impl SubsystemLivenessObservation {
         let has_labeled = samples.iter().any(|sample| sample.display_node.is_some());
 
         if has_labeled && !unlabeled_values.is_empty() {
-            return Self {
-                mrf_checkpoint_readable: None,
-                mrf_observation_error: Some(format!(
+            return finish(
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(format!(
                     "ambiguous {MRF_CHECKPOINT_METRIC_NAME} scrape mixes labeled and unlabeled samples"
                 )),
-                ..Self::default()
-            };
+                aux_errors,
+            );
         }
 
         if unlabeled_values.len() > 1 {
-            return Self {
-                mrf_checkpoint_readable: None,
-                mrf_observation_error: Some(format!(
+            return finish(
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(format!(
                     "ambiguous {MRF_CHECKPOINT_METRIC_NAME} scrape contains duplicate unlabeled samples"
                 )),
-                ..Self::default()
-            };
+                aux_errors,
+            );
         }
 
         if let [value] = unlabeled_values.as_slice() {
             if canonical_required.len() > 1 {
-                return Self {
-                    mrf_checkpoint_readable: None,
-                    mrf_missing_nodes: canonical_required,
-                    mrf_observation_error: Some(format!(
+                return finish(
+                    None,
+                    Vec::new(),
+                    canonical_required,
+                    Some(format!(
                         "unlabeled {MRF_CHECKPOINT_METRIC_NAME} sample cannot cover {} required nodes",
                         required_nodes.len()
                     )),
-                    ..Self::default()
-                };
+                    aux_errors,
+                );
             }
             let readable = *value >= 1.0;
             let mrf_unreadable_nodes = if readable {
@@ -879,11 +1338,13 @@ impl SubsystemLivenessObservation {
             } else {
                 canonical_required
             };
-            return Self {
-                mrf_checkpoint_readable: Some(readable),
+            return finish(
+                Some(readable),
                 mrf_unreadable_nodes,
-                ..Self::default()
-            };
+                Vec::new(),
+                None,
+                aux_errors,
+            );
         }
 
         let mut by_node: BTreeMap<String, (Vec<String>, Vec<f64>)> = BTreeMap::new();
@@ -907,13 +1368,15 @@ impl SubsystemLivenessObservation {
             .filter_map(|(node, (_, values))| (values.len() > 1).then_some(node.clone()))
             .collect::<Vec<_>>();
         if !duplicate_nodes.is_empty() {
-            return Self {
-                mrf_checkpoint_readable: None,
-                mrf_observation_error: Some(format!(
+            return finish(
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(format!(
                     "ambiguous {MRF_CHECKPOINT_METRIC_NAME} scrape contains duplicate samples for node(s) {duplicate_nodes:?}"
                 )),
-                ..Self::default()
-            };
+                aux_errors,
+            );
         }
 
         if canonical_required.is_empty() {
@@ -921,14 +1384,15 @@ impl SubsystemLivenessObservation {
                 .into_iter()
                 .filter_map(|(node, (_, values))| (values[0] < 1.0).then_some(node))
                 .collect::<Vec<_>>();
-            return Self {
-                mrf_checkpoint_readable: Some(mrf_unreadable_nodes.is_empty()),
+            return finish(
+                Some(mrf_unreadable_nodes.is_empty()),
                 mrf_unreadable_nodes,
-                ..Self::default()
-            };
+                Vec::new(),
+                None,
+                aux_errors,
+            );
         }
 
-        let alias_map = unique_required_node_alias_map(&canonical_required);
         let mut matched_by_required: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
         let mut ambiguous_samples = BTreeSet::new();
         let mut unexpected_nodes = BTreeSet::new();
@@ -936,14 +1400,8 @@ impl SubsystemLivenessObservation {
 
         for (display_node, (candidates, values)) in &by_node {
             let value = values[0];
-            let mut matched_targets = BTreeSet::new();
-            for candidate in candidates {
-                for alias in normalize_node_aliases(candidate) {
-                    if let Some(required) = alias_map.get(&alias) {
-                        matched_targets.insert(required.clone());
-                    }
-                }
-            }
+            let matched_targets =
+                match_candidates_to_required(candidates, &required_parsed, &unique_short_hosts);
             match matched_targets.len() {
                 0 => {
                     unexpected_nodes.insert(display_node.clone());
@@ -981,14 +1439,16 @@ impl SubsystemLivenessObservation {
                     "multiple samples matched required node(s) {duplicate_required:?}"
                 ));
             }
-            return Self {
-                mrf_checkpoint_readable: None,
-                mrf_observation_error: Some(format!(
+            return finish(
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(format!(
                     "ambiguous {MRF_CHECKPOINT_METRIC_NAME} node mapping: {}",
                     reasons.join("; ")
                 )),
-                ..Self::default()
-            };
+                aux_errors,
+            );
         }
 
         let mut missing = Vec::new();
@@ -1019,13 +1479,13 @@ impl SubsystemLivenessObservation {
             Some(mrf_unreadable_nodes.is_empty() && missing.is_empty())
         };
 
-        Self {
+        finish(
             mrf_checkpoint_readable,
             mrf_unreadable_nodes,
-            mrf_missing_nodes: missing,
+            missing,
             mrf_observation_error,
-            ..Self::default()
-        }
+            aux_errors,
+        )
     }
 
     /// Evaluate Admin V5 `GET /rustfs/admin/v5/healResponsibilities?view=SUMMARY`
@@ -1168,19 +1628,20 @@ impl SubsystemLivenessObservation {
             };
         }
 
-        let alias_map = unique_required_node_alias_map(&canonical_required);
+        let required_parsed = canonical_required
+            .iter()
+            .filter_map(|req| ParsedNodeIdentity::parse(req).map(|p| (req.clone(), p)))
+            .collect::<Vec<_>>();
+        let unique_short_hosts = unique_required_short_hosts(&required_parsed);
         let mut matched_by_required: BTreeMap<String, Vec<bool>> = BTreeMap::new();
         let mut unexpected_hosts = BTreeSet::new();
         let mut ambiguous_hosts = BTreeSet::new();
         let mut unreadable = BTreeSet::new();
 
         for (host, readable) in &by_host {
-            let mut targets = BTreeSet::new();
-            for alias in normalize_node_aliases(host) {
-                if let Some(required) = alias_map.get(&alias) {
-                    targets.insert(required.clone());
-                }
-            }
+            let candidates = std::slice::from_ref(host);
+            let targets =
+                match_candidates_to_required(candidates, &required_parsed, &unique_short_hosts);
             match targets.len() {
                 0 => {
                     unexpected_hosts.insert(host.clone());
@@ -1254,6 +1715,9 @@ impl SubsystemLivenessObservation {
 
     pub fn violations(&self) -> Vec<String> {
         let mut violations = Vec::new();
+        for error in &self.observation_errors {
+            violations.push(format!("subsystem liveness probe failed: {error}"));
+        }
         let mut mrf_flagged = false;
         if let Some(error) = &self.mrf_observation_error {
             violations.push(format!(
@@ -1294,16 +1758,7 @@ impl SubsystemLivenessObservation {
             violations.push("durable root heal startup recovery remains deferred".to_string());
         }
         if let Some(state) = &self.scanner_recovery_state
-            && matches!(
-                state.to_ascii_lowercase().as_str(),
-                "unavailable"
-                    | "cleanup-pending"
-                    | "cleanup_pending"
-                    | "blocked"
-                    | "recovery-required"
-                    | "recovery_required"
-                    | "error"
-            )
+            && is_unhealthy_scanner_cycle_recovery_state(state)
         {
             violations.push(format!("scanner cycle recovery remains stuck in {state:?}"));
         }
@@ -1334,6 +1789,24 @@ impl SubsystemLivenessObservation {
     }
 }
 
+pub(crate) fn is_unhealthy_scanner_cycle_recovery_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "unavailable"
+            | "blocked"
+            | "backoff"
+            | "rebuilding"
+            | "recovery-required"
+            | "recovery_required"
+            | "cleanup-pending"
+            | "cleanup_pending"
+            | "usage_floor_load_failed"
+            | "usage_floor_recovery_pending"
+            | "cache_cycle_ahead"
+            | "error"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryHealthReport {
@@ -1349,7 +1822,11 @@ pub struct RecoveryHealthReport {
     /// The last admin observation taken; the healthy one on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<RecoveryHealthObservation>,
-    /// Optional post-fault background subsystem liveness snapshot.
+    /// Post-fault background subsystem liveness snapshot. Kept as `Option` only
+    /// so pre-gate `recovery-health.json` files remain deserializable by
+    /// historical readers (ack-calibration baseline checks and failed-run
+    /// partial-artifact inspection); current recovery and `require_success()`
+    /// validation intentionally require `Some(...)` with zero violations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subsystem_liveness: Option<SubsystemLivenessObservation>,
     /// The last readiness probe round taken; all ready on success.
@@ -1660,8 +2137,9 @@ mod tests {
             mrf_unreadable_nodes: Vec::new(),
             mrf_missing_nodes: Vec::new(),
             mrf_observation_error: None,
+            observation_errors: Vec::new(),
             root_recovery_pending: Some(false),
-            scanner_recovery_state: Some("idle".to_string()),
+            scanner_recovery_state: Some("healthy".to_string()),
             dirty_journal_invalidated: Some(false),
             replication_startup_resync_pending: Some(false),
             audit_degraded: Some(false),
@@ -1948,5 +2426,96 @@ rustfs_heal_mrf_checkpoint_readable{pod=\"rustfs-1\"} 1
             vec!["http://rustfs-1.rustfs:9000".to_string()]
         );
         assert_eq!(v5_a.violations(), v5_b.violations());
+
+        // Full hostnames must match when both sides include domain names (`pool-b` must never
+        // satisfy `pool-a`, and short-name matching is disallowed when two required nodes share
+        // the same short prefix).
+        let pool_a = vec!["http://rustfs-0.pool-a:9000".to_string()];
+        let wrong_pool_prom = SubsystemLivenessObservation::from_mrf_prometheus_metrics(
+            "rustfs_heal_mrf_checkpoint_readable{instance=\"rustfs-0.pool-b:9000\"} 1\n",
+            &pool_a,
+        );
+        assert_eq!(wrong_pool_prom.mrf_checkpoint_readable, None);
+        assert_eq!(wrong_pool_prom.mrf_missing_nodes, pool_a);
+        assert!(wrong_pool_prom.mrf_observation_error.is_some());
+        assert!(!wrong_pool_prom.violations().is_empty());
+
+        let wrong_pool_v5 = SubsystemLivenessObservation::from_v5_mrf_summary_pages(
+            &[br#"{
+                "expectedNodes": 1,
+                "pageComplete": true,
+                "nodes": [
+                    {"nodeId": "1111", "host": "rustfs-0.pool-b:9000", "state": "ok", "reply": {"result": "summary", "summary": {"checkpointReadable": true}}}
+                ]
+            }"#],
+            &pool_a,
+        );
+        assert_eq!(wrong_pool_v5.mrf_checkpoint_readable, None);
+        assert_eq!(wrong_pool_v5.mrf_missing_nodes, pool_a);
+        assert!(wrong_pool_v5.mrf_observation_error.is_some());
+        assert!(!wrong_pool_v5.violations().is_empty());
+
+        let two_pools_same_short = vec![
+            "http://rustfs-0.pool-a:9000".to_string(),
+            "http://rustfs-0.pool-b:9000".to_string(),
+        ];
+        let short_against_two_pools = SubsystemLivenessObservation::from_mrf_prometheus_metrics(
+            "rustfs_heal_mrf_checkpoint_readable{node=\"rustfs-0\"} 1\n",
+            &two_pools_same_short,
+        );
+        assert!(short_against_two_pools.mrf_observation_error.is_some());
+        assert!(!short_against_two_pools.violations().is_empty());
+
+        // Auxiliary runtime latch gauges are carried through both multi-node and per-Pod scrapes,
+        // and probe errors fail closed without fabricating product latch states.
+        let full_prom = "\
+rustfs_heal_mrf_checkpoint_readable{node=\"rustfs-0\"} 1
+rustfs_heal_mrf_checkpoint_readable{node=\"rustfs-1\"} 1
+rustfs_heal_root_recovery_pending{node=\"rustfs-0\"} 0
+rustfs_heal_root_recovery_pending{node=\"rustfs-1\"} 1
+rustfs_scanner_cycle_recovery_required{node=\"rustfs-0\"} 0
+rustfs_scanner_cycle_recovery_required{node=\"rustfs-1\"} 1
+rustfs_scanner_dirty_journal_invalidated{node=\"rustfs-0\"} 0
+rustfs_scanner_dirty_journal_invalidated{node=\"rustfs-1\"} 1
+rustfs_replication_resync_startup_background_status{node=\"rustfs-0\",mode=\"server\"} 1
+rustfs_replication_resync_startup_background_status{node=\"rustfs-1\",mode=\"server\"} 2
+rustfs_audit_degraded{node=\"rustfs-0\"} 0
+rustfs_audit_degraded{node=\"rustfs-1\"} 1
+rustfs_kms_degraded{node=\"rustfs-0\"} 0
+rustfs_kms_degraded{node=\"rustfs-1\"} 1
+rustfs_pool_cutover_write_fence_active{node=\"rustfs-0\"} 0
+rustfs_pool_cutover_write_fence_active{node=\"rustfs-1\"} 1
+";
+        let latched_obs =
+            SubsystemLivenessObservation::from_mrf_prometheus_metrics(full_prom, &two_servers);
+        assert_eq!(latched_obs.mrf_checkpoint_readable, Some(true));
+        assert_eq!(latched_obs.root_recovery_pending, Some(true));
+        assert_eq!(
+            latched_obs.scanner_recovery_state.as_deref(),
+            Some("recovery-required")
+        );
+        assert_eq!(latched_obs.dirty_journal_invalidated, Some(true));
+        assert_eq!(latched_obs.replication_startup_resync_pending, Some(true));
+        assert_eq!(latched_obs.audit_degraded, Some(true));
+        assert_eq!(latched_obs.kms_degraded, Some(true));
+        assert_eq!(latched_obs.cutover_write_fence_active, Some(true));
+        assert_eq!(latched_obs.violations().len(), 7);
+
+        let probe_err_only = SubsystemLivenessObservation {
+            mrf_checkpoint_readable: Some(true),
+            observation_errors: vec![
+                "Pod rustfs-1 KMS probe unauthorized (status=403)".to_string(),
+            ],
+            ..SubsystemLivenessObservation::default()
+        };
+        assert_eq!(probe_err_only.kms_degraded, None);
+        assert!(
+            probe_err_only
+                .violations()
+                .iter()
+                .any(|v| v.contains("KMS probe unauthorized")),
+            "{:?}",
+            probe_err_only.violations()
+        );
     }
 }

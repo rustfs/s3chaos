@@ -15,7 +15,9 @@
 //! Shared signed RustFS admin transport plus narrow runtime facts. Product
 //! workflows own mutation policy; this module only provides HTTP mechanics.
 
-use crate::fault::recovery_health::SubsystemLivenessObservation;
+use crate::fault::recovery_health::{
+    SubsystemLivenessObservation, is_unhealthy_scanner_cycle_recovery_state,
+};
 use anyhow::{Context, Result, bail, ensure};
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
@@ -24,7 +26,7 @@ use http::{Method, Request};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) mod identity_admin;
 
@@ -51,11 +53,15 @@ impl std::fmt::Debug for SecretString {
 
 const ADMIN_INFO_PATH: &str = "/rustfs/admin/v5/cluster";
 const ADMIN_MRF_SUMMARY_PATH: &str = "/rustfs/admin/v5/healResponsibilities";
+const ADMIN_BACKGROUND_HEAL_PATH: &str = "/rustfs/admin/v5/backgroundHeal";
+const ADMIN_REPLICATION_METRICS_PATH: &str = "/rustfs/admin/v5/replicationMetrics";
 const PROMETHEUS_METRICS_PATH: &str = "/metrics";
 const ADMIN_SCANNER_PATH: &str = "/rustfs/admin/v5/scanner";
 const ADMIN_POOL_MAINTENANCE_PATH: &str = "/rustfs/admin/v5/poolMaintenance";
 const ADMIN_KMS_PATH: &str = "/rustfs/admin/v5/kms";
+const ADMIN_AUDIT_TARGETS_PATH: &str = "/rustfs/admin/v5/auditTargets";
 const MAX_MRF_SUMMARY_PAGES: usize = 8;
+const MAX_ADMIN_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub(crate) struct RustfsAdminTransport {
@@ -296,6 +302,27 @@ pub(crate) async fn read_erasure_layout(
     access_key: &str,
     secret_key: &str,
 ) -> Result<RustfsErasureLayout> {
+    read_erasure_layout_bounded(
+        endpoint,
+        region,
+        access_key,
+        secret_key,
+        MAX_ADMIN_PROBE_TIMEOUT,
+    )
+    .await
+}
+
+pub(crate) async fn read_erasure_layout_bounded(
+    endpoint: &str,
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+    timeout: Duration,
+) -> Result<RustfsErasureLayout> {
+    ensure!(
+        !timeout.is_zero(),
+        "RustFS runtime info deadline elapsed before request started"
+    );
     let response = RustfsAdminTransport::new(
         endpoint,
         region,
@@ -304,6 +331,7 @@ pub(crate) async fn read_erasure_layout(
         None,
         "s3chaos-rustfs-runtime-info",
     )?
+    .with_timeout(timeout.min(MAX_ADMIN_PROBE_TIMEOUT))?
     .request(
         Method::GET,
         ADMIN_INFO_PATH,
@@ -323,13 +351,33 @@ pub(crate) async fn read_erasure_layout(
 }
 
 #[derive(Debug)]
-pub(crate) enum AdminSubsystemLiveness {
-    Observed(SubsystemLivenessObservation),
-    MrfNotExposedOnAdmin {
-        scanner_recovery_state: Option<String>,
-        kms_degraded: Option<bool>,
-        cutover_write_fence_active: Option<bool>,
-    },
+pub(crate) enum ProbeValue<T> {
+    Observed(T),
+    Unmounted,
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub(crate) enum ClusterMrfOutcome {
+    AdminV5(SubsystemLivenessObservation),
+    PrometheusComplete(SubsystemLivenessObservation),
+    PrometheusNeedsPodScrapes(Option<SubsystemLivenessObservation>),
+}
+
+#[derive(Debug)]
+pub(crate) struct ClusterSubsystemLiveness {
+    pub mrf: ClusterMrfOutcome,
+    pub root_recovery_pending: ProbeValue<bool>,
+    pub replication_startup_resync_pending: ProbeValue<bool>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PodNodeLocalLiveness {
+    pub pod_name: String,
+    pub scanner_detail: ProbeValue<(String, bool)>,
+    pub kms_degraded: ProbeValue<bool>,
+    pub cutover_write_fence_active: ProbeValue<bool>,
+    pub audit_degraded: ProbeValue<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -340,8 +388,49 @@ struct MrfSummaryCursorProbe {
 }
 
 #[derive(Debug, Deserialize)]
-struct ScannerV5Envelope {
+struct BackgroundHealV5Envelope {
     state: String,
+    partial: bool,
+    coverage: BackgroundHealCoverageV5,
+}
+
+#[derive(Debug, Deserialize)]
+struct BackgroundHealCoverageV5 {
+    expected: String,
+    responded: String,
+    unknown: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplicationMetricsV5Envelope {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScannerDetailV5Envelope {
+    enabled: bool,
+    cycle_recovery: ScannerCycleRecoveryV5,
+    #[serde(default)]
+    dirty_journal_invalidated: Option<bool>,
+    #[serde(default)]
+    metrics: Option<ScannerDetailMetricsV5>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScannerCycleRecoveryV5 {
+    state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScannerDetailMetricsV5 {
+    #[serde(default)]
+    usage_publication: Option<ScannerUsagePublicationV5>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScannerUsagePublicationV5 {
+    #[serde(default)]
+    class: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -355,6 +444,46 @@ struct KmsV5Envelope {
     state: String,
     #[serde(default)]
     healthy: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditTargetsV5Envelope {
+    audit_targets: Vec<AuditTargetRowV5>,
+    #[serde(default)]
+    module_status: Option<AuditModuleStatusV5>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditTargetRowV5 {
+    state: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditModuleStatusV5 {
+    state: String,
+}
+
+fn remaining_request_budget(deadline: Instant) -> Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    ensure!(
+        !remaining.is_zero(),
+        "recovery deadline elapsed before admin probe request"
+    );
+    Ok(remaining.min(MAX_ADMIN_PROBE_TIMEOUT))
+}
+
+fn build_deadline_transport(
+    endpoint: &str,
+    region: &str,
+    credentials: (&str, &str),
+    deadline: Instant,
+    source: &'static str,
+) -> Result<RustfsAdminTransport> {
+    let timeout = remaining_request_budget(deadline)?;
+    RustfsAdminTransport::new(endpoint, region, credentials.0, credentials.1, None, source)?
+        .with_timeout(timeout)
 }
 
 fn evaluate_prometheus_mrf(
@@ -380,18 +509,44 @@ fn evaluate_prometheus_mrf(
     by_servers
 }
 
+fn classify_admin_prometheus_outcome(
+    observation: SubsystemLivenessObservation,
+    required_count: usize,
+) -> ClusterMrfOutcome {
+    if observation.lacks_multi_node_mrf_coverage(required_count) {
+        ClusterMrfOutcome::PrometheusNeedsPodScrapes(Some(observation))
+    } else {
+        ClusterMrfOutcome::PrometheusComplete(observation)
+    }
+}
+
 async fn probe_mrf_on_admin(
-    transport: &RustfsAdminTransport,
+    endpoint: &str,
+    region: &str,
+    credentials: (&str, &str),
     required_servers: &[String],
     required_pods: &[String],
-) -> Option<SubsystemLivenessObservation> {
+    deadline: Instant,
+) -> ClusterMrfOutcome {
     let error_obs = |message: String| SubsystemLivenessObservation {
         mrf_checkpoint_readable: None,
         mrf_observation_error: Some(message),
         ..SubsystemLivenessObservation::default()
     };
+    let required_count = required_servers.len().max(required_pods.len());
 
-    let first = match transport
+    let first_transport = match build_deadline_transport(
+        endpoint,
+        region,
+        credentials,
+        deadline,
+        "s3chaos-rustfs-mrf-liveness",
+    ) {
+        Ok(client) => client,
+        Err(error) => return ClusterMrfOutcome::AdminV5(error_obs(format!("{error:#}"))),
+    };
+
+    let first = match first_transport
         .request(
             Method::GET,
             ADMIN_MRF_SUMMARY_PATH,
@@ -403,7 +558,7 @@ async fn probe_mrf_on_admin(
     {
         Ok(response) => response,
         Err(error) => {
-            return Some(error_obs(format!(
+            return ClusterMrfOutcome::AdminV5(error_obs(format!(
                 "RustFS Admin V5 MRF summary request failed: {error:#}"
             )));
         }
@@ -430,12 +585,24 @@ async fn probe_mrf_on_admin(
                     break;
                 };
                 if !visited_cursors.insert(cursor.clone()) || pages.len() >= MAX_MRF_SUMMARY_PAGES {
-                    return Some(error_obs(
+                    return ClusterMrfOutcome::AdminV5(error_obs(
                         "RustFS Admin V5 MRF summary pagination exceeded page bound or repeated a cursor"
                             .to_string(),
                     ));
                 }
-                match transport
+                let page_transport = match build_deadline_transport(
+                    endpoint,
+                    region,
+                    credentials,
+                    deadline,
+                    "s3chaos-rustfs-mrf-liveness",
+                ) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        return ClusterMrfOutcome::AdminV5(error_obs(format!("{error:#}")));
+                    }
+                };
+                match page_transport
                     .request(
                         Method::GET,
                         ADMIN_MRF_SUMMARY_PATH,
@@ -447,14 +614,14 @@ async fn probe_mrf_on_admin(
                 {
                     Ok(next) if (200..300).contains(&next.status) => pages.push(next.body),
                     Ok(next) => {
-                        return Some(error_obs(format!(
+                        return ClusterMrfOutcome::AdminV5(error_obs(format!(
                             "RustFS Admin V5 MRF summary continuation failed: status={} request_id={}",
                             next.status,
                             next.request_id.as_deref().unwrap_or("unknown")
                         )));
                     }
                     Err(error) => {
-                        return Some(error_obs(format!(
+                        return ClusterMrfOutcome::AdminV5(error_obs(format!(
                             "RustFS Admin V5 MRF summary continuation failed: {error:#}"
                         )));
                     }
@@ -466,75 +633,246 @@ async fn probe_mrf_on_admin(
             } else {
                 required_pods
             };
-            return Some(SubsystemLivenessObservation::from_v5_mrf_summary_pages(
-                &page_slices,
-                required,
-            ));
+            return ClusterMrfOutcome::AdminV5(
+                SubsystemLivenessObservation::from_v5_mrf_summary_pages(&page_slices, required),
+            );
         }
         return match std::str::from_utf8(&first.body) {
-            Ok(text) => Some(evaluate_prometheus_mrf(
-                text,
-                required_servers,
-                required_pods,
-            )),
-            Err(error) => Some(error_obs(format!(
+            Ok(text) => classify_admin_prometheus_outcome(
+                evaluate_prometheus_mrf(text, required_servers, required_pods),
+                required_count,
+            ),
+            Err(error) => ClusterMrfOutcome::PrometheusComplete(error_obs(format!(
                 "RustFS MRF metrics body is not valid UTF-8: {error}"
             ))),
         };
     }
 
     if first.status != 404 {
-        return Some(error_obs(format!(
+        return ClusterMrfOutcome::AdminV5(error_obs(format!(
             "RustFS Admin V5 MRF summary failed: status={} request_id={}",
             first.status,
             first.request_id.as_deref().unwrap_or("unknown")
         )));
     }
 
-    match transport
+    let metrics_transport = match build_deadline_transport(
+        endpoint,
+        region,
+        credentials,
+        deadline,
+        "s3chaos-rustfs-metrics-liveness",
+    ) {
+        Ok(client) => client,
+        Err(error) => {
+            return ClusterMrfOutcome::PrometheusComplete(error_obs(format!("{error:#}")));
+        }
+    };
+
+    match metrics_transport
         .request(Method::GET, PROMETHEUS_METRICS_PATH, &[], Vec::new(), None)
         .await
     {
         Ok(metrics) if (200..300).contains(&metrics.status) => {
             match std::str::from_utf8(&metrics.body) {
-                Ok(text) => Some(evaluate_prometheus_mrf(
-                    text,
-                    required_servers,
-                    required_pods,
-                )),
-                Err(error) => Some(error_obs(format!(
+                Ok(text) => classify_admin_prometheus_outcome(
+                    evaluate_prometheus_mrf(text, required_servers, required_pods),
+                    required_count,
+                ),
+                Err(error) => ClusterMrfOutcome::PrometheusComplete(error_obs(format!(
                     "RustFS Prometheus metrics body is not valid UTF-8: {error}"
                 ))),
             }
         }
-        Ok(metrics) if metrics.status == 404 => None,
-        Ok(metrics) => Some(error_obs(format!(
+        Ok(metrics) if metrics.status == 404 => ClusterMrfOutcome::PrometheusNeedsPodScrapes(None),
+        Ok(metrics) => ClusterMrfOutcome::PrometheusComplete(error_obs(format!(
             "RustFS Prometheus metrics request failed: status={}",
             metrics.status
         ))),
-        Err(error) => Some(error_obs(format!(
+        Err(error) => ClusterMrfOutcome::PrometheusComplete(error_obs(format!(
             "RustFS Prometheus metrics request failed: {error:#}"
         ))),
     }
 }
 
-async fn probe_scanner_v5(transport: &RustfsAdminTransport) -> Option<String> {
+async fn probe_background_heal_v5(
+    transport: &RustfsAdminTransport,
+    expected_node_count: usize,
+) -> ProbeValue<bool> {
     match transport
-        .request(Method::GET, ADMIN_SCANNER_PATH, &[], Vec::new(), None)
+        .request(
+            Method::GET,
+            ADMIN_BACKGROUND_HEAL_PATH,
+            &[],
+            Vec::new(),
+            None,
+        )
         .await
     {
         Ok(resp) if (200..300).contains(&resp.status) => {
-            match serde_json::from_slice::<ScannerV5Envelope>(&resp.body) {
-                Ok(scanner) => Some(scanner.state.to_ascii_lowercase()),
-                Err(_) => Some("unavailable".to_string()),
+            let parsed: BackgroundHealV5Envelope = match serde_json::from_slice(&resp.body) {
+                Ok(body) => body,
+                Err(error) => {
+                    return ProbeValue::Failed(format!("decode Admin V5 backgroundHeal: {error}"));
+                }
+            };
+            let Ok(expected) = parsed.coverage.expected.parse::<usize>() else {
+                return ProbeValue::Failed(format!(
+                    "invalid backgroundHeal coverage.expected {:?}",
+                    parsed.coverage.expected
+                ));
+            };
+            let Ok(responded) = parsed.coverage.responded.parse::<usize>() else {
+                return ProbeValue::Failed(format!(
+                    "invalid backgroundHeal coverage.responded {:?}",
+                    parsed.coverage.responded
+                ));
+            };
+            let Ok(unknown) = parsed.coverage.unknown.parse::<usize>() else {
+                return ProbeValue::Failed(format!(
+                    "invalid backgroundHeal coverage.unknown {:?}",
+                    parsed.coverage.unknown
+                ));
+            };
+            if parsed.partial
+                || unknown != 0
+                || responded != expected
+                || (expected_node_count > 0 && expected != expected_node_count)
+            {
+                return ProbeValue::Failed(format!(
+                    "backgroundHeal cluster coverage incomplete (expected={expected} responded={responded} unknown={unknown} baseline_nodes={expected_node_count} partial={})",
+                    parsed.partial
+                ));
+            }
+            match parsed.state.as_str() {
+                "DISABLED" | "IDLE" | "ACTIVE" => ProbeValue::Observed(false),
+                "UNINITIALIZED" | "DEGRADED" => ProbeValue::Observed(true),
+                other => ProbeValue::Failed(format!(
+                    "unexpected Admin V5 backgroundHeal state {other:?}"
+                )),
             }
         }
-        Ok(resp) if matches!(resp.status, 404 | 501) => None,
-        Ok(_) | Err(_) => Some("unavailable".to_string()),
+        Ok(resp) if matches!(resp.status, 404 | 501) => ProbeValue::Unmounted,
+        Ok(resp) if matches!(resp.status, 401 | 403) => ProbeValue::Failed(format!(
+            "Admin V5 backgroundHeal probe unauthorized (status={})",
+            resp.status
+        )),
+        Ok(resp) => ProbeValue::Failed(format!(
+            "Admin V5 backgroundHeal probe failed (status={})",
+            resp.status
+        )),
+        Err(error) => {
+            ProbeValue::Failed(format!("Admin V5 backgroundHeal request failed: {error:#}"))
+        }
     }
 }
 
-async fn probe_pool_maintenance_v5(transport: &RustfsAdminTransport) -> Option<bool> {
+async fn probe_replication_metrics_v5(transport: &RustfsAdminTransport) -> ProbeValue<bool> {
+    match transport
+        .request(
+            Method::GET,
+            ADMIN_REPLICATION_METRICS_PATH,
+            &[],
+            Vec::new(),
+            None,
+        )
+        .await
+    {
+        Ok(resp) if (200..300).contains(&resp.status) => {
+            match serde_json::from_slice::<ReplicationMetricsV5Envelope>(&resp.body) {
+                Ok(parsed) if parsed.name == "replicationMetrics" => ProbeValue::Observed(false),
+                Ok(parsed) => ProbeValue::Failed(format!(
+                    "unexpected Admin V5 replicationMetrics resource name {:?}",
+                    parsed.name
+                )),
+                Err(error) => {
+                    ProbeValue::Failed(format!("decode Admin V5 replicationMetrics: {error}"))
+                }
+            }
+        }
+        Ok(resp) if resp.status == 503 => ProbeValue::Observed(true),
+        Ok(resp) if matches!(resp.status, 404 | 501) => ProbeValue::Unmounted,
+        Ok(resp) if matches!(resp.status, 401 | 403) => ProbeValue::Failed(format!(
+            "Admin V5 replicationMetrics probe unauthorized (status={})",
+            resp.status
+        )),
+        Ok(resp) => ProbeValue::Failed(format!(
+            "Admin V5 replicationMetrics probe failed (status={})",
+            resp.status
+        )),
+        Err(error) => ProbeValue::Failed(format!(
+            "Admin V5 replicationMetrics request failed: {error:#}"
+        )),
+    }
+}
+
+async fn probe_scanner_detail_v5(
+    transport: &RustfsAdminTransport,
+    pod_name: &str,
+) -> ProbeValue<(String, bool)> {
+    match transport
+        .request(
+            Method::GET,
+            ADMIN_SCANNER_PATH,
+            &[("view", "DETAIL")],
+            Vec::new(),
+            None,
+        )
+        .await
+    {
+        Ok(resp) if (200..300).contains(&resp.status) => {
+            match serde_json::from_slice::<ScannerDetailV5Envelope>(&resp.body) {
+                Ok(scanner) => {
+                    let cycle_state = if !scanner.enabled {
+                        "disabled".to_string()
+                    } else {
+                        scanner.cycle_recovery.state.trim().to_string()
+                    };
+                    if cycle_state.is_empty() {
+                        return ProbeValue::Failed(format!(
+                            "Pod {pod_name} scanner detail returned empty cycle_recovery.state"
+                        ));
+                    }
+                    let dirty_invalidated =
+                        scanner.dirty_journal_invalidated.unwrap_or_else(|| {
+                            scanner
+                                .metrics
+                                .as_ref()
+                                .and_then(|m| m.usage_publication.as_ref())
+                                .and_then(|u| u.class.as_deref())
+                                .is_some_and(|class| {
+                                    matches!(
+                                        class.trim().to_ascii_lowercase().as_str(),
+                                        "invalidated" | "corrupted" | "error"
+                                    )
+                                })
+                        });
+                    ProbeValue::Observed((cycle_state, dirty_invalidated))
+                }
+                Err(error) => ProbeValue::Failed(format!(
+                    "Pod {pod_name} decode Admin V5 scanner detail: {error}"
+                )),
+            }
+        }
+        Ok(resp) if matches!(resp.status, 404 | 501) => ProbeValue::Unmounted,
+        Ok(resp) if matches!(resp.status, 401 | 403) => ProbeValue::Failed(format!(
+            "Pod {pod_name} scanner detail probe unauthorized (status={})",
+            resp.status
+        )),
+        Ok(resp) => ProbeValue::Failed(format!(
+            "Pod {pod_name} scanner detail probe failed (status={})",
+            resp.status
+        )),
+        Err(error) => ProbeValue::Failed(format!(
+            "Pod {pod_name} scanner detail request failed: {error:#}"
+        )),
+    }
+}
+
+async fn probe_pool_maintenance_v5(
+    transport: &RustfsAdminTransport,
+    pod_name: &str,
+) -> ProbeValue<bool> {
     match transport
         .request(
             Method::GET,
@@ -547,84 +885,386 @@ async fn probe_pool_maintenance_v5(transport: &RustfsAdminTransport) -> Option<b
     {
         Ok(resp) if (200..300).contains(&resp.status) => {
             match serde_json::from_slice::<PoolMaintenanceV5Envelope>(&resp.body) {
-                Ok(maintenance) => Some(maintenance.pending_commit),
-                Err(_) => Some(true),
+                Ok(maintenance) => ProbeValue::Observed(maintenance.pending_commit),
+                Err(error) => ProbeValue::Failed(format!(
+                    "Pod {pod_name} decode Admin V5 poolMaintenance: {error}"
+                )),
             }
         }
-        Ok(resp) if matches!(resp.status, 404 | 501) => None,
-        Ok(_) | Err(_) => Some(true),
+        Ok(resp) if matches!(resp.status, 404 | 501) => ProbeValue::Unmounted,
+        Ok(resp) if matches!(resp.status, 401 | 403) => ProbeValue::Failed(format!(
+            "Pod {pod_name} poolMaintenance probe unauthorized (status={})",
+            resp.status
+        )),
+        Ok(resp) => ProbeValue::Failed(format!(
+            "Pod {pod_name} poolMaintenance probe failed (status={})",
+            resp.status
+        )),
+        Err(error) => ProbeValue::Failed(format!(
+            "Pod {pod_name} poolMaintenance request failed: {error:#}"
+        )),
     }
 }
 
-async fn probe_kms_v5(transport: &RustfsAdminTransport) -> Option<bool> {
+async fn probe_kms_v5(transport: &RustfsAdminTransport, pod_name: &str) -> ProbeValue<bool> {
     match transport
         .request(Method::GET, ADMIN_KMS_PATH, &[], Vec::new(), None)
         .await
     {
         Ok(resp) if (200..300).contains(&resp.status) => {
             match serde_json::from_slice::<KmsV5Envelope>(&resp.body) {
-                Ok(kms) => {
-                    Some(kms.state.eq_ignore_ascii_case("ERROR") || kms.healthy == Some(false))
+                Ok(kms) => ProbeValue::Observed(
+                    kms.state.eq_ignore_ascii_case("ERROR") || kms.healthy == Some(false),
+                ),
+                Err(error) => {
+                    ProbeValue::Failed(format!("Pod {pod_name} decode Admin V5 kms: {error}"))
                 }
-                Err(_) => Some(true),
             }
         }
-        Ok(resp) if matches!(resp.status, 403 | 404 | 501) => None,
-        Ok(_) | Err(_) => Some(true),
+        Ok(resp) if matches!(resp.status, 404 | 501) => ProbeValue::Unmounted,
+        Ok(resp) if matches!(resp.status, 401 | 403) => ProbeValue::Failed(format!(
+            "Pod {pod_name} KMS probe unauthorized (status={})",
+            resp.status
+        )),
+        Ok(resp) => ProbeValue::Failed(format!(
+            "Pod {pod_name} KMS probe failed (status={})",
+            resp.status
+        )),
+        Err(error) => ProbeValue::Failed(format!("Pod {pod_name} KMS request failed: {error:#}")),
     }
 }
 
-pub(crate) async fn read_admin_subsystem_liveness(
+async fn probe_audit_targets_v5(
+    transport: &RustfsAdminTransport,
+    pod_name: &str,
+) -> ProbeValue<bool> {
+    match transport
+        .request(
+            Method::GET,
+            ADMIN_AUDIT_TARGETS_PATH,
+            &[("includeModuleState", "true")],
+            Vec::new(),
+            None,
+        )
+        .await
+    {
+        Ok(resp) if (200..300).contains(&resp.status) => {
+            match serde_json::from_slice::<AuditTargetsV5Envelope>(&resp.body) {
+                Ok(audit) => {
+                    if let Some(module_status) = &audit.module_status
+                        && matches!(
+                            module_status.state.as_str(),
+                            "PERMISSION_DENIED" | "UNAVAILABLE"
+                        )
+                    {
+                        return ProbeValue::Failed(format!(
+                            "Pod {pod_name} audit moduleStatus is {}",
+                            module_status.state
+                        ));
+                    }
+                    let degraded = audit
+                        .audit_targets
+                        .iter()
+                        .any(|target| target.enabled && target.state.eq_ignore_ascii_case("ERROR"));
+                    ProbeValue::Observed(degraded)
+                }
+                Err(error) => ProbeValue::Failed(format!(
+                    "Pod {pod_name} decode Admin V5 auditTargets: {error}"
+                )),
+            }
+        }
+        Ok(resp) if matches!(resp.status, 404 | 501) => ProbeValue::Unmounted,
+        Ok(resp) if matches!(resp.status, 401 | 403) => ProbeValue::Failed(format!(
+            "Pod {pod_name} auditTargets probe unauthorized (status={})",
+            resp.status
+        )),
+        Ok(resp) => ProbeValue::Failed(format!(
+            "Pod {pod_name} auditTargets probe failed (status={})",
+            resp.status
+        )),
+        Err(error) => ProbeValue::Failed(format!(
+            "Pod {pod_name} auditTargets request failed: {error:#}"
+        )),
+    }
+}
+
+pub(crate) async fn read_cluster_subsystem_liveness(
     endpoint: &str,
     region: &str,
-    access_key: &str,
-    secret_key: &str,
+    credentials: (&str, &str),
     required_servers: &[String],
     required_pods: &[String],
-    timeout: Duration,
-) -> AdminSubsystemLiveness {
-    let transport = match RustfsAdminTransport::new(
+    deadline: Instant,
+) -> ClusterSubsystemLiveness {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return ClusterSubsystemLiveness {
+            mrf: ClusterMrfOutcome::AdminV5(SubsystemLivenessObservation {
+                mrf_checkpoint_readable: None,
+                mrf_observation_error: Some(
+                    "recovery deadline elapsed before cluster subsystem liveness probe".to_string(),
+                ),
+                ..SubsystemLivenessObservation::default()
+            }),
+            root_recovery_pending: ProbeValue::Failed(
+                "recovery deadline elapsed before backgroundHeal probe".to_string(),
+            ),
+            replication_startup_resync_pending: ProbeValue::Failed(
+                "recovery deadline elapsed before replicationMetrics probe".to_string(),
+            ),
+        };
+    }
+
+    let transport = match build_deadline_transport(
         endpoint,
         region,
-        access_key,
-        secret_key,
-        None,
+        credentials,
+        deadline,
         "s3chaos-rustfs-subsystem-liveness",
-    )
-    .and_then(|client| client.with_timeout(timeout))
-    {
+    ) {
         Ok(client) => client,
         Err(error) => {
-            return AdminSubsystemLiveness::Observed(SubsystemLivenessObservation {
-                mrf_checkpoint_readable: None,
-                mrf_observation_error: Some(format!(
-                    "construct RustFS subsystem liveness transport: {error:#}"
-                )),
-                ..SubsystemLivenessObservation::default()
-            });
+            let msg = format!("construct RustFS subsystem liveness transport: {error:#}");
+            return ClusterSubsystemLiveness {
+                mrf: ClusterMrfOutcome::AdminV5(SubsystemLivenessObservation {
+                    mrf_checkpoint_readable: None,
+                    mrf_observation_error: Some(msg.clone()),
+                    ..SubsystemLivenessObservation::default()
+                }),
+                root_recovery_pending: ProbeValue::Failed(msg.clone()),
+                replication_startup_resync_pending: ProbeValue::Failed(msg),
+            };
         }
     };
 
-    let (mrf, scanner_recovery_state, cutover_write_fence_active, kms_degraded) = tokio::join!(
-        probe_mrf_on_admin(&transport, required_servers, required_pods),
-        probe_scanner_v5(&transport),
-        probe_pool_maintenance_v5(&transport),
-        probe_kms_v5(&transport),
-    );
-
-    match mrf {
-        Some(mut observation) => {
-            observation.scanner_recovery_state = scanner_recovery_state;
-            observation.cutover_write_fence_active = cutover_write_fence_active;
-            observation.kms_degraded = kms_degraded;
-            AdminSubsystemLiveness::Observed(observation)
+    let expected_nodes = required_servers.len().max(required_pods.len());
+    match tokio::time::timeout(remaining, async {
+        tokio::join!(
+            probe_mrf_on_admin(
+                endpoint,
+                region,
+                credentials,
+                required_servers,
+                required_pods,
+                deadline
+            ),
+            probe_background_heal_v5(&transport, expected_nodes),
+            probe_replication_metrics_v5(&transport),
+        )
+    })
+    .await
+    {
+        Ok((mrf, root_recovery_pending, replication_startup_resync_pending)) => {
+            ClusterSubsystemLiveness {
+                mrf,
+                root_recovery_pending,
+                replication_startup_resync_pending,
+            }
         }
-        None => AdminSubsystemLiveness::MrfNotExposedOnAdmin {
-            scanner_recovery_state,
-            kms_degraded,
-            cutover_write_fence_active,
+        Err(_) => ClusterSubsystemLiveness {
+            mrf: ClusterMrfOutcome::AdminV5(SubsystemLivenessObservation {
+                mrf_checkpoint_readable: None,
+                mrf_observation_error: Some(
+                    "cluster subsystem liveness probe timed out at recovery deadline".to_string(),
+                ),
+                ..SubsystemLivenessObservation::default()
+            }),
+            root_recovery_pending: ProbeValue::Failed(
+                "backgroundHeal probe timed out at recovery deadline".to_string(),
+            ),
+            replication_startup_resync_pending: ProbeValue::Failed(
+                "replicationMetrics probe timed out at recovery deadline".to_string(),
+            ),
         },
     }
+}
+
+pub(crate) async fn read_pod_node_local_liveness(
+    pod_name: &str,
+    pod_admin_endpoint: &str,
+    region: &str,
+    credentials: (&str, &str),
+    deadline: Instant,
+) -> PodNodeLocalLiveness {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        let msg = format!("Pod {pod_name} node-local liveness probe deadline elapsed");
+        return PodNodeLocalLiveness {
+            pod_name: pod_name.to_string(),
+            scanner_detail: ProbeValue::Failed(msg.clone()),
+            kms_degraded: ProbeValue::Failed(msg.clone()),
+            cutover_write_fence_active: ProbeValue::Failed(msg.clone()),
+            audit_degraded: ProbeValue::Failed(msg),
+        };
+    }
+
+    let transport = match build_deadline_transport(
+        pod_admin_endpoint,
+        region,
+        credentials,
+        deadline,
+        "s3chaos-rustfs-pod-liveness",
+    ) {
+        Ok(client) => client,
+        Err(error) => {
+            let msg = format!("Pod {pod_name} build admin transport failed: {error:#}");
+            return PodNodeLocalLiveness {
+                pod_name: pod_name.to_string(),
+                scanner_detail: ProbeValue::Failed(msg.clone()),
+                kms_degraded: ProbeValue::Failed(msg.clone()),
+                cutover_write_fence_active: ProbeValue::Failed(msg.clone()),
+                audit_degraded: ProbeValue::Failed(msg),
+            };
+        }
+    };
+
+    match tokio::time::timeout(remaining, async {
+        tokio::join!(
+            probe_scanner_detail_v5(&transport, pod_name),
+            probe_kms_v5(&transport, pod_name),
+            probe_pool_maintenance_v5(&transport, pod_name),
+            probe_audit_targets_v5(&transport, pod_name),
+        )
+    })
+    .await
+    {
+        Ok((scanner_detail, kms_degraded, cutover_write_fence_active, audit_degraded)) => {
+            PodNodeLocalLiveness {
+                pod_name: pod_name.to_string(),
+                scanner_detail,
+                kms_degraded,
+                cutover_write_fence_active,
+                audit_degraded,
+            }
+        }
+        Err(_) => {
+            let msg =
+                format!("Pod {pod_name} node-local liveness probe timed out at recovery deadline");
+            PodNodeLocalLiveness {
+                pod_name: pod_name.to_string(),
+                scanner_detail: ProbeValue::Failed(msg.clone()),
+                kms_degraded: ProbeValue::Failed(msg.clone()),
+                cutover_write_fence_active: ProbeValue::Failed(msg.clone()),
+                audit_degraded: ProbeValue::Failed(msg),
+            }
+        }
+    }
+}
+
+pub(crate) fn aggregate_v5_pod_liveness(
+    observation: &mut SubsystemLivenessObservation,
+    pod_reports: Vec<PodNodeLocalLiveness>,
+    expected_pod_count: usize,
+) {
+    let mut errors = BTreeSet::new();
+    for existing in observation.observation_errors.drain(..) {
+        errors.insert(existing);
+    }
+
+    if expected_pod_count == 0 || pod_reports.len() != expected_pod_count {
+        errors.insert(format!(
+            "incomplete per-Pod Admin V5 liveness coverage ({}/{} Pods probed)",
+            pod_reports.len(),
+            expected_pod_count
+        ));
+    }
+
+    let mut scanner_states = Vec::new();
+    let mut dirty_flags = Vec::new();
+    let mut kms_flags = Vec::new();
+    let mut fence_flags = Vec::new();
+    let mut audit_flags = Vec::new();
+
+    for report in pod_reports {
+        let pod = report.pod_name;
+        match report.scanner_detail {
+            ProbeValue::Observed((state, dirty)) => {
+                scanner_states.push((pod.clone(), state));
+                dirty_flags.push(dirty);
+            }
+            ProbeValue::Unmounted => {
+                errors.insert(format!(
+                    "Pod {pod} required Admin V5 scanner?view=DETAIL endpoint unavailable"
+                ));
+            }
+            ProbeValue::Failed(err) => {
+                errors.insert(err);
+            }
+        }
+        match report.kms_degraded {
+            ProbeValue::Observed(flag) => kms_flags.push(flag),
+            ProbeValue::Unmounted => {
+                errors.insert(format!(
+                    "Pod {pod} required Admin V5 kms endpoint unavailable"
+                ));
+            }
+            ProbeValue::Failed(err) => {
+                errors.insert(err);
+            }
+        }
+        match report.cutover_write_fence_active {
+            ProbeValue::Observed(flag) => fence_flags.push(flag),
+            ProbeValue::Unmounted => {
+                errors.insert(format!(
+                    "Pod {pod} required Admin V5 poolMaintenance endpoint unavailable"
+                ));
+            }
+            ProbeValue::Failed(err) => {
+                errors.insert(err);
+            }
+        }
+        match report.audit_degraded {
+            ProbeValue::Observed(flag) => audit_flags.push(flag),
+            ProbeValue::Unmounted => {
+                errors.insert(format!(
+                    "Pod {pod} required Admin V5 auditTargets endpoint unavailable"
+                ));
+            }
+            ProbeValue::Failed(err) => {
+                errors.insert(err);
+            }
+        }
+    }
+
+    let complete = expected_pod_count > 0;
+    if let Some((_, unhealthy)) = scanner_states
+        .iter()
+        .find(|(_, state)| is_unhealthy_scanner_cycle_recovery_state(state))
+    {
+        observation.scanner_recovery_state = Some(unhealthy.clone());
+    } else if complete && scanner_states.len() == expected_pod_count {
+        let all_disabled = scanner_states
+            .iter()
+            .all(|(_, state)| state.eq_ignore_ascii_case("disabled"));
+        observation.scanner_recovery_state =
+            Some(if all_disabled { "disabled" } else { "healthy" }.to_string());
+    }
+
+    if dirty_flags.iter().any(|flag| *flag) {
+        observation.dirty_journal_invalidated = Some(true);
+    } else if complete && dirty_flags.len() == expected_pod_count {
+        observation.dirty_journal_invalidated = Some(false);
+    }
+
+    if kms_flags.iter().any(|flag| *flag) {
+        observation.kms_degraded = Some(true);
+    } else if complete && kms_flags.len() == expected_pod_count {
+        observation.kms_degraded = Some(false);
+    }
+
+    if fence_flags.iter().any(|flag| *flag) {
+        observation.cutover_write_fence_active = Some(true);
+    } else if complete && fence_flags.len() == expected_pod_count {
+        observation.cutover_write_fence_active = Some(false);
+    }
+
+    if audit_flags.iter().any(|flag| *flag) {
+        observation.audit_degraded = Some(true);
+    } else if complete && audit_flags.len() == expected_pod_count {
+        observation.audit_degraded = Some(false);
+    }
+
+    observation.observation_errors = errors.into_iter().collect();
 }
 
 fn sign_request(
