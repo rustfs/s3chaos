@@ -333,29 +333,33 @@ def owned_destination(client, target, *, lock=False):
         target['cleanup'] = 'passed'
 
 
+def registration_origin(endpoints, destination):
+    origin = os.environ.get('S3CHAOS_RUSTFS_ADMIN_ENDPOINT')
+    if not origin:
+        require(endpoints[0] == 'http://127.0.0.1:9000', 'set S3CHAOS_RUSTFS_ADMIN_ENDPOINT for the source cluster')
+        origin = 'http://127.0.0.1:9001'
+    origin, = origins([origin], count=1)
+    data = origins([*endpoints, destination], count=len(endpoints)+1)
+    require(origin not in data and safe_registration(origin),
+            'registration requires a separate HTTPS or loopback management listener')
+    return origin
+
+
 def register(flow, target, client):
-    import requests
-    from botocore.auth import S3SigV4Auth
-    from botocore.awsrequest import AWSRequest
-    from botocore.credentials import Credentials
-    endpoint = urlsplit(client.meta.endpoint_url)
-    url = flow.endpoints[0] + '/rustfs/admin/v3/set-remote-target?bucket=' + flow.bucket
-    body = json.dumps({'endpoint': endpoint.netloc, 'targetbucket': target['bucket'],
-                       'secure': endpoint.scheme == 'https', 'type': 'replication',
-                       'credentials': {'accessKey': os.environ['S3CHAOS_REPLICA_ACCESS_KEY_ID'],
-                                       'secretKey': os.environ['S3CHAOS_REPLICA_SECRET_ACCESS_KEY']}}).encode()
-    request = AWSRequest(method='PUT', url=url, data=body, headers={'Content-Type': 'application/json'})
-    credentials = Credentials(os.environ['AWS_ACCESS_KEY_ID'], os.environ['AWS_SECRET_ACCESS_KEY'],
-                              os.getenv('AWS_SESSION_TOKEN'))
-    S3SigV4Auth(credentials, 's3', client.meta.region_name).add_auth(request)
-    require(safe_registration(url), 'registration requires HTTPS or a loopback node')
-    with requests.Session() as session:
-        session.trust_env = False
-        with session.put(url, headers=dict(request.headers), data=body, timeout=20, allow_redirects=False) as response:
-            require(response.status_code == 200, f'remote registration failed HTTP {response.status_code}')
-            arn = response.json()
-            require(valid_arn(arn, target['bucket']), 'unexpected destination ARN')
-            target.update(arn=arn, http=response.status_code)
+    from protocol.oidc.access import signed
+    origin = registration_origin(flow.endpoints, client.meta.endpoint_url)
+    collection = f'buckets/{flow.bucket}/replicationTargets'
+    path = '/rustfs/admin/v5/' + collection
+    payload = {'source': {'provider': 'S3', 'endpoint': client.meta.endpoint_url.rstrip('/'), 'bucket': target['bucket']},
+               'credentials': {'accessKey': os.environ['S3CHAOS_REPLICA_ACCESS_KEY_ID'],
+                               'secretKey': os.environ['S3CHAOS_REPLICA_SECRET_ACCESS_KEY']}}
+    with signed(origin, client.meta.region_name, 'POST', path, payload=payload) as response:
+        require(response.status_code == 200, f'remote registration failed HTTP {response.status_code}')
+        reply = response.json()
+        arn = reply.get('arn')
+        require(valid_arn(arn, target['bucket']) and reply.get('name') == f'{collection}/{arn}',
+                'unexpected destination or replication target')
+        target.update(arn=arn, http=response.status_code)
 
 
 def replica(flow, client, target, key, identity, body, receipt):

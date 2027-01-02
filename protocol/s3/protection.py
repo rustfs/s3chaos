@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+import re
 import time
 
 from protocol.cross_node import OWNER, require
@@ -28,7 +29,7 @@ def private(args, result):
             yield host
         return
     settings = {'kms-cycle': config, 'expiry-races': expiry_races.SETTINGS}.get(args.case, SCANNER)
-    with restart.private(args, result, settings) as host:
+    with restart.private(args, result, settings, management=args.case in ('account-cycle', 'kms-cycle')) as host:
         yield host
 
 
@@ -40,30 +41,54 @@ def reboot(flow):
         require(flow.row['boundary'] == flow.row['request_start'] + flow.count, 'wrong restart boundary')
 
 
-def control(flow, action):
-    """Change only the KMS attached to the temporary loopback process."""
-    endpoint = flow.endpoints[0]
-    path = '/rustfs/admin/v3/kms/' + action
-    state = {'stop': 'Configured', 'start': 'Running'}[action]
+def kms_request(flow, method, action, expected, etag=None):
+    path = '/rustfs/admin/v5/kms' + (':' + action if action else '')
     if flow.calls is None:
         from protocol.oidc.access import signed
 
-        require(endpoint == 'http://' + flow.host.address and flow.host.child.poll() is None, 'missing private server')
-        event = {'endpoint': endpoint, 'method': 'POST', 'path': path, 'sent_ns': time.monotonic_ns()}
+        require(flow.endpoints == ['http://' + flow.host.address] and flow.host.child.poll() is None,
+                'missing private server')
+        endpoint = 'http://' + flow.host.settings['RUSTFS_CONSOLE_ADDRESS']
+        require(re.fullmatch(r'http://127\.0\.0\.1:[1-9][0-9]{0,4}', endpoint) and endpoint not in flow.endpoints,
+                'missing private management listener')
+        flow.row.setdefault('kms_admin', endpoint)
+        payload = {'etag': etag} if etag else None
+        event = dict(endpoint=endpoint, method=method, path=path, expected_revision=etag, sent_ns=time.monotonic_ns())
         flow.row.setdefault('probes', []).append(event)
-        with signed(endpoint, flow.region, 'POST', path) as reply:
+        with signed(endpoint, flow.region, method, path, payload=payload) as reply:
             event.update(finished_ns=time.monotonic_ns(), http_status=reply.status_code,
                          signed=reply.request.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 '))
             require(reply.status_code == 200, f'KMS {action} failed with HTTP {reply.status_code}')
             result = reply.json()
-            event.update(success=result['success'], status=result['status'])
+            event.update(resource=result['name'], status=result['state'], etag=result['etag'])
     else:
         event = next(flow.probes)
-    require(event['endpoint'] == endpoint and event['path'] == path and event['method'] == 'POST'
-            and event['signed'] is True and event['http_status'] == 200 and event['success'] is True
-            and event['status'] == state and flow.previous <= event['sent_ns'] < event['finished_ns'],
-            f'KMS {action} did not enter {state}')
+    endpoint = flow.row['kms_admin']
+    require(re.fullmatch(r'http://127\.0\.0\.1:[1-9][0-9]{0,4}', endpoint) and endpoint not in flow.endpoints
+            and event['endpoint'] == endpoint and event['path'] == path and event['method'] == method
+            and event['signed'] is True and event['http_status'] == 200 and event['resource'] == 'kms'
+            and event['expected_revision'] == etag and re.fullmatch(r'"[a-f0-9]{64}"', event['etag'])
+            and event['status'] == expected and flow.previous <= event['sent_ns'] < event['finished_ns'],
+            f'KMS {action} did not reach {expected}')
     flow.previous = event['finished_ns']
+    return event['etag']
+
+
+def control(flow, action):
+    """Change only the KMS attached to the temporary loopback process."""
+    if flow.calls is not None and 'kms_admin' not in getattr(flow, 'row', {}):
+        # Replay only. A historical probe recorded the transition in one request.
+        event = next(flow.probes)
+        state = {'stop': 'Configured', 'start': 'Running'}[action]
+        require(event['endpoint'] == flow.endpoints[0] and event['path'] == '/rustfs/admin/v3/kms/' + action
+                and event['method'] == 'POST' and event['signed'] is True and event['http_status'] == 200
+                and event['success'] is True and event['status'] == state
+                and flow.previous <= event['sent_ns'] < event['finished_ns'], 'invalid historical KMS transition')
+        flow.previous = event['finished_ns']
+        return
+    expected = {'stop': 'CONFIGURED', 'start': 'RUNNING'}[action]
+    etag = kms_request(flow, 'GET', '', 'RUNNING') if action == 'stop' else None
+    kms_request(flow, 'POST', action, expected, etag)
 
 
 def default_key(flow, key_id):

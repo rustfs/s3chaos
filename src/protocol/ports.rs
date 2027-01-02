@@ -123,7 +123,7 @@ impl ProtocolAdminError {
     pub fn is_not_found(&self) -> bool {
         matches!(
             self.code.as_str(),
-            "NoSuchUser" | "NoSuchGroup" | "NoSuchPolicy" | "NoSuchEntity"
+            "NOT_FOUND" | "NoSuchUser" | "NoSuchGroup" | "NoSuchPolicy" | "NoSuchEntity"
         )
     }
 

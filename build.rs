@@ -17,7 +17,12 @@ use std::{env, fs, path::Path, process::Command};
 fn main() {
     let root = env::var("CARGO_MANIFEST_DIR").expect("manifest directory");
     let mut files = Vec::new();
-    for directory in ["fault/examples", "protocol/examples", "protocol/mint"] {
+    for directory in [
+        "fault/examples",
+        "suites/express",
+        "protocol/examples",
+        "protocol/mint",
+    ] {
         println!("cargo:rerun-if-changed={directory}");
         for entry in fs::read_dir(Path::new(&root).join(directory)).expect("bundled directory") {
             let path = entry.expect("bundled entry").path();

@@ -45,7 +45,7 @@ def archive(failed_phase=None, *, collected=True):
                 server.offset = seconds+1
 
         def signed(endpoint, region, method, path, payload):
-            quotas.offset = host.offset if path.endswith(NEW) else 0
+            quotas.offset = host.offset if path.split("/")[-2] == NEW else 0
             return quotas.signed(endpoint, region, method, path, payload)
 
         files = [dict(slot=i, key=f"{NEW}/.rustfs-table/{DATASET}/dataset/data/abc.lance", size=512) for i in range(4)]

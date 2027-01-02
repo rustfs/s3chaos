@@ -45,14 +45,17 @@ def signed(endpoint, region, method, path, *, payload=None, query=None, actor=No
         return http.request(method, url, data=data, headers=dict(req.headers), timeout=(5, 20), allow_redirects=False)
 
 
-def admin(state, method, action, query, payload=None):
-    reply = signed(state['endpoints'][0], state['region'], method, '/rustfs/admin/v3/' + action,
-                   query=query, payload=payload)
-    require(reply.status_code == 200, f'admin {action}: {http_observation(reply)}')
+def admin(state, method, resource, query=None, payload=None):
+    with signed(state['management'][0], state['region'], method, '/rustfs/admin/v5/' + resource,
+                query=query, payload=payload) as reply:
+        require(reply.status_code == 200, f'admin {resource}: {http_observation(reply)}')
+        return reply.json() if reply.content else {}
 
 
 def revoke(state, issuer, subject):
-    admin(state, 'POST', 'revoke-tokens/openid', {'user': principal(issuer, subject), 'fullRevoke': 'true'})
+    parent = principal(issuer, subject)
+    receipt = admin(state, 'POST', 'accessKeys:revokeSessions', payload={'provider': 'openid', 'parent': parent})
+    require(receipt['revokedCount'].isdecimal(), 'invalid STS revocation receipt')
 
 
 def policy(state, writable):
@@ -80,12 +83,25 @@ def policy(state, writable):
 
 
 def set_policy(state, name, writable):
-    admin(state, 'PUT', 'add-canned-policy', {'name': name}, policy(state, writable))
+    resource = 'policies/' + name
+    revisions = state.setdefault('policy_revisions', {})
+    body = {'document': policy(state, writable)}
+    if name in revisions:
+        body.update(name=resource, etag=revisions[name])
+        result = admin(state, 'PATCH', resource, {'updateMask': 'document'}, body)
+    else:
+        result = admin(state, 'POST', 'policies', {'policyId': name}, body)
+    require(result['name'] == resource and result['etag'], 'missing policy revision')
+    revisions[name] = result['etag']
+
+
+def remove_policy(state, name):
+    admin(state, 'DELETE', 'policies/' + name, {'etag': state['policy_revisions'][name]})
 
 
 def add_policy(stack, state, name, writable):
     set_policy(state, name, writable)
-    stack.callback(admin, state, 'DELETE', 'remove-canned-policy', {'name': name})
+    stack.callback(remove_policy, state, name)
     return name
 
 

@@ -5,6 +5,7 @@ import random
 import sys
 import time
 
+from protocol import bucket_quota
 from . import activity, expiration, quota, recovery, storage
 from .concurrency import BASE, KEYS, READ, snapshot
 from .qualification import require
@@ -75,7 +76,7 @@ def verify_rows(a, label, target, rows):
 
 def exercise(a, host=None):
     if host:
-        host.start(PHASES[0], settings_override=quota.SETTINGS)
+        bucket_quota.start(host, a.data, PHASES[0], quota.SETTINGS)
     else:
         verify(a.data["processes"][0]["request_start"] == 0)
 
@@ -108,7 +109,7 @@ def exercise(a, host=None):
             require(not sample(a, host, "protected", physical, dataset), "Deleted files disappeared prematurely")
             expiration.wait(a, host, "victim-absent", AGE)
             if host:
-                host.start(PHASES[1], settings_override=quota.SETTINGS)
+                bucket_quota.start(host, a.data, PHASES[1], quota.SETTINGS)
             else:
                 second = a.data["processes"][1]
                 verify(second["request_start"] == len(a.data["requests"])-len(a.trace.pending))

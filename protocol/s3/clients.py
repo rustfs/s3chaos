@@ -1,6 +1,11 @@
 """SDK and command-line interoperability with an independent boto3 readback."""
 
+import base64
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -36,11 +41,13 @@ def presign(nodes, args, check):
     import requests
     first = nodes[0]
 
-    def request(method, url, code, **options):
+    def request(method, url, code, *, metadata=None, **options):
         start = monotonic_ns()
         record = {'operation_id': uuid4().hex, 'operation': 'presigned', 'endpoint': first.endpoint,
                   'started_at': now(), 'method': method, 'path': urlsplit(url).path,
                   'expected_status': [code], 'outcome': 'unknown', 'retries': 0}
+        if metadata:
+            record.update(metadata)
         try:
             require(urlsplit(url).netloc == urlsplit(first.endpoint).netloc, 'unexpected presigned URL origin')
             if method in ('POST', 'PUT'):
@@ -70,6 +77,52 @@ def presign(nodes, args, check):
                                                      Fields={'success_action_status': '204'},
                                                      Conditions=[{'success_action_status': '204'}])
         request('POST', post['url'], 204, data=post['fields'], files={'file': ('upload.txt', body)})
+        read(nodes[-1].call('get_object', Key=key), body)
+    with check('presign/post-aged') as evidence:
+        # Regression (rustfs/rustfs#10856): a SigV4 POST form signed >15m ago with an unexpired
+        # policy must still upload on node 0 and be readable on peer node -1.
+        key, body = 'form/aged-upload.txt', b'aged form payload'
+        creds = first.client._request_signer._credentials.get_frozen_credentials()
+        signed_at = datetime.now(timezone.utc) - timedelta(minutes=30)
+        amz_date = signed_at.strftime('%Y%m%dT%H%M%SZ')
+        signed_iso = signed_at.strftime('%Y-%m-%dT%H:%M:%SZ')
+        expiration = (signed_at + timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        day = amz_date[:8]
+        credential = f'{creds.access_key}/{day}/{args.region}/s3/aws4_request'
+        conditions = [
+            {'bucket': first.bucket},
+            {'key': key},
+            {'success_action_status': '204'},
+            {'x-amz-algorithm': 'AWS4-HMAC-SHA256'},
+            {'x-amz-credential': credential},
+            {'x-amz-date': amz_date},
+        ]
+        if creds.token:
+            conditions.append({'x-amz-security-token': creds.token})
+        policy_doc = {
+            'expiration': expiration,
+            'conditions': conditions,
+        }
+        policy_b64 = base64.b64encode(json.dumps(policy_doc, separators=(',', ':')).encode('utf-8')).decode('ascii')
+        signing_key = ('AWS4' + creds.secret_key).encode('utf-8')
+        for part in (day, args.region, 's3', 'aws4_request'):
+            signing_key = hmac.new(signing_key, part.encode('utf-8'), hashlib.sha256).digest()
+        signature = hmac.new(signing_key, policy_b64.encode('ascii'), hashlib.sha256).hexdigest()
+        fields = {
+            'key': key,
+            'success_action_status': '204',
+            'policy': policy_b64,
+            'x-amz-algorithm': 'AWS4-HMAC-SHA256',
+            'x-amz-credential': credential,
+            'x-amz-date': amz_date,
+            'x-amz-signature': signature,
+        }
+        if creds.token:
+            fields['x-amz-security-token'] = creds.token
+        meta = {'key': key, 'signed_at': signed_iso, 'policy_expiration': expiration}
+        evidence.update(meta)
+        request('POST', f'{first.endpoint}/{first.bucket}', 204, metadata=meta,
+                data=fields, files={'file': ('aged-upload.txt', body)})
         read(nodes[-1].call('get_object', Key=key), body)
 
 

@@ -1,0 +1,40 @@
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: FaultSuite
+metadata:
+  name: rustfs-express-unversioned-bitrot
+budgets:
+  maxDuration: 90m
+  stopOnFirstFailure: true
+  continueOnSeverities: []
+  maxClientDisruptions: 256
+  recoveryStableWindowSeconds: 60
+observability:
+  chaosDashboard: disabled
+artifacts:
+  required: strict
+workloadProfiles:
+  express-bitrot:
+    objects: 96
+    concurrency: 8
+    payloadDistribution:
+      - sizeBytes: 0
+        weight: 10
+      - sizeBytes: 4096
+        weight: 40
+      - sizeBytes: 8388608
+        weight: 50
+scenarios:
+  - name: express-unversioned-bitrot
+    repetitions: 1
+    faultDuration: 60s
+    workloadProfile: express-bitrot
+    params:
+      kind: express
+      backend: ssh_spot
+      zoneId: use1-az4
+      region: us-east-1
+      domain: rustfs.local
+      encryptionVariants:
+        - sse-s3
+        - sse-kms
+      spotLeaseSeconds: 600

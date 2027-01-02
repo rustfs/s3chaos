@@ -8,6 +8,7 @@ import re
 import sys
 import time
 
+from protocol import bucket_quota
 from . import activity, expiration, recovery
 from .concurrency import BASE, KEYS, READ, REPLACE, snapshot
 from .interruptions import volumes
@@ -24,27 +25,33 @@ SETTINGS = {"RUSTFS_QUOTA_V2": "true", "RUSTFS_SCANNER_CYCLE": "2",
             "RUSTFS_SCANNER_START_DELAY_SECS": "0", "RUSTFS_S3VECTORS_MAINTENANCE_ENABLE": "on"}
 
 
-def admin(a, host, label, bucket, method, resource="quota", payload=None):
-    path = f"/rustfs/admin/v3/{resource}/{bucket}"
+def admin(a, host, label, bucket, method, resource="quota", *, etag=None, limit=None):
+    stats = resource == "quota-stats"
+    historical = host is None and "quota_admin" not in a.data
+    if historical:
+        endpoint = a.endpoints[0]
+        path = f"/rustfs/admin/v3/{resource}/{bucket}"
+        payload = dict(quota=limit, quota_type="HARD", reservation_protocol=2) if method == "PUT" else None
+    else:
+        endpoint = bucket_quota.listener(a.data["quota_admin"], a.endpoints)
+        path, payload = bucket_quota.request(bucket, method, stats=stats, etag=etag, limit=limit, protocol=2)
     body = b"" if payload is None else json.dumps(payload).encode()
-    request = dict(node=a.endpoints[0], method=method, path=path, body_sha256=hashlib.sha256(body).hexdigest())
+    request = dict(node=endpoint, method=method, path=path, body_sha256=hashlib.sha256(body).hexdigest())
     if host:
         from protocol.oidc.access import signed
-        fields = (("bucket", "quota", "quota_type", "reservation_protocol") if resource == "quota"
-                  else ("bucket", "quota_limit", "current_usage", "remaining_quota"))
         calls = []
         a.data["checks"][label] = dict(status="failed", result=calls)
         for attempt in range(61):
             event = dict(request, sent_ns=time.time_ns())
-            with signed(a.endpoints[0], recovery.REGION, method, path, payload=payload) as response:
+            with signed(endpoint, recovery.REGION, method, path, payload=payload) as response:
                 raw = response.request
-                require(raw.url == a.endpoints[0]+path and raw.method == method and (raw.body or b"") == body
+                require(raw.url == endpoint+path and raw.method == method and (raw.body or b"") == body
                         and raw.headers["Authorization"].startswith("AWS4-HMAC-SHA256 "), "Invalid signed quota request")
                 event.update(finished_ns=time.time_ns(), http_status=response.status_code)
                 calls.append(event)
                 if response.status_code == 200:
                     reply = response.json()
-                    event["response"] = {key: reply[key] for key in fields if key in reply}
+                    event["response"] = bucket_quota.observe(reply, bucket, stats)
                     break
                 require(response.status_code == 503, "Unexpected quota admin error", phase=label, http=response.status_code)
             time.sleep(1)
@@ -57,16 +64,25 @@ def admin(a, host, label, bucket, method, resource="quota", payload=None):
             a.trace.end = event["finished_ns"]
     require(calls[-1]["http_status"] == 200, "Quota service did not become available", phase=label)
     response = calls[-1]["response"]
-    verify(response["bucket"] == bucket)
+    if historical:
+        verify(response["bucket"] == bucket)
+    else:
+        bucket_quota.verify(response, bucket, stats)
     expiration.save(a, label, calls)
     return response
 
 
 def limit(a, host, label, bucket, value):
-    payload = dict(quota=value, quota_type="HARD", reservation_protocol=2) if value is not None else None
-    for method in ("PUT" if value is not None else "DELETE", "GET"):
-        row = admin(a, host, label+"-"+method, bucket, method, payload=payload if method == "PUT" else None)
-        require(row["quota"] == value and row["quota_type"] == "HARD"
+    historical = host is None and "quota_admin" not in a.data
+    if historical:
+        etag = None
+        method = "PUT" if value is not None else "DELETE"
+    else:
+        etag = admin(a, host, label+"-before", bucket, "GET")["etag"]
+        method = "PATCH" if value is not None else "POST"
+    mutation = admin(a, host, label+"-"+method, bucket, method, etag=etag, limit=value)
+    for row in (mutation, admin(a, host, label+"-GET", bucket, "GET")):
+        require(row["quota"] == value and row["quota_type"] == ("UNLIMITED" if value is None and not historical else "HARD")
                 and (value is None or row["reservation_protocol"] == 2), "Incorrect hard quota or protocol", phase=label)
 
 
@@ -136,7 +152,7 @@ def observe_release(a, host, physical, target):
 
 def exercise(a, host=None):
     if host:
-        host.start("quota", settings_override=SETTINGS)
+        bucket_quota.start(host, a.data, "quota", SETTINGS)
         setting = os.getenv(OPTION, "0")
         require(setting in ("0", "1"), "Expected 0 or 1 for the quota release observation")
         a.data["observe_release"] = setting == "1"

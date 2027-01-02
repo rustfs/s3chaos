@@ -26,6 +26,27 @@ class ProtectionTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(SmokeFailure):
                 check(**change)
 
+    def test_v5_stop_is_bound_to_the_running_service(self):
+        endpoint = 'http://127.0.0.1:9090'
+        revision = '"' + 'a' * 64 + '"'
+        read = dict(endpoint=endpoint, path='/rustfs/admin/v5/kms', method='GET', status='RUNNING',
+                    signed=True, http_status=200, resource='kms', sent_ns=6, finished_ns=9,
+                    expected_revision=None, etag=revision)
+        probe = dict(read, method='POST', path='/rustfs/admin/v5/kms:stop', expected_revision=revision,
+                     status='CONFIGURED', sent_ns=10, finished_ns=20, etag='"' + 'b' * 64 + '"')
+
+        def check(**changes):
+            flow = SimpleNamespace(endpoints=['http://127.0.0.1:9000'], row={'kms_admin': endpoint},
+                                   calls=[], previous=5, probes=iter([read, dict(probe, **changes)]))
+            protection.control(flow, 'stop')
+            self.assertEqual(flow.previous, 20)
+
+        check()
+        for change in (dict(status='RUNNING'), dict(signed=False), dict(resource='other'), dict(sent_ns=2),
+                       dict(expected_revision=None), dict(endpoint='http://127.0.0.1:9000')):
+            with self.subTest(change=change), self.assertRaises(SmokeFailure):
+                check(**change)
+
     def test_kms_version_must_use_the_expected_key(self):
         reply = dict(VersionId='v1', ContentLength=5, ServerSideEncryption='aws:kms', kms_id_sha256=checksum(b'first'))
         flow = Mock()

@@ -155,10 +155,6 @@ def prerequisites(case):
         if key not in missing and (key.startswith("NODE_") or key in ("S3CHAOS_ENDPOINT", "S3CHAOS_REPLICA_ENDPOINT", override)):
             try:
                 addr = urlsplit(os.environ[key])
-                if key == "NODE_1" and "S3CHAOS_REPLICA_ENDPOINT" in required:
-                    from protocol.s3.remote import safe_registration
-                    if not safe_registration(os.environ[key]):
-                        missing.append(key)
                 origin = (addr.scheme, addr.hostname, addr.port or (443 if addr.scheme == "https" else 80))
                 if case["id"] == "tables-operators" or case["id"].removeprefix("tables-") in TABLE_WORKERS:
                     origin = origin[1:]
@@ -171,6 +167,17 @@ def prerequisites(case):
                     nodes.add(origin)
             except ValueError:
                 missing.append(key)
+    if not missing and (case["id"].startswith("s3-replication-") or case["id"] == "s3-quota-cycle"):
+        from protocol.cross_node import SmokeFailure, origins
+        from protocol.s3 import quota, remote
+        try:
+            endpoints = origins([os.environ[f"NODE_{i}"] for i in range(1, 5)])
+            if case["id"] == "s3-quota-cycle":
+                quota.management_origin(endpoints)
+            else:
+                remote.registration_origin(endpoints, os.environ["S3CHAOS_REPLICA_ENDPOINT"])
+        except (SmokeFailure, ValueError):
+            missing.append("S3CHAOS_RUSTFS_ADMIN_ENDPOINT")
     return missing
 
 
@@ -294,6 +301,9 @@ def complete(case, data, history, *, scheduled=True, root=None):
                 and all(r["request_id"] and r["retries"] == 0 and r["http_status"] in r["expected_status"]
                         and r["outcome"] in ("rejected", "acknowledged") for r in history))
     # Only dispatch to the fixed set of workers above. Each worker validates its own receipts.
+    if case.get("domain") == "vectors" and case.get("profile") == "fault":
+        from protocol.vectors import faults
+        return data["case"] == key and faults.complete(data)
     if key.startswith("vectors-") and key[8:] in VECTOR_WORKERS:
         module = "compaction" if key in ("vectors-compaction-control", "vectors-rebuild") else key[8:].replace("-", "_")
         worker = import_module("protocol.vectors." + module)
@@ -464,7 +474,7 @@ def review(case, path, exit_code=None, *, running=False, document=None):
         json.dumps(evidence, allow_nan=False)
         if running:
             return {"status": "running", **evidence}
-        if data.get("status") in ("inconclusive", "timeout", "interrupted", "cleanup_failed"):
+        if data.get("status") in ("inconclusive", "not_covered", "timeout", "interrupted", "cleanup_failed"):
             return {"status": data["status"], **evidence}
         if exit_code not in (None, 0) or data.get("status") == "failed":
             status = "failed"

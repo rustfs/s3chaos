@@ -1,6 +1,10 @@
 """Control and corruption tests for the S3 SDK workload."""
 
+import base64
 from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import hmac
 from io import BytesIO
 import json
 import os
@@ -150,6 +154,93 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual('--ca-cert' in args, bool(ca))
                 if ca:
                     self.assertEqual(args[args.index('--ca-cert') + 1], os.path.abspath(ca))
+
+    def test_presign_aged_post_backdates_timestamp_and_includes_session_token(self):
+        fixed_now = datetime(2026, 12, 23, 0, 15, 0, tzinfo=timezone.utc)
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+        for token in (None, 'session-token-10856'):
+            with self.subTest(token=token):
+                captured = []
+                evidences = {}
+
+                @contextmanager
+                def recording_check(name):
+                    ev = {}
+                    evidences[name] = ev
+                    yield ev
+
+                @contextmanager
+                def fake_request(method, url, allow_redirects=False, timeout=None, **options):
+                    captured.append((method, url, options))
+                    status = 204 if method == 'POST' else 200
+                    body = b'signed bytes' if method == 'GET' else b''
+                    yield SimpleNamespace(status_code=status, headers={'x-amz-request-id': f'req-{len(captured)}'}, content=body)
+
+                creds = SimpleNamespace(access_key='ak-test', secret_key='sk-test', token=token)
+                client = SimpleNamespace(
+                    _request_signer=SimpleNamespace(_credentials=SimpleNamespace(get_frozen_credentials=lambda: creds)),
+                    generate_presigned_url=lambda op, Params, ExpiresIn: f'http://node1:9000/{Params["Bucket"]}/{Params["Key"]}',
+                    generate_presigned_post=lambda Bucket, Key, ExpiresIn, Fields, Conditions: {
+                        'url': f'http://node1:9000/{Bucket}',
+                        'fields': {'key': Key, **Fields},
+                    },
+                )
+                first = SimpleNamespace(endpoint='http://node1:9000', bucket='trial', client=client, log=Mock(), call=Mock())
+                peer = fake(
+                    get('u1', b'signed bytes'),
+                    get('p1', b'form payload'),
+                    get('p2', b'aged form payload'),
+                )
+                peer.endpoint = 'http://node2:9000'
+
+                with patch.object(clients, 'datetime', FixedDateTime), \
+                        patch.dict('sys.modules', {'requests': SimpleNamespace(request=fake_request)}):
+                    clients.presign([first, peer], SimpleNamespace(region='us-east-1'), recording_check)
+
+                aged_posts = [
+                    (url, opts) for method, url, opts in captured
+                    if method == 'POST' and opts.get('data', {}).get('key') == 'form/aged-upload.txt'
+                ]
+                self.assertEqual(len(aged_posts), 1)
+                url, opts = aged_posts[0]
+                self.assertEqual(url, 'http://node1:9000/trial')
+                fields = opts['data']
+                self.assertEqual(fields['x-amz-date'], '20261222T234500Z')
+                self.assertEqual(fields['x-amz-credential'], 'ak-test/20261222/us-east-1/s3/aws4_request')
+                policy = json.loads(base64.b64decode(fields['policy']).decode('utf-8'))
+                self.assertEqual(policy['expiration'], '2026-12-23T01:45:00Z')
+                self.assertIn({'x-amz-date': '20261222T234500Z'}, policy['conditions'])
+                self.assertIn({'x-amz-credential': 'ak-test/20261222/us-east-1/s3/aws4_request'}, policy['conditions'])
+                if token:
+                    self.assertEqual(fields.get('x-amz-security-token'), token)
+                    self.assertIn({'x-amz-security-token': token}, policy['conditions'])
+                else:
+                    self.assertNotIn('x-amz-security-token', fields)
+                    self.assertFalse(any('x-amz-security-token' in c for c in policy['conditions'] if isinstance(c, dict)))
+                k = b'AWS4sk-test'
+                for part in ('20261222', 'us-east-1', 's3', 'aws4_request'):
+                    k = hmac.new(k, part.encode('utf-8'), hashlib.sha256).digest()
+                expected_sig = hmac.new(k, fields['policy'].encode('ascii'), hashlib.sha256).hexdigest()
+                self.assertEqual(fields['x-amz-signature'], expected_sig)
+                self.assertEqual(peer.call.call_args_list[-1].kwargs['Key'], 'form/aged-upload.txt')
+                # Non-secret age/expiry/key metadata recorded in both evidence & journal without secrets
+                expected_meta = {
+                    'key': 'form/aged-upload.txt',
+                    'signed_at': '2026-12-22T23:45:00Z',
+                    'policy_expiration': '2026-12-23T01:45:00Z',
+                }
+                self.assertEqual(evidences['presign/post-aged'], expected_meta)
+                logged_json = json.dumps([c.args[0] for c in first.log.call_args_list])
+                for secret_val in ('ak-test', 'sk-test', 'session-token-10856', expected_sig, fields['policy']):
+                    self.assertNotIn(secret_val, logged_json)
+                aged_log = first.log.call_args_list[-1].args[0]
+                for mk, mv in expected_meta.items():
+                    self.assertEqual(aged_log.get(mk), mv)
 
 
 class IntegrityTests(unittest.TestCase):

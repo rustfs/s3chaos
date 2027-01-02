@@ -71,18 +71,28 @@ class QuotaCatalog(ConcurrentCatalog):
         return super().__call__(model=model, params=params, **kwargs)
 
     def signed(self, endpoint, region, method, path, payload):
-        bucket = path.split("/")[-1]
-        if method == "PUT":
-            self.limits[bucket] = payload["quota"]
-        if method == "DELETE":
+        bucket = path.split("/")[-2]
+        name = f"buckets/{bucket}/quota"
+        revision = '"' + 'b' * 64 + '"'
+        assert endpoint == self.report["quota_admin"] and endpoint not in self.report["endpoints"]
+        assert path.startswith("/rustfs/admin/v5/" + name)
+        if method == "PATCH":
+            assert path.endswith("?updateMask=limitBytes%2CreservationProtocol")
+            assert payload["reservationProtocol"] == 2 and payload["etag"] == revision and payload["name"] == name
+            self.limits[bucket] = int(payload["limitBytes"])
+        if method == "POST":
+            assert path.endswith("/quota:clear")
+            assert payload == {"etag": revision}
             self.limits[bucket] = None
         body = json.dumps(payload).encode() if payload else b""
         request = SimpleNamespace(url=endpoint+path, method=method, headers={"Authorization": "AWS4-HMAC-SHA256 signed"},
                                   body=body)
-        value = dict(bucket=bucket, quota_type="HARD", quota=self.limits[bucket], reservation_protocol=2)
-        if "/quota-stats/" in path:
+        value = dict(name=name, etag=revision, mode="UNLIMITED")
+        if self.limits.get(bucket):
+            value.update(mode="HARD", reservationProtocol=2, limitBytes=str(self.limits[bucket]))
+        if path.endswith("/quotaStats"):
             amount = 32000 if self.offset else 580000
-            value = dict(bucket=bucket, quota_limit=quota.LIMIT, current_usage=amount, remaining_quota=quota.LIMIT-amount)
+            value = dict(name=name+"Stats", limitBytes=str(quota.LIMIT), usedBytes=str(amount), usageState="MEASURED")
         return closing(SimpleNamespace(request=request, status_code=200, close=lambda: None, json=lambda: value))
 
 
@@ -123,7 +133,7 @@ class QuotaRankingTests(unittest.TestCase):
         self.assertTrue(quota.complete(data))
         self.assertFalse(index_release.complete(data))
         self.assertNotIn("observe_index_release", data)
-        for key, field, value in (("restrict-PUT", "reservation_protocol", 1),
+        for key, field, value in (("restrict-PATCH", "reservation_protocol", 1),
                                   ("restrict-GET", "bucket", NEW), ("control-unchanged", "quota", 1)):
             altered = deepcopy(data)
             altered["checks"][key]["result"][0]["response"][field] = value

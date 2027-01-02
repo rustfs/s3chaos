@@ -24,7 +24,8 @@ class LifecycleTests(unittest.TestCase):
         self.stack = self.enterContext(ExitStack())
         self.report = {'requests': []}
         self.args = SimpleNamespace(public_url='https://app.test', console_prefix='/rustfs/console',
-                                    backends=['n1', 'n2', 'n3', 'n4'], endpoint=[f'http://n{i}' for i in range(1, 5)])
+                                    backends=['n1', 'n2', 'n3', 'n4'], admin_endpoint=[f'http://n{i}:9001' for i in range(1, 5)],
+                                    endpoint=[f'http://n{i}' for i in range(1, 5)])
         self.env = {'ISSUER': 'https://id.test/realms/qa', 'REALM': 'qa', 'ADMIN_URL': 'https://id.test',
                     'CLIENT_ID': 'test', 'CLIENT_SECRET': 'client-test-only', 'ADMIN_USERNAME': 'operator',
                     'ADMIN_PASSWORD': 'test-only', 'BACKENDS': 'n1,n2,n3,n4'}
@@ -59,13 +60,14 @@ class LifecycleTests(unittest.TestCase):
                 root = Path(folder) / 'work'
                 args = ['lifecycle', '--case', 'sessions', '--public-url', self.args.public_url, '--work-dir', str(root)]
                 for url in self.args.endpoint:
-                    args.extend(['--endpoint', url])
+                    args.extend(['--endpoint', url, '--admin-endpoint', url + ':9001'])
 
                 def fixture(action, path, *_):
                     state = dict(run_id='1' * 32, phase='cleaned' if action == 'cleanup' else 'prepared')
                     path.write_text(json.dumps(state))
 
-                def create_policy(*_):
+                def create_policy(state, name, *_):
+                    state['policy_revisions'] = {name: 'test-revision'}
                     if target == 'policy':
                         signal.raise_signal(signal.SIGTERM)
 
@@ -83,7 +85,8 @@ class LifecycleTests(unittest.TestCase):
                 self.service.delete_user = Mock()
                 self.service.discovery = self.service.check_user = Mock()
                 self.assertEqual(lifecycle.main(), 130)
-                self.assertEqual(delete.call_args.args[1:3], ('DELETE', 'remove-canned-policy'))
+                self.assertEqual(delete.call_args.args[1:], ('DELETE', 'policies/oidc-' + '1' * 32,
+                                                           {'etag': 'test-revision'}))
                 self.assertEqual(self.service.delete_user.call_count, int(target == 'user'))
                 report = json.loads((root / 'report.json').read_text())
                 self.assertEqual((report['status'], report['fixtures'], report['cleanup']),
@@ -95,7 +98,7 @@ class LifecycleTests(unittest.TestCase):
             args = ['lifecycle', '--case', 'sessions', '--case', 'refresh', '--public-url', self.args.public_url,
                     '--work-dir', str(root)]
             for url in self.args.endpoint:
-                args.extend(['--endpoint', url])
+                args.extend(['--endpoint', url, '--admin-endpoint', url + ':9001'])
             def interrupt(local):
                 local.callback(Mock(side_effect=SmokeFailure('logout cleanup failed')))
                 signal.raise_signal(signal.SIGTERM)
@@ -120,7 +123,7 @@ class LifecycleTests(unittest.TestCase):
                 argv = ['lifecycle', '--case', 'sessions', '--case', 'refresh', '--public-url', self.args.public_url,
                         '--work-dir', str(root)]
                 for url in self.args.endpoint:
-                    argv.extend(['--endpoint', url])
+                    argv.extend(['--endpoint', url, '--admin-endpoint', url + ':9001'])
 
                 def finish(action):
                     if target == 'failed-restart' and action == 'start-keycloak':
@@ -394,7 +397,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.report['startup_discovery']['recovery_attempts'], 2)
         self.assertEqual(self.report['startup_discovery']['status'], 'recovered')
         for call in http.get.call_args_list:
-            self.assertEqual(call.args[0], 'http://n4' + provider.ROOT + 'authorize/default')
+            self.assertEqual(call.args[0], 'http://n4:9001' + provider.ROOT + 'authorize/default')
             self.assertIs(call.kwargs['allow_redirects'], False)
         for value in ('state-test-only', 'private-nonce', 'private-challenge', self.service.issuer):
             self.assertNotIn(value, json.dumps(self.report))

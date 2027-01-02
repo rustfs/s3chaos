@@ -28,9 +28,9 @@ def request():
 
 
 def sdk_result():
-    return dict(case="s3-presign", status="passed", cleanup="passed", requests=2,
+    return dict(case="s3-presign", status="passed", cleanup="passed", requests=3,
                 checks=[dict(name="presign/" + k, status="passed", request_start=i, request_end=i+1)
-                        for i, k in enumerate(("url", "post"))])
+                        for i, k in enumerate(("url", "post", "post-aged"))])
 
 
 NODES = [f"http://node{i}:9000" for i in range(1, 5)]
@@ -68,7 +68,7 @@ def lifecycle_report(*names):
     def probe(phase, t, status):
         fields = (dict(redirect=True, state_cookie=True, pkce="S256", callback="public") if status == 302 else
                   dict(redirect=False, state_cookie=False, reason="provider_not_discovered", error_code="InvalidRequest"))
-        record("discovery_authorize", NODES[3], status, path="/rustfs/admin/v3/oidc/authorize/default",
+        record("discovery_authorize", NODES[3], status, path="/rustfs/admin/auth/v5/oidc/authorize/default",
                provider="default", phase=phase, started=timestamp(t), finished=timestamp(t + 1), **fields)
 
     discovery()
@@ -382,6 +382,7 @@ time.sleep(5)
                "S3CHAOS_CAPACITY_ROOT": "/run/s3chaos-scratch",
                "S3CHAOS_TIER_CONTROL": sys.executable, "S3CHAOS_RESTORE_CONTROL": sys.executable,
                "S3CHAOS_TABLE_WORKER_CONTROL": sys.executable,
+               "S3CHAOS_RUSTFS_ADMIN_ENDPOINT": "http://127.0.0.1:9443",
                "S3CHAOS_REPLICA_ENDPOINT": "https://destination:9000", "S3CHAOS_ARCHIVE_TIER": "COLD", "S3CHAOS_ARCHIVE_BUCKET": "tier-target",
                "S3CHAOS_REPLICA_ACCESS_KEY_ID": "target", "S3CHAOS_REPLICA_SECRET_ACCESS_KEY": "test",
                "S3CHAOS_REPLICA_CONTROL": sys.executable, "RUSTFS_BINARY": sys.executable, "OLD_RUSTFS_BINARY": sys.executable,
@@ -405,6 +406,12 @@ time.sleep(5)
                     self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "--endpoint"],
                                      nodes if "nodes" in case else [])
                     self.assertFalse(q.complete(case, {"case": key, "status": "passed"}, []))
+            replication = self.cases["s3-replication-cycle"]
+            with patch.dict(os.environ, NODE_1="http://node1.private:9000", S3CHAOS_RUSTFS_ADMIN_ENDPOINT="https://admin.test"):
+                self.assertEqual(q.prerequisites(replication), [])
+                for origin in ("", "https://destination:9000/", "http://admin.test:9001"):
+                    os.environ["S3CHAOS_RUSTFS_ADMIN_ENDPOINT"] = origin
+                    self.assertIn("S3CHAOS_RUSTFS_ADMIN_ENDPOINT", q.prerequisites(replication))
             os.environ.update(S3CHAOS_OPERATOR_WAREHOUSE="one", S3CHAOS_REPLICA_ENDPOINT=NODES[2],
                               S3CHAOS_ARCHIVE_TIER="STANDARD", S3CHAOS_TIER_CONTROL="relative")
             for key in ("tables-directory", "tables-scope", "tables-discovery"):
@@ -545,12 +552,20 @@ time.sleep(5)
             root = directory / "worker"
             root.mkdir()
             from protocol.s3.test_evidence import recording
-            report = sdk_result() | {"endpoints": NODES[:1]}
+            aged_meta = {
+                "key": "form/aged-upload.txt",
+                "signed_at": "2026-12-22T23:45:00Z",
+                "policy_expiration": "2026-12-23T01:45:00Z",
+            }
+            report = sdk_result() | {"endpoints": NODES}
             report["checks"][0]["request_end"] = 3
             report["checks"][1].update(request_start=3, request_end=5)
-            signed = request() | {"endpoint": NODES[0], "operation": "presigned"}
-            read = signed | {"method": "GET", "operation": "get_object", "host": "node1:9000"}
-            calls = [signed, signed | {"method": "GET"}, read, signed | {"method": "POST"}, read]
+            report["checks"][2].update(request_start=5, request_end=7, **aged_meta)
+            signed = request() | {"endpoint": NODES[0], "operation": "presigned", "started_at": "2026-12-23T00:15:00+00:00"}
+            aged_signed = signed | {"method": "POST", "http_status": 204, "expected_status": [204], **aged_meta}
+            read = request() | {"endpoint": NODES[-1], "method": "GET", "operation": "get_object", "host": "node4:9000"}
+            aged_read = read | {"params": {"Key": "form/aged-upload.txt"}}
+            calls = [signed, signed | {"method": "GET"}, read, signed | {"method": "POST"}, read, aged_signed, aged_read]
             report, history = recording(report, calls)
             q.save(root / "summary.json", report)
             (root / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in history))

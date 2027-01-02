@@ -98,6 +98,12 @@ pub enum FaultRunExecutionSpec {
         case: crate::fault::storage_recovery::StorageRecoveryCase,
         operation_timeout_seconds: u64,
     },
+    Express {
+        case_id: crate::fault::express_scenarios::ExpressCaseId,
+        backend: crate::fault::express_scenarios::ExpressFaultBackend,
+        params: crate::fault::express_scenarios::ExpressScenarioParams,
+        operation_timeout_seconds: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,7 +362,8 @@ impl FaultRunSpec {
                 recovery_stability_reread_seconds: config.recovery_stability_reread.as_secs(),
                 recommit_unconfirmed_writes: acknowledged_mutation_kind(&scenario.name).is_none()
                     && scenario.name
-                        != crate::fault::scenarios::CREDENTIAL_ROTATION_MID_LOAD_SCENARIO,
+                        != crate::fault::scenarios::CREDENTIAL_ROTATION_MID_LOAD_SCENARIO
+                    && !crate::fault::express_scenarios::is_express_scenario(&scenario.name),
             },
             execution: Some(match plan {
                 ExecutionPlan::Injection(_) => FaultRunExecutionSpec::Injection,
@@ -371,6 +378,12 @@ impl FaultRunSpec {
                 }
                 ExecutionPlan::StorageRecovery(plan) => FaultRunExecutionSpec::StorageRecovery {
                     case: plan.case,
+                    operation_timeout_seconds: plan.operation_timeout.as_secs(),
+                },
+                ExecutionPlan::Express(plan) => FaultRunExecutionSpec::Express {
+                    case_id: plan.case_id,
+                    backend: plan.backend,
+                    params: plan.params.clone(),
                     operation_timeout_seconds: plan.operation_timeout.as_secs(),
                 },
             }),
@@ -439,6 +452,21 @@ impl FaultRunSpec {
                 );
                 Ok(ExecutionKind::StorageRecovery)
             }
+            Some(FaultRunExecutionSpec::Express {
+                case_id,
+                params,
+                operation_timeout_seconds,
+                ..
+            }) => {
+                ensure!(
+                    self.faults.is_empty()
+                        && *operation_timeout_seconds > 0
+                        && case_id.scenario() == self.scenario.name,
+                    "express run-spec has invalid scenario, timeout, or injections"
+                );
+                params.validate_for_scenario(&self.scenario.name)?;
+                Ok(ExecutionKind::Express)
+            }
             None => {
                 ensure!(
                     !self.faults.is_empty(),
@@ -484,6 +512,23 @@ impl FaultRunArtifactSpec {
     }
 
     pub fn required_names_for_scenario(scenario: &str) -> Vec<String> {
+        if crate::fault::express_scenarios::is_express_scenario(scenario) {
+            return [
+                "run-spec.yaml",
+                "run-spec.json",
+                "preflight-summary.json",
+                "run-events.jsonl",
+                "run-metadata.json",
+                "workload-plan.json",
+                "history.jsonl",
+                crate::fault::express_scenarios::EXPRESS_EVIDENCE_ARTIFACT,
+                crate::fault::express_scenarios::EXPRESS_VERDICT_ARTIFACT,
+                crate::fault::express_scenarios::EXPRESS_CLEANUP_ARTIFACT,
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        }
         if scenario == crate::fault::scenarios::CREDENTIAL_ROTATION_MID_LOAD_SCENARIO {
             return [
                 "run-spec.yaml",
@@ -831,6 +876,7 @@ fn workload_mode_name(mode: FaultWorkloadMode) -> &'static str {
         FaultWorkloadMode::S3MixedWithWarp => "s3-mixed-with-warp",
         FaultWorkloadMode::AckTriggeredQuietMutation => "ack-triggered-quiet-mutation",
         FaultWorkloadMode::CredentialRotation => "credential-rotation",
+        FaultWorkloadMode::S3ExpressUnversioned => "s3-express-unversioned",
     }
 }
 

@@ -312,6 +312,8 @@ Each trial uses run-owned loopback processes, four temporary storage directories
 
 With four deployed RustFS nodes, run the [distributed recovery workload](docs/STORAGE_TEST_COVERAGE.md#four-node-distributed-recovery) from a client with access to each direct endpoint. It compares a healthy control with an observed node outage across S3, Iceberg and Vectors.
 
+For a private [scanner restart under continuous writes](docs/QUALIFICATION.md#scanner-restart-under-continuous-writes), set `RUSTFS_BINARY` and explicitly select `python -m protocol.qualification run --case scanner-restart`. This checks the proposed hot bucket estimate contract for RustFS #10810 and expects a failure on 1.1.0.
+
 For two-site replication, run `make fault-process-recovery SCENARIO=replication-outage` with the same Python and RustFS variables. It starts two private, independent deployments, configures a versioned prefix replication rule, writes versions and delete markers with the destination online and offline, then compares the full histories and historical data after reconnection. A key outside the configured prefix must stay absent on the destination.
 
 The checker verifies historical object versions, ranged GET including 416, COPY and REPLACE metadata and tags, delete markers, legal hold and conditional-write reconciliation. It reads exact rows from both Iceberg snapshots and verifies vector coordinates, metadata, inventory and filtered ranking. Each trial writes progress before a fault and before readback. The final JSON records the binary SHA-256, injected event, confirmed data identifiers and per-trial status. The SDK client withholds a known successful response in the lost-reply trial. The RustFS process and disk trials act on the running executable. For complementary deployment tests, see the [coverage guide](docs/STORAGE_TEST_COVERAGE.md).
@@ -538,8 +540,8 @@ those files are written. The run directory remains available for diagnosis;
 verify it before the separate cluster-scoped `fault-cleanup` step.
 
 Every scenario proves recovery beyond S3 readability. Before the fault the
-runner captures the healthy RustFS layout from `/rustfs/admin/v3/info`; after
-Tenant readiness and the stable Pod window it polls until every baseline
+runner captures the healthy RustFS layout from the V5 cluster detail view on the management listener.
+After Tenant readiness and the stable Pod window it polls until every baseline
 drive reports `ok`, the deployment identity and erasure geometry are
 unchanged, and every RustFS Pod answers `/health/ready` through the API
 server Pod proxy (`recovery-health.json`, failure classification
@@ -688,7 +690,7 @@ realm and matching RustFS OIDC configuration:
   permission to create, look up and delete users in that realm.
   For all Console cases, enable Standard Flow with public subject identifiers
   and register the exact redirect URI
-  `<RustFS endpoint>/rustfs/admin/v3/oidc/callback/default`. Use the standard
+  `<RustFS endpoint>/rustfs/admin/auth/v5/oidc/callback/default`. The suite uses the configured origin for browser login. Route its V5 authentication paths to the Console listener. Use the standard
   Keycloak username/password form without additional interactive steps for
   these disposable test users.
 - RustFS server: `RUSTFS_IDENTITY_OPENID_ENABLE=on`,

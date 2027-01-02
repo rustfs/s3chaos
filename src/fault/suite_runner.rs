@@ -201,7 +201,7 @@ pub struct FaultSuiteRunAttempt {
 
 pub async fn run_fault_suite_from_yaml(path: impl AsRef<Path>) -> Result<()> {
     let suite = crate::fault::suite::resolve_fault_suite_yaml(&path)?;
-    let base_config = FaultTestConfig::from_env()?;
+    let base_config = FaultTestConfig::from_suite_env(&suite)?;
     base_config.require_destructive_enabled()?;
     let execution_plan = build_fault_suite_execution_plan(suite, base_config, suite_run_id())?;
 

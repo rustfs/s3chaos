@@ -89,9 +89,9 @@ use crate::fault::{
         BITROT_WORKFLOW_ARTIFACT, BitrotCleanupEvidence, BitrotCorruptionWindowProof,
         BitrotFailureEvidence, BitrotHealEvidence, BitrotHealProgressSample,
         BitrotHealProgressSource, BitrotMutationEvidence, BitrotSelectionEvidence,
-        OnDiskBitrotEvidenceSet, OnDiskBitrotWorkflowEvidence, RawBitrotEvidenceReceipt,
+        OnDiskBitrotEvidenceSet, OnDiskBitrotWorkflowEvidence, RawBitrotEvidenceReceipt, v5_job,
         validate_admin_deep_start_receipt, validate_heal_progress,
-        validate_on_disk_bitrot_evidence,
+        validate_on_disk_bitrot_evidence, verify_job_samples,
     },
     plan::{
         ExecutionKind, ExecutionPlan, FaultInjection, FaultInjectionParameters, FaultKind,
@@ -950,14 +950,16 @@ fn validate_failed_admin_cancellation(
         .requests
         .iter()
         .filter(|request| {
-            request.method == "POST" && request.path == "/rustfs/admin/v3/rebalance/start"
+            request.method == "POST"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/start"
         })
         .count();
     let stops = transcript
         .requests
         .iter()
         .filter(|request| {
-            request.method == "POST" && request.path == "/rustfs/admin/v3/rebalance/stop"
+            request.method == "POST"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/stop"
         })
         .count();
     let terminal = transcript
@@ -987,7 +989,7 @@ fn validate_failed_admin_cancellation(
             transcript
                 .requests
                 .iter()
-                .filter(|request| request.path == "/rustfs/admin/v3/rebalance/stop")
+                .filter(|request| request.operation_path() == "/rustfs/admin/v3/rebalance/stop")
                 .all(|request| {
                     cancel_phase.started_at_ms <= request.started_at_ms
                         && request.observed_at_ms <= cancel_phase.ended_at_ms
@@ -1021,11 +1023,11 @@ fn validate_failed_admin_rebalance_transcript(
     let proof = proof.context("failed admin transcript lacks its pre-start topology proof")?;
     let allowed_request = |request: &AdminRequestEvidence| {
         matches!(
-            (request.method.as_str(), request.path.as_str()),
+            (request.method.as_str(), request.operation_path()),
             ("POST", "/rustfs/admin/v3/rebalance/start")
                 | ("GET", "/rustfs/admin/v3/rebalance/status")
                 | ("POST", "/rustfs/admin/v3/rebalance/stop")
-        ) && request.query.is_empty()
+        ) && request.matches_query(None)
     };
     for request in &transcript.requests {
         ensure!(
@@ -1071,7 +1073,8 @@ fn validate_failed_admin_rebalance_transcript(
         .requests
         .iter()
         .filter(|request| {
-            request.method == "POST" && request.path == "/rustfs/admin/v3/rebalance/start"
+            request.method == "POST"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/start"
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -1079,12 +1082,7 @@ fn validate_failed_admin_rebalance_transcript(
         "failed admin transcript contains duplicate start requests"
     );
     if let Some(start) = start_requests.first() {
-        let captured = serde_json::from_str::<RebalanceStart>(
-            start
-                .response_body
-                .as_deref()
-                .expect("receipt checked above"),
-        )?;
+        let captured = start.decode_response::<RebalanceStart>()?;
         ensure!(
             !captured.id.trim().is_empty()
                 && transcript.operation_id.as_deref() == Some(captured.id.as_str()),
@@ -1101,7 +1099,8 @@ fn validate_failed_admin_rebalance_transcript(
         .requests
         .iter()
         .filter(|request| {
-            request.method == "GET" && request.path == "/rustfs/admin/v3/rebalance/status"
+            request.method == "GET"
+                && request.operation_path() == "/rustfs/admin/v3/rebalance/status"
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -1119,12 +1118,7 @@ fn validate_failed_admin_rebalance_transcript(
         })
         .context("failed admin status transcript lacks an operation identity")?;
     for (request, sample) in status_requests.iter().zip(&transcript.progress) {
-        let status = serde_json::from_str::<RebalanceStatus>(
-            request
-                .response_body
-                .as_deref()
-                .expect("receipt checked above"),
-        )?;
+        let status = request.decode_response::<RebalanceStatus>()?;
         ensure!(
             !derived_operation_id.trim().is_empty() && status.id == derived_operation_id,
             "failed admin status receipt belongs to a different operation"
@@ -2368,6 +2362,9 @@ fn validate_fault_artifacts_with_identity(
     identity: ArtifactIdentityPolicy<'_>,
 ) -> Result<ArtifactValidationReport> {
     let scenario_spec = scenarios::scenario_spec(&options.scenario)?;
+    if crate::fault::express_scenarios::is_express_scenario(&options.scenario) {
+        return validate_express_execution_artifacts(options, identity, scenario_spec.case_name);
+    }
     if options.scenario == scenarios::CREDENTIAL_ROTATION_MID_LOAD_SCENARIO {
         return validate_credential_rotation_artifacts(options, identity, scenario_spec.case_name);
     }
@@ -3373,14 +3370,23 @@ fn validate_failed_on_disk_bitrot_artifacts(
             let start = read_json::<RawBitrotEvidenceReceipt>(&artifact(
                 BITROT_ADMIN_HEAL_START_ARTIFACT,
             )?)?;
-            Some(
-                validate_admin_deep_start_receipt(&start, &json_spec.metadata.bucket)?.client_token,
-            )
+            if start.api_revision == "v5/healJobs/start" {
+                let job = v5_job(&start, &json_spec.metadata.bucket)?;
+                verify_job_samples(&job, &progress)?;
+                Some(job.name)
+            } else {
+                Some(
+                    validate_admin_deep_start_receipt(&start, &json_spec.metadata.bucket)?
+                        .client_token,
+                )
+            }
         } else {
             None
         };
         validate_heal_progress(&progress, source, token.as_deref())?;
-        if source == BitrotHealProgressSource::AdminDeep {
+        if source == BitrotHealProgressSource::AdminDeep
+            && !token.as_deref().is_some_and(|t| t.starts_with("healJobs/"))
+        {
             let expected_path = format!("/rustfs/admin/v3/heal/{}", json_spec.metadata.bucket);
             ensure!(
                 progress.iter().all(|sample| {
@@ -3512,6 +3518,165 @@ fn validate_bitrot_failure_event(
         "failed bitrot run event differs from bitrot-failure.json"
     );
     Ok(())
+}
+
+fn validate_express_execution_artifacts(
+    options: &ArtifactValidationOptions,
+    identity: ArtifactIdentityPolicy<'_>,
+    case_name: &str,
+) -> Result<ArtifactValidationReport> {
+    use crate::fault::{
+        backends::ssh_spot::SshSpotCleanupReceipt,
+        express_scenarios::{
+            EXPRESS_CLEANUP_ARTIFACT, EXPRESS_EVIDENCE_ARTIFACT, EXPRESS_VERDICT_ARTIFACT,
+            ExpressFaultBackend, ExpressScenarioEvidence, ExpressScenarioVerdict,
+            verify_express_scenario_evidence,
+        },
+        history::validate_history_scope_and_order,
+    };
+    use crate::protocol::clients::s3_express::ensure_no_leaked_secrets;
+
+    let artifacts =
+        locate_required_artifacts(&options.artifact_root, case_name, &options.scenario)?;
+    let metadata = read_json::<RunMetadataArtifact>(required(&artifacts, "run-metadata.json")?)?;
+    let json_spec = read_json::<FaultRunSpec>(required(&artifacts, "run-spec.json")?)?;
+    let yaml_spec = read_yaml::<FaultRunSpec>(required(&artifacts, "run-spec.yaml")?)?;
+    ensure!(
+        json_spec == yaml_spec,
+        "express fault JSON/YAML run specs differ"
+    );
+    validate_run_spec(&json_spec, options)?;
+    ensure!(
+        json_spec.execution_kind()? == ExecutionKind::Express
+            && metadata.scenario == options.scenario
+            && metadata.run_id == json_spec.metadata.run_id
+            && json_spec.metadata.name == case_name
+            && !json_spec.workload.versioning,
+        "express metadata does not match its unversioned run spec"
+    );
+    if let Some(run_id) = identity.planned_run_id() {
+        ensure!(
+            metadata.run_id == run_id,
+            "express artifact run_id does not match planned attempt"
+        );
+    }
+    let workload = read_json::<WorkloadPlan>(required(&artifacts, "workload-plan.json")?)?;
+    ensure!(
+        workload == json_spec.workload.plan,
+        "express workload plan differs from run spec"
+    );
+
+    let preflight = read_json::<PreflightSummary>(required(&artifacts, "preflight-summary.json")?)?;
+    ensure!(
+        preflight.schema_version == 1
+            && preflight.status == PreflightStatus::Passed
+            && preflight.run_id.as_deref() == Some(metadata.run_id.as_str())
+            && preflight.scenario_set == [options.scenario.clone()]
+            && preflight.phases.iter().any(|phase| {
+                phase.name == "express-fault-preflight"
+                    && phase.status == PreflightStatus::Passed
+                    && !phase.checks.is_empty()
+                    && phase
+                        .checks
+                        .iter()
+                        .all(|check| check.status == PreflightStatus::Passed)
+            }),
+        "express preflight-summary.json lacks passing express-fault-preflight proof"
+    );
+
+    let history_records = read_jsonl::<OperationRecord>(required(&artifacts, "history.jsonl")?)?;
+    ensure!(
+        !history_records.is_empty(),
+        "express history.jsonl is empty; live client operations were not recorded"
+    );
+    validate_history_scope_and_order(
+        &history_records,
+        &options.scenario,
+        &metadata.run_id,
+        &json_spec.metadata.bucket,
+    )?;
+
+    let evidence_path = required(&artifacts, EXPRESS_EVIDENCE_ARTIFACT)?;
+    let evidence_raw = fs::read_to_string(evidence_path)?;
+    ensure_no_leaked_secrets(&evidence_raw, &[])?;
+    let evidence: ExpressScenarioEvidence =
+        serde_json::from_str(&evidence_raw).context("deserialize express-fault-evidence.json")?;
+    let recomputed_verdict = verify_express_scenario_evidence(&evidence)
+        .context("re-verify express-fault-evidence.json")?;
+
+    let verdict_path = required(&artifacts, EXPRESS_VERDICT_ARTIFACT)?;
+    let verdict_raw = fs::read_to_string(verdict_path)?;
+    ensure_no_leaked_secrets(&verdict_raw, &[])?;
+    let verdict: ExpressScenarioVerdict =
+        serde_json::from_str(&verdict_raw).context("deserialize express-verdict.json")?;
+    ensure!(
+        verdict.passed
+            && verdict == recomputed_verdict
+            && verdict.scenario == options.scenario
+            && verdict.run_id == metadata.run_id
+            && verdict.verified_items > 0,
+        "express verdict does not match verified express-fault-evidence.json"
+    );
+
+    let cleanup_path = required(&artifacts, EXPRESS_CLEANUP_ARTIFACT)?;
+    let cleanup_raw = fs::read_to_string(cleanup_path)?;
+    ensure_no_leaked_secrets(&cleanup_raw, &[])?;
+    match verdict.backend {
+        ExpressFaultBackend::SshSpot => {
+            let receipts: Vec<SshSpotCleanupReceipt> = serde_json::from_str(&cleanup_raw).context(
+                "deserialize ssh_spot cleanup receipts from express-cleanup-receipt.json",
+            )?;
+            ensure!(
+                !receipts.is_empty(),
+                "ssh_spot express-cleanup-receipt.json contains zero cleanup receipts"
+            );
+            for receipt in &receipts {
+                receipt.validate()?;
+                ensure!(
+                    receipt.run_id == metadata.run_id,
+                    "ssh_spot cleanup receipt run_id ({}) differs from run ({})",
+                    receipt.run_id,
+                    metadata.run_id
+                );
+            }
+        }
+        ExpressFaultBackend::Kubernetes => {
+            let receipts: Vec<serde_json::Value> = serde_json::from_str(&cleanup_raw).context(
+                "deserialize kubernetes cleanup receipts from express-cleanup-receipt.json",
+            )?;
+            ensure!(
+                !receipts.is_empty()
+                    && receipts
+                        .iter()
+                        .all(|r| r.get("allClean").and_then(serde_json::Value::as_bool)
+                            == Some(true)),
+                "kubernetes express-cleanup-receipt.json lacks verified allClean=true receipts"
+            );
+        }
+    }
+
+    let events_path = required(&artifacts, "run-events.jsonl")?;
+    let events_raw = fs::read_to_string(events_path)?;
+    ensure_no_leaked_secrets(&events_raw, &[])?;
+    let events = read_jsonl::<RunEvent>(events_path)?;
+    ensure!(
+        events
+            .iter()
+            .all(|event| event.scenario == options.scenario && event.run_id == metadata.run_id)
+            && has_event(&events, "run", RunEventStatus::Succeeded),
+        "express run-events.jsonl does not prove successful completion"
+    );
+    Ok(ArtifactValidationReport {
+        scenario: options.scenario.clone(),
+        case_name: case_name.to_string(),
+        terminal_stage: "run".to_string(),
+        run_succeeded: true,
+        seed: workload.seed,
+        client_disruptions: 0,
+        recommitted: 0,
+        committed: verdict.verified_items,
+        required_artifacts: json_spec.artifacts.required,
+    })
 }
 
 fn validate_credential_rotation_artifacts(
@@ -4354,6 +4519,9 @@ fn validate_run_spec(spec: &FaultRunSpec, options: &ArtifactValidationOptions) -
             ExecutionKind::CredentialRotation => {
                 bail!("credential rotation must use its executable catalog entry")
             }
+            ExecutionKind::Express => {
+                bail!("S3 Express scenarios must use their executable catalog entries")
+            }
         }
     }
     validate_run_spec_catalog_contract(spec, options)?;
@@ -4593,6 +4761,22 @@ fn validate_run_spec_catalog_contract(
                 Some(case),
             )
         }
+        ExecutionKind::Express => {
+            let (params, operation_timeout_seconds) = match &spec.execution {
+                Some(crate::fault::spec::FaultRunExecutionSpec::Express {
+                    params,
+                    operation_timeout_seconds,
+                    ..
+                }) => (params.clone(), *operation_timeout_seconds),
+                _ => unreachable!("execution_kind validated the express shape"),
+            };
+            (
+                operation_timeout_seconds,
+                1,
+                FaultInjectionParameters::Express(params),
+                None,
+            )
+        }
     };
     let scenario = FaultScenario {
         name: options.scenario.clone(),
@@ -4636,6 +4820,7 @@ fn validate_run_spec_catalog_contract(
         FaultWorkloadMode::S3MixedWithWarp => "s3-mixed-with-warp",
         FaultWorkloadMode::AckTriggeredQuietMutation => "ack-triggered-quiet-mutation",
         FaultWorkloadMode::CredentialRotation => "credential-rotation",
+        FaultWorkloadMode::S3ExpressUnversioned => "s3-express-unversioned",
     };
     ensure!(
         spec.workload.mode == expected_mode,

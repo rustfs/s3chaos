@@ -167,6 +167,7 @@ def administrators(process, data):
             accounts.admin(flow, 'add-user', user, secret=secret)
             stack.callback(accounts.admin, flow, 'remove-user', user)
             accounts.admin(flow, 'idp/builtin/policy/attach', user)
+            stack.callback(accounts.admin, flow, 'detach', user)
             users[action] = dict(aws_access_key_id=user, aws_secret_access_key=secret, aws_session_token=None)
         yield users
     if process is None:
@@ -196,9 +197,10 @@ def signed_decision(data, user, route, action):
 def verify_administrators(data, pair, winner):
     require_http_overlap(pair)
     probes = data['probes']
-    require(len(probes) == 10 and sorted(r['status'] for r in pair) == [200, 409] and winner in ACTIONS[:2]
-            and probes[5]['finished_ns'] < min(r['monotonic_end_ns'] for r in pair)
-            <= max(r['monotonic_end_ns'] for r in pair) < probes[6]['sent_ns'],
+    count, ready = (20, 8) if 'iam_admin' in data else (10, 6)
+    require(len(probes) == count and sorted(r['status'] for r in pair) == [200, 409] and winner in ACTIONS[:2]
+            and probes[ready-1]['finished_ns'] < min(r['monotonic_end_ns'] for r in pair)
+            <= max(r['monotonic_end_ns'] for r in pair) < probes[ready]['sent_ns'],
             'missing competing decisions or incomplete administrator lifetime')
     loser, = [a for a in ACTIONS[:2] if a != winner]
     with administrators(None, data) as users:
@@ -361,7 +363,7 @@ def run(args, data):
                 status='running', phase='boot', cleanup='pending')
     path = data['namespace'] + '/tables/events/maintenance/'
     try:
-        with private_server.private(args, host, {'RUSTFS_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED': 'true'}) as process:
+        with private_server.private(args, host, {'RUSTFS_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED': 'true'}, management=True) as process:
             data.update(endpoints=host['endpoints'], region=host['region'])
             endpoint = data['endpoints'][0]
             with step('record a real failed delete and import a controlled quarantine fixture'):
@@ -388,7 +390,7 @@ def run(args, data):
                 storage_retry(process, data, path)
     finally:
         data.update({k: host[k] for k in ('processes', 'private_disks_removed', 'binary_sha256') if k in host})
-        data['cleanup'] = 'passed' if host.get('private_disks_removed') else 'failed'
+        data['cleanup'] = 'passed' if host.get('private_disks_removed') is True else 'failed'
     data.update(status='passed', phase='finished')
 
 
