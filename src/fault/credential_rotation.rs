@@ -2749,6 +2749,9 @@ mod tests {
                         })
                         .collect(),
                 }),
+                subsystem_liveness: Some(
+                    crate::fault::recovery_health::SubsystemLivenessObservation::healthy_mrf(),
+                ),
                 readiness: evidence
                     .pods_before
                     .iter()

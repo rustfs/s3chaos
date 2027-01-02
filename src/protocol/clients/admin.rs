@@ -14,7 +14,8 @@
 
 use crate::rustfs::RustfsAdminTransport;
 use crate::rustfs::identity_admin::{
-    RustfsAdminError, RustfsIdentityAdminClient, checked_admin_request, resource_path, revision,
+    RustfsAdminError, RustfsIdentityAdminClient, checked_admin_request, checked_raw_admin_request,
+    resource_path, revision,
 };
 use anyhow::{Context, Result};
 use http::Method;
@@ -30,6 +31,7 @@ use crate::protocol::ports::{
 };
 
 type AdminResult<T> = std::result::Result<T, ProtocolAdminError>;
+const OIDC_CONFIG_PATH: &str = "/rustfs/admin/v3/oidc/config";
 
 #[derive(Debug, Clone)]
 pub struct RustfsAdminClient {
@@ -359,25 +361,27 @@ impl RustfsAdminClient {
             .map_err(Into::into)
     }
 
-    fn oidc_provider_path(&self, provider_id: &str) -> AdminResult<String> {
-        let mut url = reqwest::Url::parse(&format!(
-            "{}{}{}",
-            self.endpoint, ADMIN_PREFIX, "/oidc/config/"
-        ))
-        .map_err(|_| ProtocolAdminError::protocol("InvalidOidcProviderUrl"))?;
+    fn oidc_provider_path(provider_id: &str) -> AdminResult<String> {
+        let invalid = || ProtocolAdminError::protocol("InvalidOidcProviderUrl");
+        if provider_id.trim().is_empty()
+            || matches!(provider_id, "." | "..")
+            || provider_id.contains(['/', '\\'])
+            || provider_id.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let mut url = reqwest::Url::parse(&format!("http://localhost{OIDC_CONFIG_PATH}/"))
+            .map_err(|_| invalid())?;
         url.path_segments_mut()
-            .map_err(|_| ProtocolAdminError::protocol("InvalidOidcProviderUrl"))?
+            .map_err(|_| invalid())?
             .pop_if_empty()
             .push(provider_id);
-        url.path()
-            .strip_prefix(ADMIN_PREFIX)
-            .map(str::to_string)
-            .ok_or_else(|| ProtocolAdminError::protocol("InvalidOidcProviderUrl"))
+        Ok(url.path().to_string())
     }
 
     pub async fn get_oidc_config(&self) -> AdminResult<Vec<ProtocolOidcProviderConfig>> {
         let response = self
-            .request(Method::GET, "/oidc/config", &[], Vec::new(), None)
+            .raw_request(Method::GET, OIDC_CONFIG_PATH, &[], Vec::new(), None)
             .await?;
         let envelope: OidcConfigEnvelope = serde_json::from_slice(&response)
             .map_err(|_| ProtocolAdminError::protocol("InvalidOidcConfigResponse"))?;
@@ -396,18 +400,18 @@ impl RustfsAdminClient {
         provider_id: &str,
         update: &ProtocolOidcProviderConfigUpdate,
     ) -> AdminResult<()> {
-        let path = self.oidc_provider_path(provider_id)?;
+        let path = Self::oidc_provider_path(provider_id)?;
         let body = serde_json::to_vec(update)
             .map_err(|_| ProtocolAdminError::protocol("EncodeOidcProviderConfigUpdate"))?;
-        self.request(Method::PUT, &path, &[], body, Some("application/json"))
+        self.raw_request(Method::PUT, &path, &[], body, Some("application/json"))
             .await?;
         Ok(())
     }
 
     pub async fn delete_oidc_provider_config(&self, provider_id: &str) -> AdminResult<()> {
-        let path = self.oidc_provider_path(provider_id)?;
+        let path = Self::oidc_provider_path(provider_id)?;
         match self
-            .request(Method::DELETE, &path, &[], Vec::new(), None)
+            .raw_request(Method::DELETE, &path, &[], Vec::new(), None)
             .await
         {
             Ok(_) => Ok(()),
@@ -442,6 +446,27 @@ impl RustfsAdminClient {
                 .map_err(ProtocolAdminError::from)?
                 .body,
         )
+    }
+
+    async fn raw_request(
+        &self,
+        method: Method,
+        absolute_path: &str,
+        query: &[(&str, &str)],
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> AdminResult<Vec<u8>> {
+        Ok(checked_raw_admin_request(
+            &self.transport,
+            method,
+            absolute_path,
+            query,
+            body,
+            content_type,
+        )
+        .await
+        .map_err(ProtocolAdminError::from)?
+        .body)
     }
 }
 
@@ -714,6 +739,25 @@ mod tests {
         assert_eq!(group["principal"], "groups/ops");
         assert_eq!(group["etag"], "v2");
         assert!(group.get("user").is_none());
+    }
+
+    #[test]
+    fn oidc_provider_path_encodes_single_segment_and_rejects_traversal_or_blank_ids() {
+        assert_eq!(
+            super::RustfsAdminClient::oidc_provider_path("temp-provider")
+                .expect("valid provider id"),
+            "/rustfs/admin/v3/oidc/config/temp-provider"
+        );
+        assert_eq!(
+            super::RustfsAdminClient::oidc_provider_path("provider one?two#three")
+                .expect("encoded single segment"),
+            "/rustfs/admin/v3/oidc/config/provider%20one%3Ftwo%23three"
+        );
+        for invalid_id in ["", "   ", ".", "..", "a/b", r"a\b", "bad\0id", "bad\nid"] {
+            let err = super::RustfsAdminClient::oidc_provider_path(invalid_id)
+                .expect_err("traversal or blank provider id must fail");
+            assert_eq!(err.code, "InvalidOidcProviderUrl", "id={invalid_id:?}");
+        }
     }
 
     #[test]

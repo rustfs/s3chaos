@@ -23092,6 +23092,9 @@ mod tests {
                         "setIndex": 0
                     })).collect::<Vec<_>>()
                 },
+                "subsystemLiveness": {
+                    "mrfCheckpointReadable": true
+                },
                 "readiness": (0..4).map(|index| json!({
                     "podName": format!("p{index}"),
                     "proxyPath": format!("/api/v1/namespaces/rustfs-fault-test/pods/p{index}:9000/proxy/health/ready"),

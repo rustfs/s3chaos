@@ -408,6 +408,7 @@ mod tests {
                 attempts: 1,
                 first_healthy_at_ms: Some(3),
                 observation: None,
+                subsystem_liveness: None,
                 readiness: vec![],
                 violations: vec![],
                 passed: true,
