@@ -1,0 +1,56 @@
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: FaultSuite
+metadata:
+  name: rustfs-http-https-protocol-switch
+budgets:
+  maxDuration: 4h
+  stopOnFirstFailure: true
+  continueOnSeverities: []
+  maxClientDisruptions: 6000
+  recoveryStableWindowSeconds: 60
+observability:
+  chaosDashboard: optional
+artifacts:
+  required: strict
+workloadProfiles:
+  protocol-switch:
+    objects: 1200
+    concurrency: 30
+    payloadDistribution:
+      - sizeBytes: 4096
+        weight: 70
+      - sizeBytes: 65536
+        weight: 20
+      - sizeBytes: 2097152
+        weight: 10
+    hotspot:
+      objectPercent: 10
+      operationPercent: 70
+scenarios:
+  - name: pod-graceful-restart-one
+    faultDuration: 10m
+    workloadProfile: protocol-switch
+  - name: rolling-restart-all
+    faultDuration: 10m
+    workloadProfile: protocol-switch
+  - name: cluster-cold-restart
+    faultDuration: 10m
+    workloadProfile: protocol-switch
+  - name: credential-rotation-mid-load
+    faultDuration: 5m
+    workloadProfile: protocol-switch
+  - name: network-delay
+    faultDuration: 8m
+    workloadProfile: protocol-switch
+    params:
+      kind: networkDelay
+      latency: 150ms
+      jitter: 30ms
+      correlationPercent: 25
+  - name: pod-kill-one
+    faultDuration: 8m
+    workloadProfile: protocol-switch
+  - name: io-eio
+    faultDuration: 8m
+    percent: 20
+    workloadProfile: protocol-switch
