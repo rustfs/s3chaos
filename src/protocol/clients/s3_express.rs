@@ -1067,20 +1067,45 @@ impl S3ExpressClient {
         iam_credentials: ExpressCredentials,
         request_timeout: Duration,
     ) -> Result<Self> {
+        let ca_pem = match std::env::var("RUSTFS_EXPRESS_CA_CERT") {
+            Ok(ca_path) if !ca_path.trim().is_empty() => Some(
+                std::fs::read(ca_path.trim())
+                    .with_context(|| format!("read RUSTFS_EXPRESS_CA_CERT {}", ca_path.trim()))?,
+            ),
+            _ => None,
+        };
+        Self::new_with_tls(
+            endpoint,
+            iam_credentials,
+            request_timeout,
+            ca_pem.as_deref(),
+            &[],
+        )
+    }
+
+    pub fn new_with_tls(
+        endpoint: ExpressEndpointConfig,
+        iam_credentials: ExpressCredentials,
+        request_timeout: Duration,
+        ca_cert_pem: Option<&[u8]>,
+        resolve_overrides: &[(&str, std::net::SocketAddr)],
+    ) -> Result<Self> {
         endpoint.validate()?;
         ensure!(
             request_timeout > Duration::ZERO,
             "S3 Express client timeout must be positive"
         );
         let mut http_builder = reqwest::Client::builder().timeout(request_timeout);
-        if let Ok(ca_path) = std::env::var("RUSTFS_EXPRESS_CA_CERT")
-            && !ca_path.trim().is_empty()
-        {
-            let pem = std::fs::read(ca_path.trim())
-                .with_context(|| format!("read RUSTFS_EXPRESS_CA_CERT {}", ca_path.trim()))?;
-            let cert = reqwest::Certificate::from_pem(&pem)
-                .context("parse RUSTFS_EXPRESS_CA_CERT PEM certificate")?;
+        if let Some(pem) = ca_cert_pem {
+            let cert = reqwest::Certificate::from_pem(pem)
+                .context("parse S3 Express custom CA PEM certificate")?;
             http_builder = http_builder.add_root_certificate(cert);
+        }
+        if !resolve_overrides.is_empty() {
+            http_builder = http_builder.no_proxy();
+            for &(domain, addr) in resolve_overrides {
+                http_builder = http_builder.resolve(domain, addr);
+            }
         }
         let http = http_builder
             .build()

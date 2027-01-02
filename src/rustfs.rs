@@ -91,6 +91,29 @@ impl RustfsAdminTransport {
         session_token: Option<&str>,
         source: &'static str,
     ) -> Result<Self> {
+        Self::new_with_tls(
+            endpoint,
+            region,
+            access_key,
+            secret_key,
+            session_token,
+            source,
+            None,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_tls(
+        endpoint: &str,
+        region: &str,
+        access_key: &str,
+        secret_key: &str,
+        session_token: Option<&str>,
+        source: &'static str,
+        ca_cert_pem: Option<&[u8]>,
+        resolve_overrides: &[(&str, std::net::SocketAddr)],
+    ) -> Result<Self> {
         let endpoint = endpoint.trim_end_matches('/').to_string();
         let parsed = reqwest::Url::parse(&endpoint)
             .with_context(|| format!("parse RustFS admin endpoint {endpoint}"))?;
@@ -111,6 +134,18 @@ impl RustfsAdminTransport {
             !access_key.is_empty() && !secret_key.is_empty(),
             "RustFS admin credentials must not be empty"
         );
+        let mut http_builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+        if let Some(pem) = ca_cert_pem {
+            let cert = reqwest::Certificate::from_pem(pem)
+                .context("parse RustFS admin custom CA PEM certificate")?;
+            http_builder = http_builder.add_root_certificate(cert);
+        }
+        if !resolve_overrides.is_empty() {
+            http_builder = http_builder.no_proxy();
+            for &(domain, addr) in resolve_overrides {
+                http_builder = http_builder.resolve(domain, addr);
+            }
+        }
         Ok(Self {
             endpoint,
             region: region.to_string(),
@@ -118,8 +153,7 @@ impl RustfsAdminTransport {
             secret_key: secret_key.to_string(),
             session_token: session_token.map(str::to_string),
             source,
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
+            http: http_builder
                 .build()
                 .context("build RustFS admin HTTP client")?,
         })

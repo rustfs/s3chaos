@@ -87,6 +87,22 @@ pub struct AdminCredentials {
 }
 
 impl AdminCredentials {
+    pub fn new(
+        access_key: impl Into<String>,
+        secret_key: impl Into<String>,
+        session_token: Option<String>,
+    ) -> Result<Self> {
+        let session_token = session_token
+            .filter(|value| !value.is_empty())
+            .map(SecretString::new)
+            .transpose()?;
+        Ok(Self {
+            access_key: SecretString::new(access_key)?,
+            secret_key: SecretString::new(secret_key)?,
+            session_token,
+        })
+    }
+
     pub(crate) fn access_key(&self) -> &str {
         self.access_key.expose()
     }

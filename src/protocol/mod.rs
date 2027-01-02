@@ -17,6 +17,7 @@ pub mod authorization;
 mod cases;
 pub mod catalog;
 pub(crate) mod clients;
+pub use clients::admin;
 pub use clients::s3_express;
 pub mod credentials;
 pub(crate) mod fixture;

@@ -77,17 +77,29 @@ impl RustfsAdminClient {
         region: impl Into<String>,
         credentials: AdminCredentials,
     ) -> Result<Self> {
+        Self::new_with_tls(endpoint, region, credentials, None, &[])
+    }
+
+    pub fn new_with_tls(
+        endpoint: impl Into<String>,
+        region: impl Into<String>,
+        credentials: AdminCredentials,
+        ca_cert_pem: Option<&[u8]>,
+        resolve_overrides: &[(&str, std::net::SocketAddr)],
+    ) -> Result<Self> {
         let endpoint = endpoint.into().trim_end_matches('/').to_string();
         let region = region.into();
         reqwest::Url::parse(&endpoint)
             .with_context(|| format!("parse RustFS admin endpoint {endpoint}"))?;
-        let transport = RustfsAdminTransport::new(
+        let transport = RustfsAdminTransport::new_with_tls(
             &endpoint,
             &region,
             credentials.access_key(),
             credentials.secret_key(),
             credentials.session_token(),
             "s3chaos-protocol-admin-env",
+            ca_cert_pem,
+            resolve_overrides,
         )?;
         Ok(Self {
             identity: RustfsIdentityAdminClient::from_transport(transport.clone()),

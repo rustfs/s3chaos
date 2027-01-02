@@ -233,7 +233,7 @@ pub(crate) fn validate_successful_version_identity_uniqueness<'a>(
     Ok(())
 }
 
-pub(crate) fn validate_history_scope_and_order(
+pub fn validate_history_scope_and_order(
     records: &[OperationRecord],
     scenario: &str,
     run_id: &str,
@@ -360,7 +360,7 @@ fn validate_history_scope_and_order_mode(
     Ok(())
 }
 
-pub(crate) fn validate_history_phase_boundary(
+pub fn validate_history_phase_boundary(
     completed: &[OperationRecord],
     following: &[OperationRecord],
     boundary: &str,
@@ -432,6 +432,85 @@ impl Recorder {
                 fault_window: FaultWindow::default(),
                 records: Vec::new(),
                 writer,
+                redactions: Vec::new(),
+            })),
+        })
+    }
+
+    /// Reopens an existing JSONL history ledger after a cluster restart or
+    /// protocol switch, validating scope and monotonic sequence continuity
+    /// before appending subsequent operations.
+    pub fn resume(
+        path: impl Into<PathBuf>,
+        scenario: impl Into<String>,
+        run_id: impl Into<String>,
+    ) -> Result<Self> {
+        let path = path.into();
+        let scenario = scenario.into();
+        let run_id = run_id.into();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut records = Vec::new();
+        if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("read history ledger {}", path.display()))?;
+            for (line_idx, line) in raw.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let record: OperationRecord = serde_json::from_str(line).with_context(|| {
+                    format!(
+                        "parse history ledger {} line {}",
+                        path.display(),
+                        line_idx + 1
+                    )
+                })?;
+                records.push(record);
+            }
+        }
+        if let Some(first_bucket) = records.first().map(|record| record.bucket.as_str()) {
+            let all_same_bucket = records.iter().all(|record| record.bucket == first_bucket);
+            if all_same_bucket {
+                validate_history_scope_and_order(&records, &scenario, &run_id, first_bucket)?;
+            } else {
+                ensure!(
+                    records.iter().all(|record| {
+                        record.scenario == scenario && record.run_id.as_deref() == Some(&run_id)
+                    }),
+                    "history ledger contains an operation outside scenario or run id"
+                );
+            }
+        }
+        let next_id = records
+            .iter()
+            .filter_map(|record| record.id.strip_prefix("op-")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            .max(records.len())
+            + 1;
+        let next_event_sequence = records
+            .iter()
+            .filter_map(|record| record.ended_sequence)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("open history ledger {} for append", path.display()))?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(RecorderState {
+                path,
+                scenario,
+                run_id,
+                next_id,
+                next_event_sequence,
+                durability_cohort: DurabilityCohort::PostRecovery,
+                fault_window: FaultWindow::default(),
+                records,
+                writer: BufWriter::new(file),
                 redactions: Vec::new(),
             })),
         })

@@ -79,6 +79,183 @@ impl AdminTopologyPlan {
     }
 }
 
+/// Geometry of a single RustFS storage pool (`servers x volumes_per_server`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolGeometrySpec {
+    pub name: String,
+    pub servers: u64,
+    pub volumes_per_server: u64,
+}
+
+impl PoolGeometrySpec {
+    pub fn new(name: impl Into<String>, servers: u64, volumes_per_server: u64) -> Result<Self> {
+        let name = name.into();
+        ensure!(!name.trim().is_empty(), "pool name must not be empty");
+        ensure!(servers > 0, "pool {name:?} servers must be positive");
+        ensure!(
+            volumes_per_server > 0,
+            "pool {name:?} volumes_per_server must be positive"
+        );
+        Ok(Self {
+            name,
+            servers,
+            volumes_per_server,
+        })
+    }
+
+    pub fn total_drives(&self) -> Result<usize> {
+        let total = self
+            .servers
+            .checked_mul(self.volumes_per_server)
+            .context("pool drive count overflow")?;
+        usize::try_from(total).context("pool drive count does not fit usize")
+    }
+}
+
+/// Multi-pool topology contract enforcing uniform erasure stripe width `W`
+/// and parity `EC` across all pools (e.g. `3x2+3x2` W=6 EC:3, `4x4+4x8` W=16
+/// EC:4, `8x8+8x8` W=16 EC:4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiPoolStripeTopology {
+    pub pools: Vec<PoolGeometrySpec>,
+    pub stripe_width: usize,
+    pub parity: usize,
+}
+
+impl MultiPoolStripeTopology {
+    pub fn new(pools: Vec<PoolGeometrySpec>, stripe_width: usize, parity: usize) -> Result<Self> {
+        ensure!(
+            pools.len() >= 2,
+            "multi-pool stripe topology requires at least two pools"
+        );
+        ensure!(
+            (1..=crate::fault::quorum::MAX_ERASURE_SET_SHARDS as usize).contains(&stripe_width),
+            "uniform stripe width W={stripe_width} must be in 1..={}",
+            crate::fault::quorum::MAX_ERASURE_SET_SHARDS
+        );
+        ensure!(
+            parity > 0 && parity < stripe_width && parity <= stripe_width / 2,
+            "erasure parity EC:{parity} is invalid for stripe width W={stripe_width}"
+        );
+        let mut names = BTreeSet::new();
+        for pool in &pools {
+            ensure!(
+                names.insert(pool.name.as_str()),
+                "duplicate pool name {:?} in multi-pool topology",
+                pool.name
+            );
+            let drives = pool.total_drives()?;
+            ensure!(
+                drives > 0 && drives.is_multiple_of(stripe_width),
+                "pool {:?} ({}x{} = {drives} drives) is incompatible with uniform stripe width W={stripe_width}",
+                pool.name,
+                pool.servers,
+                pool.volumes_per_server
+            );
+        }
+        Ok(Self {
+            pools,
+            stripe_width,
+            parity,
+        })
+    }
+
+    pub fn expected_total_sets(&self) -> Result<Vec<usize>> {
+        self.pools
+            .iter()
+            .map(|pool| Ok(pool.total_drives()? / self.stripe_width))
+            .collect()
+    }
+
+    pub fn expected_drives_per_set(&self) -> Vec<usize> {
+        vec![self.stripe_width; self.pools.len()]
+    }
+
+    pub fn validate_runtime_layout(
+        &self,
+        total_sets: &[usize],
+        drives_per_set: &[usize],
+        standard_parity: usize,
+    ) -> Result<()> {
+        ensure!(
+            total_sets.len() == self.pools.len() && drives_per_set.len() == self.pools.len(),
+            "runtime pool count ({}/{}) does not match topology pool count {}",
+            total_sets.len(),
+            drives_per_set.len(),
+            self.pools.len()
+        );
+        ensure!(
+            standard_parity == self.parity,
+            "runtime parity EC:{standard_parity} does not match expected EC:{}",
+            self.parity
+        );
+        let first_width = drives_per_set[0];
+        ensure!(
+            drives_per_set.iter().all(|&width| width == first_width),
+            "mismatched erasure stripe width W across pools: {drives_per_set:?}"
+        );
+        ensure!(
+            first_width == self.stripe_width,
+            "runtime stripe width W={first_width} does not match expected uniform W={}",
+            self.stripe_width
+        );
+        let expected_sets = self.expected_total_sets()?;
+        ensure!(
+            total_sets == expected_sets.as_slice(),
+            "runtime set counts {total_sets:?} do not match expected {expected_sets:?} for W={}",
+            self.stripe_width
+        );
+        Ok(())
+    }
+
+    pub fn to_tenant_pools(
+        &self,
+        storage_request: &str,
+        storage_class: &str,
+    ) -> Result<Vec<crate::framework::tenant_factory::TenantPoolTemplate>> {
+        self.pools
+            .iter()
+            .map(|pool| {
+                Ok(crate::framework::tenant_factory::TenantPoolTemplate::new(
+                    &pool.name,
+                    i32::try_from(pool.servers).context("pool server count overflows i32")?,
+                    i32::try_from(pool.volumes_per_server)
+                        .context("pool volumes_per_server overflows i32")?,
+                    storage_request,
+                    storage_class,
+                ))
+            })
+            .collect()
+    }
+
+    pub fn expected_endpoint_sets(
+        &self,
+        tenant_name: &str,
+        namespace: &str,
+        scheme: &str,
+        cluster_domain: &str,
+        data_path: &str,
+    ) -> Result<Vec<String>> {
+        self.pools
+            .iter()
+            .map(|pool| {
+                let (_, endpoint_set) = expected_pool_endpoint_set(
+                    tenant_name,
+                    &pool.name,
+                    namespace,
+                    scheme,
+                    cluster_domain,
+                    data_path,
+                    (pool.servers, pool.volumes_per_server),
+                )?;
+                Ok(endpoint_set)
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminAttemptIdentity {
