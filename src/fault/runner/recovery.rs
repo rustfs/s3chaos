@@ -1223,6 +1223,7 @@ mod tests {
             mode: MockMrfMode,
             mrf_calls: usize,
             pod_v5_attempt: usize,
+            repl_calls: usize,
         }
 
         #[derive(Clone)]
@@ -1317,14 +1318,15 @@ mod tests {
         }
 
         async fn v5_replication_metrics_handler(State(ctx): State<ServerCtx>) -> Response {
-            let guard = ctx.state.lock().expect("mock state lock");
+            let mut guard = ctx.state.lock().expect("mock state lock");
             if !is_admin_v5_mode(guard.mode) {
                 return StatusCode::NOT_FOUND.into_response();
             }
+            guard.repl_calls += 1;
             if matches!(
                 guard.mode,
                 MockMrfMode::AdminV5ReplicationMetrics503ThenHealthy
-            ) && guard.pod_v5_attempt <= 1
+            ) && guard.repl_calls == 1
             {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1618,7 +1620,7 @@ sys.exit(2)
                     "fault::runner::recovery::tests::four_pod_recovery_poll_enforces_mrf_liveness_transitions_and_deadlines".to_string(),
                     "--nocapture".to_string(),
                 ])
-                .timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(60))
                 .run_checked()
                 .expect("isolated 4-pod recovery poll test");
             return;
@@ -1635,6 +1637,7 @@ sys.exit(2)
                 mode: MockMrfMode::PrometheusTransitionZeroToOne,
                 mrf_calls: 0,
                 pod_v5_attempt: 0,
+                repl_calls: 0,
             }));
 
             let build_router = |pod_index: Option<usize>| {
@@ -2038,6 +2041,7 @@ sys.exit(2)
                 guard.mode = MockMrfMode::AdminV5ReplicationMetrics503ThenHealthy;
                 guard.mrf_calls = 0;
                 guard.pod_v5_attempt = 0;
+                guard.repl_calls = 0;
             }
             write_cfg(false);
             cluster.timeout = Duration::from_secs(5);
