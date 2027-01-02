@@ -59,6 +59,7 @@ pub enum ResourceKind {
     IamUser,
     MultipartUpload,
     ObjectPrefix,
+    OidcProvider,
     StsSession,
 }
 
@@ -76,6 +77,7 @@ impl ResourceKind {
             Self::IamUser => "iam-user",
             Self::MultipartUpload => "multipart-upload",
             Self::ObjectPrefix => "object-prefix",
+            Self::OidcProvider => "oidc-provider",
             Self::StsSession => "sts-session",
         }
     }
@@ -88,7 +90,7 @@ impl ResourceKind {
             | Self::MultipartUpload => 0,
             Self::ObjectPrefix | Self::IamGroupMembership => 1,
             Self::IamPolicy => 2,
-            Self::IamGroup | Self::ExternalIdentitySubject => 3,
+            Self::IamGroup | Self::ExternalIdentitySubject | Self::OidcProvider => 3,
             Self::StsSession => 4,
             Self::IamUser => 5,
             Self::Bucket => 6,
@@ -913,7 +915,8 @@ fn validate_dynamic_resource(
         | ResourceKind::IamGroupMembership
         | ResourceKind::IamPolicy
         | ResourceKind::IamPolicyAttachment
-        | ResourceKind::IamUser => (
+        | ResourceKind::IamUser
+        | ResourceKind::OidcProvider => (
             ProtocolResourceOwnership::IdentityPrefix,
             ProtocolCleanupScope::Identity,
         ),

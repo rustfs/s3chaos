@@ -148,6 +148,56 @@ def complete_abort(nodes, args, check):
                 expected_error(node.call('list_parts', **target, allow=(404,)), (404, 'NoSuchUpload'))
 
 
+def verify_part_read(reply, expected_body, expected_parts_count, *, expected_status,
+                     expected_content_range=None, head=False):
+    """Validate HEAD/GET ?partNumber=N status, ContentLength, ContentRange, PartsCount, and body."""
+    require(status(reply) == expected_status,
+            f'partNumber read returned HTTP {status(reply)}, expected {expected_status}')
+    require(reply.get('PartsCount') == expected_parts_count,
+            f'PartsCount mismatch: expected {expected_parts_count}, got {reply.get("PartsCount")}')
+    require(reply.get('ContentLength') == len(expected_body),
+            f'part ContentLength mismatch: expected {len(expected_body)}, got {reply.get("ContentLength")}')
+    if expected_content_range is None:
+        require(reply.get('ContentRange') is None,
+                f'unexpected ContentRange header on 0-byte tail part: {reply.get("ContentRange")!r}')
+    else:
+        require(reply.get('ContentRange') == expected_content_range,
+                f'ContentRange mismatch: expected {expected_content_range!r}, got {reply.get("ContentRange")!r}')
+    if not head:
+        read(reply, expected_body)
+
+
+def sparse_tail_part_read(nodes, args, check):
+    """Verify sparse [Part 2 (5 MiB), Part 5 (0B)] upload and uploaded-partNumber GET/HEAD integrity."""
+    first, other = nodes[0], nodes[-1]
+    key = 'multipart-sparse/zero-tail'
+    with check('multipart-sparse/upload-and-part-reads') as evidence:
+        part2_body = Random(args.seed).randbytes(5 * MIB)
+        part2_range = f'bytes 0-{len(part2_body) - 1}/{len(part2_body)}'
+        upload_id = first.call('create_multipart_upload', Key=key)['UploadId']
+        target = {'Key': key, 'UploadId': upload_id}
+        etag2 = etag(first.call('upload_part', **target, PartNumber=2, Body=part2_body))
+        etag5 = etag(other.call('upload_part', **target, PartNumber=5, Body=b''))
+        parts = [{'PartNumber': 2, 'ETag': etag2}, {'PartNumber': 5, 'ETag': etag5}]
+        other.call('complete_multipart_upload', **target, MultipartUpload={'Parts': parts})
+        for node in nodes:
+            read(node.call('get_object', Key=key), part2_body)
+            verify_part_read(node.call('head_object', Key=key, PartNumber=2, expected=206),
+                             part2_body, 2, expected_status=206, expected_content_range=part2_range, head=True)
+            verify_part_read(node.call('get_object', Key=key, PartNumber=2, expected=206),
+                             part2_body, 2, expected_status=206, expected_content_range=part2_range)
+            verify_part_read(node.call('head_object', Key=key, PartNumber=5, expected=200),
+                             b'', 2, expected_status=200, expected_content_range=None, head=True)
+            verify_part_read(node.call('get_object', Key=key, PartNumber=5, expected=200),
+                             b'', 2, expected_status=200, expected_content_range=None)
+            for missing in (1, 3, 999):
+                reply = node.call('get_object', Key=key, PartNumber=missing, allow=(400, 416))
+                expected_error(reply, (400, 'InvalidPart'), (400, 'InvalidPartNumber'),
+                               (400, 'InvalidArgument'), (400, 'InvalidRequest'), (416, 'InvalidRange'))
+        evidence.update(uploaded_parts=[2, 5], parts_count=2, part2_size=len(part2_body), part5_size=0,
+                        part2_content_range=part2_range, sha256=checksum(part2_body))
+
+
 def active_uploads(node, key, expected):
     page = node.call('list_multipart_uploads', Prefix=key)
     uploads = sorted((row['Key'], row['UploadId']) for row in page.get('Uploads', []))

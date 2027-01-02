@@ -8,12 +8,22 @@ pub(super) const CASES: &[ProtocolCase] = &[
         ProtocolDomain::Bucket,
         NOT_IMPLEMENTED_VARIANTS,
     ),
+    compatibility_regression_case(
+        COMPAT_DELETE_OBJECTS_PRECONDITIONS,
+        ProtocolDomain::CopyDelete,
+        DEFAULT_SUCCESS_VARIANTS,
+    ),
     compatibility_case(COMPAT_LIST_OBJECTS_BASIC, ProtocolDomain::Listing),
     compatibility_case(COMPAT_MULTI_OBJECT_DELETE, ProtocolDomain::CopyDelete),
     compatibility_regression_case(
         COMPAT_MULTIPART_CHECKSUM_ENFORCEMENT,
         ProtocolDomain::IntegrityEncryption,
         INVALID_REQUEST_VARIANTS,
+    ),
+    compatibility_regression_case(
+        COMPAT_MULTIPART_SPARSE_TAIL_PART_READ,
+        ProtocolDomain::Multipart,
+        DEFAULT_SUCCESS_VARIANTS,
     ),
     compatibility_case(COMPAT_MULTIPART_UPLOAD_SMALL, ProtocolDomain::Multipart),
     compatibility_regression_case(

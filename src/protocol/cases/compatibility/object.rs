@@ -29,7 +29,8 @@ use crate::protocol::{
     },
     ports::{
         ProtocolBucketPort, ProtocolCompatibilityRegressionPort, ProtocolCompletedPart,
-        ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort, ProtocolWritePrecondition,
+        ProtocolDeleteObjectEntry, ProtocolListingPort, ProtocolMultipartPort, ProtocolObjectPort,
+        ProtocolWritePrecondition,
     },
     reporting::ProtocolAssertionClass,
 };
@@ -499,6 +500,246 @@ pub(super) async fn run_conditional_writes(
     ensure!(
         mpu_updated_body == b"mpu-v2",
         "matching If-Match CompleteMultipartUpload update was not visible"
+    );
+    Ok(())
+}
+
+/// Verifies `DeleteObjects` per-object `<LastModifiedTime>` and `<Size>` preconditions:
+/// mismatched entries must be reported as `PreconditionFailed` and leave their objects intact,
+/// while matching preconditions delete the targeted objects.
+pub(super) async fn run_delete_objects_preconditions(
+    case_id: &str,
+    namer: &ProtocolResourceNamer,
+    registry: &mut ResourceRegistry,
+    s3: &(impl ProtocolBucketPort + ProtocolObjectPort + ProtocolCompatibilityRegressionPort),
+    context: &mut CaseContext,
+) -> Result<()> {
+    let bucket = namer.bucket(case_id, 0)?;
+    let bucket_fixture = create_s3_bucket(case_id, &bucket, registry, s3).await?;
+    let object_fixture = plan_object_prefix(case_id, &bucket, &bucket_fixture, registry)?;
+    let key_a = format!("cases/{case_id}/delete-precond-a");
+    let key_b = format!("cases/{case_id}/delete-precond-b");
+    let body_a = b"alpha-precondition-v1";
+    let body_b = b"beta-precondition-payload-v1";
+
+    context.current_phase = "assertion".to_string();
+    expect_eventual_ok(
+        context,
+        "admin",
+        "put-precond-object-a",
+        &bucket,
+        Some(&key_a),
+        || s3.put_object(&bucket, &key_a, body_a),
+    )
+    .await?;
+    mark_object_prefix_created(registry, &object_fixture)?;
+    expect_eventual_ok(
+        context,
+        "admin",
+        "put-precond-object-b",
+        &bucket,
+        Some(&key_b),
+        || s3.put_object(&bucket, &key_b, body_b),
+    )
+    .await?;
+
+    let meta_a = expect_eventual_value(
+        context,
+        "admin",
+        "head-precond-object-a",
+        &bucket,
+        Some(&key_a),
+        || s3.head_object_metadata(&bucket, &key_a),
+    )
+    .await?;
+    let meta_b = expect_eventual_value(
+        context,
+        "admin",
+        "head-precond-object-b",
+        &bucket,
+        Some(&key_b),
+        || s3.head_object_metadata(&bucket, &key_b),
+    )
+    .await?;
+    ensure!(
+        meta_a.size == body_a.len() as i64 && meta_b.size == body_b.len() as i64,
+        "HeadObject metadata sizes ({}, {}) did not match uploaded payloads",
+        meta_a.size,
+        meta_b.size
+    );
+
+    // 1. Batch where key_a mismatches LastModifiedTime and key_b mismatches Size:
+    //    both must fail with PreconditionFailed and both objects must remain intact.
+    let mismatch_entries = vec![
+        ProtocolDeleteObjectEntry {
+            key: key_a.clone(),
+            etag: None,
+            last_modified: Some(meta_a.last_modified.saturating_sub_secs(3600)),
+            size: Some(meta_a.size),
+        },
+        ProtocolDeleteObjectEntry {
+            key: key_b.clone(),
+            etag: None,
+            last_modified: Some(meta_b.last_modified),
+            size: Some(meta_b.size + 1),
+        },
+    ];
+    let mismatch_result = expect_eventual_value(
+        context,
+        "admin",
+        "delete-objects-preconditions-all-mismatch",
+        &bucket,
+        None,
+        || s3.delete_objects_conditional(&bucket, &mismatch_entries),
+    )
+    .await?;
+    ensure_delete_batch_preconditions(
+        &mismatch_result,
+        &[],
+        &[key_a.as_str(), key_b.as_str()],
+        "all-mismatch conditional DeleteObjects",
+    )?;
+
+    let preserved_a = expect_eventual_value(
+        context,
+        "admin",
+        "get-precond-object-a-preserved",
+        &bucket,
+        Some(&key_a),
+        || s3.get_object(&bucket, &key_a),
+    )
+    .await?;
+    let preserved_b = expect_eventual_value(
+        context,
+        "admin",
+        "get-precond-object-b-preserved",
+        &bucket,
+        Some(&key_b),
+        || s3.get_object(&bucket, &key_b),
+    )
+    .await?;
+    ensure!(
+        preserved_a == body_a && preserved_b == body_b,
+        "rejected conditional DeleteObjects mutated or corrupted preserved objects"
+    );
+
+    // 2. Mixed batch: key_a matches both LastModifiedTime & Size (deleted),
+    //    while key_b mismatches both (PreconditionFailed and preserved).
+    let mixed_entries = vec![
+        ProtocolDeleteObjectEntry {
+            key: key_a.clone(),
+            etag: None,
+            last_modified: Some(meta_a.last_modified),
+            size: Some(meta_a.size),
+        },
+        ProtocolDeleteObjectEntry {
+            key: key_b.clone(),
+            etag: None,
+            last_modified: Some(meta_b.last_modified.saturating_add_secs(3600)),
+            size: Some(meta_b.size + 7),
+        },
+    ];
+    let mixed_result = expect_eventual_value(
+        context,
+        "admin",
+        "delete-objects-preconditions-mixed",
+        &bucket,
+        None,
+        || s3.delete_objects_conditional(&bucket, &mixed_entries),
+    )
+    .await?;
+    ensure_delete_batch_preconditions(
+        &mixed_result,
+        &[key_a.as_str()],
+        &[key_b.as_str()],
+        "mixed conditional DeleteObjects",
+    )?;
+    expect_error_class(
+        context,
+        "admin",
+        "get-precond-object-a-after-matching-delete",
+        &bucket,
+        Some(&key_a),
+        ProtocolAssertionClass::NoSuchKey,
+        || async { s3.get_object(&bucket, &key_a).await.map(|_| ()) },
+    )
+    .await?;
+    let still_preserved_b = expect_eventual_value(
+        context,
+        "admin",
+        "get-precond-object-b-still-preserved",
+        &bucket,
+        Some(&key_b),
+        || s3.get_object(&bucket, &key_b),
+    )
+    .await?;
+    ensure!(
+        still_preserved_b == body_b,
+        "mixed conditional DeleteObjects did not preserve {key_b}"
+    );
+
+    // 3. Final matching delete for key_b removes it cleanly.
+    let final_entries = vec![ProtocolDeleteObjectEntry {
+        key: key_b.clone(),
+        etag: None,
+        last_modified: Some(meta_b.last_modified),
+        size: Some(meta_b.size),
+    }];
+    let final_result = expect_eventual_value(
+        context,
+        "admin",
+        "delete-objects-preconditions-final-match",
+        &bucket,
+        None,
+        || s3.delete_objects_conditional(&bucket, &final_entries),
+    )
+    .await?;
+    ensure_delete_batch_preconditions(
+        &final_result,
+        &[key_b.as_str()],
+        &[],
+        "final matching conditional DeleteObjects",
+    )?;
+    expect_error_class(
+        context,
+        "admin",
+        "get-precond-object-b-after-matching-delete",
+        &bucket,
+        Some(&key_b),
+        ProtocolAssertionClass::NoSuchKey,
+        || async { s3.get_object(&bucket, &key_b).await.map(|_| ()) },
+    )
+    .await
+}
+
+fn ensure_delete_batch_preconditions(
+    result: &crate::protocol::ports::ProtocolDeleteObjectsResult,
+    expected_deleted: &[&str],
+    expected_precondition_failed: &[&str],
+    context_label: &str,
+) -> Result<()> {
+    let mut actual_deleted: Vec<&str> = result.deleted.iter().map(String::as_str).collect();
+    actual_deleted.sort_unstable();
+    let mut want_deleted = expected_deleted.to_vec();
+    want_deleted.sort_unstable();
+    ensure!(
+        actual_deleted == want_deleted,
+        "{context_label}: DeleteObjects Deleted mismatch: expected {want_deleted:?}, got {actual_deleted:?}"
+    );
+    let mut actual_errors: Vec<(&str, &str)> = result
+        .errors
+        .iter()
+        .map(|err| (err.key.as_str(), err.code.as_str()))
+        .collect();
+    actual_errors.sort_unstable();
+    let mut want_errors: Vec<(&str, &str)> = expected_precondition_failed
+        .iter()
+        .map(|key| (*key, "PreconditionFailed"))
+        .collect();
+    want_errors.sort_unstable();
+    ensure!(
+        actual_errors == want_errors,
+        "{context_label}: DeleteObjects Errors mismatch: expected {want_errors:?}, got {actual_errors:?}"
     );
     Ok(())
 }

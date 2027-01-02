@@ -185,6 +185,109 @@ pub enum ProtocolWritePrecondition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolTimestamp {
+    pub epoch_secs: i64,
+    pub subsec_nanos: u32,
+}
+
+impl ProtocolTimestamp {
+    pub const fn from_secs_and_nanos(epoch_secs: i64, subsec_nanos: u32) -> Self {
+        Self {
+            epoch_secs,
+            subsec_nanos,
+        }
+    }
+
+    pub const fn saturating_add_secs(self, delta_secs: i64) -> Self {
+        Self {
+            epoch_secs: self.epoch_secs.saturating_add(delta_secs),
+            subsec_nanos: self.subsec_nanos,
+        }
+    }
+
+    pub const fn saturating_sub_secs(self, delta_secs: i64) -> Self {
+        Self {
+            epoch_secs: self.epoch_secs.saturating_sub(delta_secs),
+            subsec_nanos: self.subsec_nanos,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolObjectMetadata {
+    pub etag: String,
+    pub last_modified: ProtocolTimestamp,
+    pub size: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolDeleteObjectEntry {
+    pub key: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<ProtocolTimestamp>,
+    pub size: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolDeleteObjectError {
+    pub key: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolDeleteObjectsResult {
+    pub deleted: Vec<String>,
+    pub errors: Vec<ProtocolDeleteObjectError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolPartReadResult {
+    pub status: u16,
+    pub content_length: i64,
+    pub content_range: Option<String>,
+    pub parts_count: Option<i32>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolOidcProviderConfig {
+    pub provider_id: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub config_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub allowed_groups: Vec<String>,
+    #[serde(default)]
+    pub allowed_groups_claim: Option<String>,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub hide_from_ui: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProtocolOidcProviderConfigUpdate {
+    pub enabled: bool,
+    pub display_name: String,
+    pub config_url: String,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_groups: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_groups_claim: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hide_from_ui: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolChecksumAlgorithm {
     Crc32,
     Sha256,
@@ -610,6 +713,32 @@ pub trait ProtocolCompatibilityRegressionPort: Send + Sync {
         bucket: &str,
         subresource: BucketSubresource,
     ) -> Result<ProtocolS3Response<()>, ProtocolS3Error>;
+
+    async fn head_object_metadata(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<ProtocolObjectMetadata, ProtocolS3Error>;
+
+    async fn delete_objects_conditional(
+        &self,
+        bucket: &str,
+        entries: &[ProtocolDeleteObjectEntry],
+    ) -> Result<ProtocolDeleteObjectsResult, ProtocolS3Error>;
+
+    async fn head_object_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        part_number: i32,
+    ) -> Result<ProtocolPartReadResult, ProtocolS3Error>;
+
+    async fn get_object_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        part_number: i32,
+    ) -> Result<ProtocolPartReadResult, ProtocolS3Error>;
 }
 
 #[async_trait]
@@ -767,6 +896,22 @@ pub trait ProtocolSessionAdminPort: Send + Sync {
     ) -> std::result::Result<Vec<String>, ProtocolAdminError>;
 }
 
+#[async_trait]
+pub trait ProtocolOidcConfigAdminPort: Send + Sync {
+    async fn get_oidc_config(
+        &self,
+    ) -> std::result::Result<Vec<ProtocolOidcProviderConfig>, ProtocolAdminError>;
+    async fn put_oidc_provider_config(
+        &self,
+        provider_id: &str,
+        update: &ProtocolOidcProviderConfigUpdate,
+    ) -> std::result::Result<(), ProtocolAdminError>;
+    async fn delete_oidc_provider_config(
+        &self,
+        provider_id: &str,
+    ) -> std::result::Result<(), ProtocolAdminError>;
+}
+
 /// Cleanup-only admin boundary. It is intentionally independent from case roles so a cleanup fake
 /// never has to implement unrelated create or authorization operations.
 #[async_trait]
@@ -819,6 +964,14 @@ pub trait ProtocolAdminCleanupPort: Send + Sync {
         parent_access_key: &str,
         provider: &str,
     ) -> std::result::Result<Vec<String>, ProtocolAdminError>;
+    async fn oidc_provider_exists(
+        &self,
+        provider_id: &str,
+    ) -> std::result::Result<bool, ProtocolAdminError>;
+    async fn delete_oidc_provider_config(
+        &self,
+        provider_id: &str,
+    ) -> std::result::Result<(), ProtocolAdminError>;
 }
 
 /// Role bundle used only at the case dispatch boundary. Individual cases immediately narrow this
@@ -828,6 +981,7 @@ pub trait ProtocolAdminCasePorts:
     + ProtocolGroupAdminPort
     + ProtocolPolicyAdminPort
     + ProtocolSessionAdminPort
+    + ProtocolOidcConfigAdminPort
 {
 }
 
@@ -836,6 +990,7 @@ impl<T> ProtocolAdminCasePorts for T where
         + ProtocolGroupAdminPort
         + ProtocolPolicyAdminPort
         + ProtocolSessionAdminPort
+        + ProtocolOidcConfigAdminPort
 {
 }
 

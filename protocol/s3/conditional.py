@@ -2,6 +2,7 @@
 
 from base64 import b64encode
 from contextlib import closing
+from datetime import timedelta
 from hashlib import sha256
 from random import Random
 
@@ -194,3 +195,59 @@ def run(nodes, args, check):
                 except Exception:
                     evidence['observations'] = observe_after_failure(nodes, key)
                     raise
+
+
+def verify_delete_batch_preconditions(reply, expected_deleted, expected_precondition_failed):
+    """Validate DeleteObjects <Deleted> and <Error> entries for conditional batch deletes."""
+    require(status(reply) == 200, f'DeleteObjects returned unexpected HTTP {status(reply)}')
+    deleted = sorted(row.get('Key') for row in reply.get('Deleted', []))
+    errors = [(row.get('Key'), row.get('Code')) for row in reply.get('Errors', [])]
+    require(deleted == sorted(expected_deleted),
+            f'DeleteObjects Deleted mismatch: expected {sorted(expected_deleted)}, got {deleted}')
+    expected_errors = sorted((key, 'PreconditionFailed') for key in expected_precondition_failed)
+    require(sorted(errors) == expected_errors,
+            f'DeleteObjects Errors mismatch: expected {expected_errors}, got {sorted(errors)}')
+
+
+def delete_objects_preconditions(nodes, args, check):
+    """Verify DeleteObjects <LastModifiedTime> and <Size> preconditions preserve on mismatch."""
+    first, other = nodes[0], nodes[-1]
+    key_a = 'delete-preconditions/alpha'
+    key_b = 'delete-preconditions/beta'
+    body_a = b'alpha-precondition-v1'
+    body_b = b'beta-precondition-payload-v1'
+
+    with check('delete-preconditions/mismatch-preserved') as evidence:
+        first.call('put_object', Key=key_a, Body=body_a)
+        first.call('put_object', Key=key_b, Body=body_b)
+        meta_a = other.call('head_object', Key=key_a)
+        meta_b = other.call('head_object', Key=key_b)
+        require(meta_a.get('ContentLength') == len(body_a) and meta_b.get('ContentLength') == len(body_b),
+                'HeadObject ContentLength did not match seeded payloads')
+        mtime_a, mtime_b = meta_a['LastModified'], meta_b['LastModified']
+        mismatch_reply = other.call('delete_objects', Delete={'Objects': [
+            {'Key': key_a, 'LastModifiedTime': mtime_a - timedelta(hours=1), 'Size': len(body_a)},
+            {'Key': key_b, 'LastModifiedTime': mtime_b, 'Size': len(body_b) + 1},
+        ]})
+        verify_delete_batch_preconditions(mismatch_reply, [], [key_a, key_b])
+        for node in nodes:
+            read(node.call('get_object', Key=key_a), body_a)
+            read(node.call('get_object', Key=key_b), body_b)
+        evidence.update(rejected=[key_a, key_b], preserved=[key_a, key_b])
+
+    with check('delete-preconditions/mixed-and-matching') as evidence:
+        mixed_reply = other.call('delete_objects', Delete={'Objects': [
+            {'Key': key_a, 'LastModifiedTime': mtime_a, 'Size': len(body_a)},
+            {'Key': key_b, 'LastModifiedTime': mtime_b + timedelta(hours=1), 'Size': len(body_b) + 7},
+        ]})
+        verify_delete_batch_preconditions(mixed_reply, [key_a], [key_b])
+        for node in nodes:
+            assert_deleted(node.call('get_object', Key=key_a, allow=(404,)))
+            read(node.call('get_object', Key=key_b), body_b)
+        final_reply = first.call('delete_objects', Delete={'Objects': [
+            {'Key': key_b, 'LastModifiedTime': mtime_b, 'Size': len(body_b)},
+        ]})
+        verify_delete_batch_preconditions(final_reply, [key_b], [])
+        for node in nodes:
+            assert_deleted(node.call('get_object', Key=key_b, allow=(404,)))
+        evidence.update(deleted=[key_a, key_b])

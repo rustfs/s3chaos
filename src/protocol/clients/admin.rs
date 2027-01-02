@@ -14,7 +14,8 @@
 
 use crate::rustfs::RustfsAdminTransport;
 use crate::rustfs::identity_admin::{
-    RustfsAdminError, RustfsIdentityAdminClient, checked_admin_request, resource_path, revision,
+    RustfsAdminError, RustfsIdentityAdminClient, checked_admin_request, checked_raw_admin_request,
+    resource_path, revision,
 };
 use anyhow::{Context, Result};
 use http::Method;
@@ -24,11 +25,13 @@ use serde_json::{Value, json};
 use crate::protocol::credentials::{ActorCredential, AdminCredentials};
 use crate::protocol::ports::{
     ProtocolAdminCleanupPort, ProtocolAdminError, ProtocolAdminServerPort, ProtocolGroupAdminPort,
-    ProtocolIdentityAdminPort, ProtocolPolicyAdminPort, ProtocolServerInfo,
+    ProtocolIdentityAdminPort, ProtocolOidcConfigAdminPort, ProtocolOidcProviderConfig,
+    ProtocolOidcProviderConfigUpdate, ProtocolPolicyAdminPort, ProtocolServerInfo,
     ProtocolSessionAdminPort,
 };
 
 type AdminResult<T> = std::result::Result<T, ProtocolAdminError>;
+const OIDC_CONFIG_PATH: &str = "/rustfs/admin/v3/oidc/config";
 
 #[derive(Debug, Clone)]
 pub struct RustfsAdminClient {
@@ -47,6 +50,11 @@ struct ServerInfoPayload {
     deployment_id: Option<String>,
     mode: Option<String>,
     region: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcConfigEnvelope {
+    providers: Vec<ProtocolOidcProviderConfig>,
 }
 
 impl RustfsAdminClient {
@@ -353,6 +361,77 @@ impl RustfsAdminClient {
             .map_err(Into::into)
     }
 
+    fn oidc_provider_path(provider_id: &str) -> AdminResult<String> {
+        let invalid = || ProtocolAdminError::protocol("InvalidOidcProviderUrl");
+        if provider_id.trim().is_empty()
+            || matches!(provider_id, "." | "..")
+            || provider_id.contains(['/', '\\'])
+            || provider_id.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let mut url = reqwest::Url::parse(&format!("http://localhost{OIDC_CONFIG_PATH}/"))
+            .map_err(|_| invalid())?;
+        url.path_segments_mut()
+            .map_err(|_| invalid())?
+            .pop_if_empty()
+            .push(provider_id);
+        Ok(url.path().to_string())
+    }
+
+    pub async fn get_oidc_config(&self) -> AdminResult<Vec<ProtocolOidcProviderConfig>> {
+        let response = self
+            .raw_request(Method::GET, OIDC_CONFIG_PATH, &[], Vec::new(), None)
+            .await?;
+        let envelope: OidcConfigEnvelope = serde_json::from_slice(&response)
+            .map_err(|_| ProtocolAdminError::protocol("InvalidOidcConfigResponse"))?;
+        if envelope
+            .providers
+            .iter()
+            .any(|provider| provider.provider_id.trim().is_empty())
+        {
+            return Err(ProtocolAdminError::protocol("InvalidOidcConfigResponse"));
+        }
+        Ok(envelope.providers)
+    }
+
+    pub async fn put_oidc_provider_config(
+        &self,
+        provider_id: &str,
+        update: &ProtocolOidcProviderConfigUpdate,
+    ) -> AdminResult<()> {
+        let path = Self::oidc_provider_path(provider_id)?;
+        let body = serde_json::to_vec(update)
+            .map_err(|_| ProtocolAdminError::protocol("EncodeOidcProviderConfigUpdate"))?;
+        self.raw_request(Method::PUT, &path, &[], body, Some("application/json"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_oidc_provider_config(&self, provider_id: &str) -> AdminResult<()> {
+        let path = Self::oidc_provider_path(provider_id)?;
+        match self
+            .raw_request(Method::DELETE, &path, &[], Vec::new(), None)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_not_found() || error.status == Some(404) => Ok(()),
+            Err(error) if error.status == Some(400) && error.code == "InvalidRequest" => {
+                match self.get_oidc_config().await {
+                    Ok(providers)
+                        if !providers
+                            .iter()
+                            .any(|provider| provider.provider_id == provider_id) =>
+                    {
+                        Ok(())
+                    }
+                    Ok(_) | Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn request(
         &self,
         method: Method,
@@ -367,6 +446,27 @@ impl RustfsAdminClient {
                 .map_err(ProtocolAdminError::from)?
                 .body,
         )
+    }
+
+    async fn raw_request(
+        &self,
+        method: Method,
+        absolute_path: &str,
+        query: &[(&str, &str)],
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> AdminResult<Vec<u8>> {
+        Ok(checked_raw_admin_request(
+            &self.transport,
+            method,
+            absolute_path,
+            query,
+            body,
+            content_type,
+        )
+        .await
+        .map_err(ProtocolAdminError::from)?
+        .body)
     }
 }
 
@@ -489,6 +589,25 @@ impl ProtocolGroupAdminPort for RustfsAdminClient {
 }
 
 #[async_trait::async_trait]
+impl ProtocolOidcConfigAdminPort for RustfsAdminClient {
+    async fn get_oidc_config(&self) -> AdminResult<Vec<ProtocolOidcProviderConfig>> {
+        RustfsAdminClient::get_oidc_config(self).await
+    }
+
+    async fn put_oidc_provider_config(
+        &self,
+        provider_id: &str,
+        update: &ProtocolOidcProviderConfigUpdate,
+    ) -> AdminResult<()> {
+        RustfsAdminClient::put_oidc_provider_config(self, provider_id, update).await
+    }
+
+    async fn delete_oidc_provider_config(&self, provider_id: &str) -> AdminResult<()> {
+        RustfsAdminClient::delete_oidc_provider_config(self, provider_id).await
+    }
+}
+
+#[async_trait::async_trait]
 impl ProtocolAdminCleanupPort for RustfsAdminClient {
     async fn users_with_prefix(&self, prefix: &str) -> AdminResult<Vec<String>> {
         ProtocolIdentityAdminPort::users_with_prefix(self, prefix).await
@@ -570,6 +689,17 @@ impl ProtocolAdminCleanupPort for RustfsAdminClient {
         )
         .await
     }
+
+    async fn oidc_provider_exists(&self, provider_id: &str) -> AdminResult<bool> {
+        Ok(ProtocolOidcConfigAdminPort::get_oidc_config(self)
+            .await?
+            .iter()
+            .any(|provider| provider.provider_id == provider_id))
+    }
+
+    async fn delete_oidc_provider_config(&self, provider_id: &str) -> AdminResult<()> {
+        ProtocolOidcConfigAdminPort::delete_oidc_provider_config(self, provider_id).await
+    }
 }
 
 #[cfg(test)]
@@ -609,5 +739,184 @@ mod tests {
         assert_eq!(group["principal"], "groups/ops");
         assert_eq!(group["etag"], "v2");
         assert!(group.get("user").is_none());
+    }
+
+    #[test]
+    fn oidc_provider_path_encodes_single_segment_and_rejects_traversal_or_blank_ids() {
+        assert_eq!(
+            super::RustfsAdminClient::oidc_provider_path("temp-provider")
+                .expect("valid provider id"),
+            "/rustfs/admin/v3/oidc/config/temp-provider"
+        );
+        assert_eq!(
+            super::RustfsAdminClient::oidc_provider_path("provider one?two#three")
+                .expect("encoded single segment"),
+            "/rustfs/admin/v3/oidc/config/provider%20one%3Ftwo%23three"
+        );
+        for invalid_id in ["", "   ", ".", "..", "a/b", r"a\b", "bad\0id", "bad\nid"] {
+            let err = super::RustfsAdminClient::oidc_provider_path(invalid_id)
+                .expect_err("traversal or blank provider id must fail");
+            assert_eq!(err.code, "InvalidOidcProviderUrl", "id={invalid_id:?}");
+        }
+    }
+
+    #[test]
+    fn oidc_partial_update_omits_optional_preserved_fields_from_json() {
+        let update = crate::protocol::ports::ProtocolOidcProviderConfigUpdate {
+            enabled: true,
+            display_name: "Updated Name".to_string(),
+            config_url: "https://idp.example/.well-known/openid-configuration".to_string(),
+            client_id: "rustfs-console".to_string(),
+            scopes: vec!["openid".to_string(), "profile".to_string()],
+            allowed_groups: None,
+            allowed_groups_claim: None,
+            issuer: None,
+            hide_from_ui: None,
+        };
+        let encoded: serde_json::Value =
+            serde_json::to_value(&update).expect("serialize partial oidc update");
+        assert_eq!(encoded["display_name"], "Updated Name");
+        for omitted in [
+            "allowed_groups",
+            "allowed_groups_claim",
+            "issuer",
+            "hide_from_ui",
+        ] {
+            assert!(
+                encoded.get(omitted).is_none(),
+                "partial update must omit {omitted} so server preservation is exercised"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_oidc_provider_config_treats_400_invalid_request_as_absent_only_when_confirmed()
+    {
+        use super::RustfsAdminClient;
+        use crate::protocol::credentials::{AdminCredentials, SecretString};
+        use axum::{
+            Router,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{delete, get},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+
+        // 0 = absent in GET, 1 = still present in GET, 2 = GET returns 500,
+        // 3 = GET returns {}, 4 = GET returns empty body, 5 = GET returns empty provider_id
+        let mode = Arc::new(AtomicU8::new(0));
+        let get_mode = mode.clone();
+        let app = Router::new()
+            .route(
+                "/rustfs/admin/v3/oidc/config/{id}",
+                delete(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"code":"InvalidRequest","message":"OIDC provider not found"}"#,
+                    )
+                }),
+            )
+            .route(
+                "/rustfs/admin/v3/oidc/config",
+                get(move || {
+                    let current = get_mode.load(Ordering::SeqCst);
+                    async move {
+                        match current {
+                            0 => (StatusCode::OK, r#"{"providers":[]}"#).into_response(),
+                            1 => (
+                                StatusCode::OK,
+                                r#"{"providers":[{"provider_id":"temp-provider","enabled":true,"display_name":"Temp","config_url":"https://idp.example/.well-known/openid-configuration","client_id":"cid"}]}"#,
+                            )
+                                .into_response(),
+                            3 => (StatusCode::OK, r#"{}"#).into_response(),
+                            4 => (StatusCode::OK, "").into_response(),
+                            5 => (
+                                StatusCode::OK,
+                                r#"{"providers":[{"provider_id":"   ","enabled":true}]}"#,
+                            )
+                                .into_response(),
+                            _ => (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                r#"{"code":"InternalError","message":"boom"}"#,
+                            )
+                                .into_response(),
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve axum");
+        });
+
+        let client = RustfsAdminClient::new(
+            format!("http://{addr}"),
+            "us-east-1",
+            AdminCredentials {
+                access_key: SecretString::new("test-access").expect("ak"),
+                secret_key: SecretString::new("test-secret").expect("sk"),
+                session_token: None,
+            },
+        )
+        .expect("admin client");
+
+        // Case 1: 400 InvalidRequest + GET confirms absent with explicit {"providers":[]} -> Ok(())
+        mode.store(0, Ordering::SeqCst);
+        assert!(
+            client
+                .get_oidc_config()
+                .await
+                .expect("empty providers list must be valid")
+                .is_empty()
+        );
+        client
+            .delete_oidc_provider_config("temp-provider")
+            .await
+            .expect("400 InvalidRequest with confirmed absence must succeed");
+
+        // Case 2: 400 InvalidRequest + GET still shows provider -> original 400 InvalidRequest error
+        mode.store(1, Ordering::SeqCst);
+        let still_present = client
+            .delete_oidc_provider_config("temp-provider")
+            .await
+            .expect_err("400 InvalidRequest while provider still exists must fail");
+        assert_eq!(still_present.status, Some(400));
+        assert_eq!(still_present.code, "InvalidRequest");
+
+        // Case 3: 400 InvalidRequest + GET lookup fails -> preserve original 400 InvalidRequest error
+        mode.store(2, Ordering::SeqCst);
+        let lookup_failed = client
+            .delete_oidc_provider_config("temp-provider")
+            .await
+            .expect_err("400 InvalidRequest when GET lookup fails must preserve original error");
+        assert_eq!(lookup_failed.status, Some(400));
+        assert_eq!(lookup_failed.code, "InvalidRequest");
+
+        // Cases 4-6: malformed 200 GET responses ({}, empty body, blank provider_id) must fail
+        // get_oidc_config and must NOT confirm absence on 400 InvalidRequest.
+        for malformed_mode in [3, 4, 5] {
+            mode.store(malformed_mode, Ordering::SeqCst);
+            let bad_get = client
+                .get_oidc_config()
+                .await
+                .expect_err("malformed GET /oidc/config must fail");
+            assert_eq!(bad_get.code, "InvalidOidcConfigResponse");
+
+            let bad_delete = client
+                .delete_oidc_provider_config("temp-provider")
+                .await
+                .expect_err("400 InvalidRequest with malformed GET must not assume absent");
+            assert_eq!(bad_delete.status, Some(400));
+            assert_eq!(bad_delete.code, "InvalidRequest");
+        }
+
+        server.abort();
     }
 }
