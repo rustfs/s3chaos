@@ -4,6 +4,7 @@ metadata:
   name: rustfs-oidc-keycloak
 selector:
   cases:
+    - oidc-config-update-preservation
     - oidc-console-login
     - oidc-console-isolation
     - oidc-console-distributed
